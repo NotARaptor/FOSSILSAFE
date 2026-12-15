@@ -41,7 +41,7 @@ export default function RestorePage() {
 
     const [totalSlots, setTotalSlots] = useState<number>(0);
     const [showModal, setShowModal] = useState(false);
-    const [tapeLoadRequest, setTapeLoadRequest] = useState<{ barcode: string; drive: string } | null>(null);
+    const [tapeLoadRequest, setTapeLoadRequest] = useState<{ barcode: string; drive: string; restoreId?: number } | null>(null);
 
     const [verificationResult, setVerificationResult] = useState<any>(null);
 
@@ -84,9 +84,14 @@ export default function RestorePage() {
 
     useEffect(() => {
         if (!socket) return;
-        socket.on('restore_tape_needed', (data: { barcode: string; drive_id?: string }) => {
-            if (totalSlots <= 1) {
-                setTapeLoadRequest({ barcode: data.barcode, drive: data.drive_id || 'DRIVE_A' });
+        socket.on('restore_tape_needed', (data: { barcode?: string; tape_barcode?: string; drive_id?: string; job_id?: number }) => {
+            const targetBarcode = data.tape_barcode || data.barcode || '';
+            if (totalSlots <= 1 && targetBarcode) {
+                setTapeLoadRequest({
+                    barcode: targetBarcode,
+                    drive: data.drive_id || 'DRIVE_A',
+                    restoreId: data.job_id,
+                });
                 setShowModal(true);
             }
         });
@@ -128,10 +133,11 @@ export default function RestorePage() {
                     const isDuplicate = f.checksum ? seenChecksums.has(f.checksum) : false;
                     if (f.checksum) seenChecksums.add(f.checksum);
 
+                    const rawSize = f.file_size ?? f.size;
                     return {
                         id: f.id,
                         name: f.filename || f.file_name || f.name || f.file_path,
-                        size: f.size_readable || (f.size ? `${(f.size / (1024 * 1024 * 1024)).toFixed(1)} GB` : '0.0 GB'),
+                        size: f.size_readable || (typeof rawSize === 'number' ? `${(rawSize / (1024 * 1024 * 1024)).toFixed(2)} GB` : '0.0 GB'),
                         date: new Date(f.created_at || f.archived_at || Date.now()).toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' }),
                         tapeId: f.tape_barcode || f.barcode || 'UNK',
                         isEncrypted: f.is_encrypted,
@@ -521,7 +527,11 @@ export default function RestorePage() {
                                             if (totalSlots <= 1) {
                                                 const req = res.data?.required_tapes || [];
                                                 if (req.length > 0) {
-                                                    setTapeLoadRequest({ barcode: req[0], drive: 'DRIVE_A' });
+                                                    setTapeLoadRequest({
+                                                        barcode: req[0],
+                                                        drive: 'DRIVE_A',
+                                                        restoreId: res.data?.restore_id,
+                                                    });
                                                     setShowModal(true);
                                                 }
                                             }
@@ -583,7 +593,15 @@ export default function RestorePage() {
                                 <span className="text-[8px] text-[#71717a] uppercase tracking-[0.3em] font-bold">{tapeLoadRequest?.drive || 'DRIVE_A'}</span>
                                 <div className="font-mono text-3xl font-bold text-primary tracking-[0.25em]">{tapeLoadRequest?.barcode || 'LTO-TAPE'}</div>
                             </div>
-                            <button onClick={() => setShowModal(false)} className="w-full py-3 rounded bg-primary text-black text-[10px] font-bold uppercase tracking-[0.2em]">Confirm Tape Loaded</button>
+                            <button
+                                onClick={async () => {
+                                    if (tapeLoadRequest?.restoreId && tapeLoadRequest.barcode) {
+                                        await api.confirmTape(tapeLoadRequest.restoreId, tapeLoadRequest.barcode);
+                                    }
+                                    setShowModal(false);
+                                }}
+                                className="w-full py-3 rounded bg-primary text-black text-[10px] font-bold uppercase tracking-[0.2em]"
+                            >Confirm Tape Loaded</button>
                         </div>
                     </div>
                 </div>

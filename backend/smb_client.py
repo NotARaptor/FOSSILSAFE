@@ -54,13 +54,35 @@ class SMBClient:
 
     def _escape_smb_path(self, path: str) -> str:
         """Escape a path for use in smbclient -c commands."""
-        # Check for injection attempts within smbclient (like ! command breakout)
-        if re.search(r'[;!|`$<>(){}\[\]\\]', path):
+        # Reject smbclient command separators/escapes and control chars; allow normal punctuation
+        if re.search(r'[;!\\\x00\r\n]', path):
              raise ValueError("SMB path contains invalid characters")
         
         # smbclient uses double quotes for paths. 
         # We wrap in double quotes and escape any existing double quotes.
         return '"' + path.replace('"', '""') + '"'
+
+    @staticmethod
+    def _needs_command_free_transfer(path: str) -> bool:
+        """Return True if path contains characters interpreted by smbclient -c."""
+        return bool(re.search(r'[;!\\\x00\r\n]', path))
+
+    def _download_via_smbget(self, share_path: str, creds_file: str,
+                             remote_file: str, local_file: str) -> bool:
+        """Download a single SMB file via smbget without shell or smbclient -c quoting."""
+        if not shutil.which('smbget'):
+            logger.warning(f"smbget not available for command-free transfer of {remote_file}")
+            return False
+        from urllib.parse import quote
+        clean_share = share_path.lstrip('/')
+        encoded_rel = '/'.join(quote(part, safe='') for part in remote_file.lstrip('/').split('/'))
+        smb_url = f"smb://{clean_share}/{encoded_rel}"
+        cmd = ['smbget', '-q', '-A', creds_file, '-o', local_file, smb_url]
+        result = subprocess.run(cmd, capture_output=True, timeout=300, text=True)
+        if result.returncode != 0:
+            logger.warning(f"smbget DOWNLOAD failed for {remote_file} with rc={result.returncode}: {result.stderr}")
+            return False
+        return os.path.exists(local_file)
     
     def connect(self, share_path: str, username: str, password: str, domain: str = None) -> bool:
         """
@@ -447,6 +469,8 @@ class SMBClient:
         share_path = self._normalize_path(share_path)
         try:
             creds_file = self._write_credentials_file(username, password, domain)
+            if self._needs_command_free_transfer(remote_file):
+                return self._download_via_smbget(share_path, creds_file, remote_file, local_file)
             escaped_remote = self._escape_smb_path(remote_file)
             escaped_local = self._escape_smb_path(local_file)
             cmd = ['smbclient', share_path, '-A', creds_file, '-c', f'get {escaped_remote} {escaped_local}']

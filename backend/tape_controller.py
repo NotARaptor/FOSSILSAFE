@@ -45,6 +45,46 @@ LIBRARY_OFFLINE = "OFFLINE"
 logger = logging.getLogger(__name__)
 
 
+def extract_ltfs_identifiers(output: str) -> Dict[str, Optional[str]]:
+    """Extract barcode, medium label, and mounted volume serial from ltfs output."""
+    ids: Dict[str, Optional[str]] = {'barcode': None, 'medium_label': None, 'serial': None}
+    if not output:
+        return ids
+
+    barcode_match = re.search(r'Tape attribute:\s*Barcode\s*=\s*([^\r\n.]+?)\s*\.?\s*$', output, re.MULTILINE)
+    if barcode_match:
+        val = barcode_match.group(1).strip()
+        if val:
+            ids['barcode'] = val
+
+    label_match = re.search(r'Medium Label\s*=\s*([^\r\n.]+?)\s*\.?\s*$', output, re.MULTILINE)
+    if label_match:
+        val = label_match.group(1).strip()
+        if val:
+            ids['medium_label'] = val
+
+    mounted_match = re.search(r'Volume mounted successfully\.\s*(\S+)\s*:', output)
+    if mounted_match:
+        val = mounted_match.group(1).strip()
+        if val:
+            ids['serial'] = val
+
+    return ids
+
+
+def parse_ltfs_volume_label(output: str) -> Optional[str]:
+    """Extract primary LTFS volume identity from ltfs output."""
+    ids = extract_ltfs_identifiers(output)
+    return ids['barcode'] or ids['medium_label'] or ids['serial']
+
+
+def parse_mt_medium_present(output: str) -> bool:
+    """Return True only when mt status reports an actively loaded ONLINE medium."""
+    if not output:
+        return False
+    return bool(re.search(r'\bONLINE\b', output))
+
+
 class TapeLibraryController:
     """Controller for LTO tape library operations (LTO-5 through LTO-9)"""
     
@@ -89,6 +129,7 @@ class TapeLibraryController:
         self.mounted_tape = None
         self.mounted_tapes = {}
         self.mount_points = {}
+        self._verified_mount_labels = {}
         self.drive_only_mode = False  # True if no changer/library
         self.manual_tape_barcode = None  # For drive-only mode
         self.library_error = None
@@ -456,25 +497,43 @@ class TapeLibraryController:
                 'state': self.get_library_state()
             }
             
-            # Try to get drive model from sg_inq
+            # Try to read vendor/model from sysfs first (no privileges required), then fallback to sg_inq
             try:
-                sg_result = self.command_runner.run(
-                    ['sg_inq', '-i', self.device],
-                    name="sg_inquiry",
-                    allow_retry=True,
-                    lock=self._changer_lock
-                )
-                if sg_result.returncode == 0:
-                    vendor_match = re.search(r'Vendor identification:\s*(.+)', sg_result.stdout)
-                    product_match = re.search(r'Product identification:\s*(.+)', sg_result.stdout)
-                    
-                    if vendor_match:
-                        info['vendor'] = vendor_match.group(1).strip()
-                    if product_match:
-                        info['model'] = product_match.group(1).strip()
+                dev_node = os.path.basename(os.path.realpath(self.device))
+                sys_dev = f"/sys/class/scsi_tape/{dev_node}/device"
+                if os.path.isdir(sys_dev):
+                    vendor_p = os.path.join(sys_dev, "vendor")
+                    model_p = os.path.join(sys_dev, "model")
+                    if os.path.exists(vendor_p):
+                        with open(vendor_p, "r") as vf:
+                            info['vendor'] = vf.read().strip() or info['vendor']
+                    if os.path.exists(model_p):
+                        with open(model_p, "r") as mf:
+                            info['model'] = mf.read().strip() or info['model']
+                    if info['vendor'] != 'Unknown' or info['model'] != 'Unknown':
                         info['name'] = f"{info['vendor']} {info['model']}".strip()
             except Exception:
                 pass
+
+            if info['vendor'] == 'Unknown' or info['model'] == 'Unknown':
+                try:
+                    sg_result = self.command_runner.run(
+                        ['sg_inq', self.device],
+                        name="sg_inquiry",
+                        allow_retry=True,
+                        lock=self._changer_lock
+                    )
+                    if sg_result.returncode == 0:
+                        vendor_match = re.search(r'Vendor identification:\s*(.+)', sg_result.stdout)
+                        product_match = re.search(r'Product identification:\s*(.+)', sg_result.stdout)
+                        if vendor_match:
+                            info['vendor'] = vendor_match.group(1).strip()
+                        if product_match:
+                            info['model'] = product_match.group(1).strip()
+                        if vendor_match or product_match:
+                            info['name'] = f"{info['vendor']} {info['model']}".strip()
+                except Exception:
+                    pass
             
             # Add encryption status
             info['encryption'] = self.get_encryption_status(0)
@@ -562,9 +621,29 @@ class TapeLibraryController:
                 'error': str(e)
             }
     
-    def get_drive_status(self) -> Dict:
+    def get_drive_status(self, drive: int = 0) -> Dict:
         """Get current drive status"""
+        if self.drive_only_mode:
+            dev_path = self._get_device(drive)
+            res = self.command_runner.run(
+                ['sudo', '-n', 'mt', '-f', dev_path, 'status'],
+                timeout=10,
+                name="mt_status",
+                allow_retry=False,
+            )
+            has_medium = res.returncode == 0 and parse_mt_medium_present(res.stdout or "")
+            loaded_bc = self._get_mounted_tape(drive) if has_medium else None
+            return {
+                'available': os.path.exists(dev_path),
+                'in_use': has_medium,
+                'loaded_tape': loaded_bc,
+                'current_tape': loaded_bc,
+                'drive_number': drive,
+                'source_slot': None,
+                'status': 'in_use' if has_medium else 'idle',
+            }
         try:
+            target_drive = self.drive_number if drive == 0 else drive
             result = self._run_mtx_command(['status'])
             if getattr(result, "timed_out", False):
                 return {
@@ -578,8 +657,10 @@ class TapeLibraryController:
                 'available': True,
                 'in_use': False,
                 'loaded_tape': None,
-                'drive_number': self.drive_number,
-                'source_slot': None
+                'current_tape': None,
+                'drive_number': target_drive,
+                'source_slot': None,
+                'status': 'idle',
             }
             
             drive_pattern = re.compile(
@@ -593,7 +674,7 @@ class TapeLibraryController:
                 if not drive_match:
                     continue
                 drive_num = int(drive_match.group(1))
-                if drive_num != self.drive_number:
+                if drive_num != target_drive:
                     continue
                 is_full = drive_match.group(2) == 'Full'
                 source_slot = int(drive_match.group(3)) if drive_match.group(3) else None
@@ -601,7 +682,9 @@ class TapeLibraryController:
                 status['source_slot'] = source_slot
                 if is_full:
                     status['loaded_tape'] = barcode
+                    status['current_tape'] = barcode
                     status['in_use'] = True
+                    status['status'] = 'in_use'
                 break
             
             return status
@@ -692,27 +775,66 @@ class TapeLibraryController:
         except Exception as e:
             raise HardwareError(f"Failed to scan barcodes: {e}")
 
+    @staticmethod
+    def _barcodes_match(expected: Optional[str], detected: Optional[str]) -> bool:
+        """Compare barcodes cleanly, allowing 6-char LTFS volume serials to match full labels."""
+        if not expected or not detected:
+            return False
+        exp = expected.strip().upper()
+        det = detected.strip().upper()
+        if exp == det:
+            return True
+        if len(det) == 6 and len(exp) > 6 and exp.startswith(det):
+            return True
+        if len(exp) == 6 and len(det) > 6 and det.startswith(exp):
+            return True
+        return False
+
     def _get_drive_barcode(self, device: str) -> Optional[str]:
         """
-        Attempt to read barcode from tape drive using tapeinfo (MAM).
+        Attempt to read barcode from tape drive via tapeinfo and MAM (sg_read_attr).
         Returns None if not supported or not found.
         """
+        target_sg = self._get_device_sg(0) or device
         try:
             result = self.command_runner.run(
-                ['tapeinfo', '-f', device],
+                ['sudo', '-n', 'tapeinfo', '-f', target_sg],
                 name="tapeinfo",
                 allow_retry=True,
-                timeout_sec=30
+                timeout=30
             )
-            if result.returncode != 0:
-                return None
-            
-            match = re.search(r'Barcode:\s+(\S+)', result.stdout)
-            if match:
-                return match.group(1).strip()
-            return None
+            if result.returncode == 0 and result.stdout:
+                match = re.search(r'Barcode:\s+(\S+)', result.stdout)
+                if match:
+                    return match.group(1).strip()
         except Exception:
-            return None
+            pass
+
+        # Fallback: query Cartridge Memory (MAM) attributes with retry for post-load settling
+        for attempt in range(3):
+            try:
+                mam_res = self.command_runner.run(
+                    ['sudo', '-n', 'sg_read_attr', target_sg],
+                    name="sg_read_attr",
+                    allow_retry=False,
+                    timeout=15,
+                )
+                if mam_res.returncode == 0 and mam_res.stdout:
+                    text_label = re.search(r'User medium text label:\s*(\S+)', mam_res.stdout, re.I)
+                    if text_label:
+                        return text_label.group(1).strip()
+                    mam_bc = re.search(r'Barcode:\s*(\S+)', mam_res.stdout, re.I)
+                    if mam_bc:
+                        return mam_bc.group(1).strip()
+                    return None
+                err = (mam_res.stderr or mam_res.stdout or '').lower()
+                if ('medium or hardware error' in err or 'not ready' in err) and attempt < 2:
+                    time.sleep(5)
+                    continue
+                break
+            except Exception:
+                break
+        return None
     
     def inventory(self) -> List[Dict]:
         """
@@ -764,37 +886,57 @@ class TapeLibraryController:
         
         return alerts
 
+    def _medium_present(self, drive: int = 0) -> bool:
+        """Check whether an ONLINE medium is seated in the drive."""
+        dev_path = self._get_device(drive)
+        res = self.command_runner.run(
+            ['sudo', '-n', 'mt', '-f', dev_path, 'status'],
+            timeout=10,
+            name="mt_status",
+            allow_retry=False,
+        )
+        return res.returncode == 0 and parse_mt_medium_present(res.stdout or "")
+
+    def ensure_medium_loaded(self, drive: int = 0) -> bool:
+        """Load a cartridge sitting unloaded in the standalone drive bay."""
+        if not self.drive_only_mode:
+            return True
+        if self._medium_present(drive):
+            return True
+        dev_path = self._get_device(drive)
+        res = self.command_runner.run(
+            ['sudo', '-n', 'mt', '-f', dev_path, 'load'],
+            timeout=120,
+            name="mt_load",
+            allow_retry=False,
+        )
+        return res.returncode == 0 and self._medium_present(drive)
+
     def load_tape(self, barcode: str, drive: int = 0) -> bool:
         """
         Load a tape from slot into drive
         
-        In drive-only mode, this verifies that a tape is inserted and sets the barcode.
-        The user must physically insert the tape before calling this.
+        In drive-only mode, this verifies that a tape is inserted and matches barcode.
         
         Args:
             barcode: Tape barcode (e.g., '000001L6')
             drive: Drive number (default 0)
         """
-        # Drive-only mode: verify against hardware if possible
+        # Drive-only mode: verify against hardware
         if self.drive_only_mode:
             self._log_event("info", f"Drive-only mode: Verifying tape '{barcode}' in drive")
-            
-            # 1. Verify drive has a tape
-            status = self.get_drive_status()
-            # If status says empty but we are in drive-only mode, we might need to trust the user 
-            # OR tapeinfo might show it's ready. mtx status often fails on standalone drives.
-            # We'll rely on tapeinfo directly.
-            
-            detected_barcode = self._get_drive_barcode(self.device)
-            
+            if not self._medium_present(drive):
+                raise TapeLoadError(f"No usable cartridge in drive: insert {barcode}")
+
+            detected_barcode = self._get_drive_barcode(self._get_device(drive))
+
             if detected_barcode:
-                 if detected_barcode != barcode:
-                     self._log_event("warning", f"Barcode mismatch! Hardware reports '{detected_barcode}', user claimed '{barcode}'")
-                     raise TapeLoadError(f"Barcode mismatch: Drive reports {detected_barcode}, but you requested {barcode}")
-                 else:
-                     self._log_event("info", f"Barcode verified: {detected_barcode}")
+                if not self._barcodes_match(barcode, detected_barcode):
+                    self._log_event("warning", f"Barcode mismatch! Hardware reports '{detected_barcode}', requested '{barcode}'")
+                    raise TapeLoadError(f"Barcode mismatch: Drive reports {detected_barcode}, but you requested {barcode}")
+                self._log_event("info", f"Barcode verified: {detected_barcode}")
             else:
-                self._log_event("warning", "Could not verify barcode from hardware (MAM empty or drive incorrect). trusting user input.")
+                self._log_event("warning", "MAM barcode unavailable on present online medium; deferring verification to LTFS mount")
 
             self.manual_tape_barcode = barcode
             self._set_mounted_tape(drive, barcode)
@@ -898,11 +1040,28 @@ class TapeLibraryController:
             if self._is_ltfs_mounted(drive=drive):
                 self.unmount_ltfs(drive=drive)
             
-            # Drive-only mode: just clear state, user handles physical removal
+            # Drive-only mode: clear LTFS media removal prevention lock then take drive offline
             if self.drive_only_mode:
-                self._log_event("info", f"Drive-only mode: Please remove tape '{mounted}' from drive")
+                sg_dev = self._get_device_sg(drive)
+                dev_path = self._get_device(drive)
+                if sg_dev:
+                    self.command_runner.run(
+                        ['sudo', '-n', 'sg_prevent', '--allow', sg_dev],
+                        timeout=15,
+                        name="sg_prevent_allow",
+                        allow_retry=False,
+                    )
+                off_res = self.command_runner.run(
+                    ['sudo', '-n', 'mt', '-f', dev_path, 'offline'],
+                    timeout=120,
+                    name="mt_offline",
+                    allow_retry=False,
+                )
                 self._set_mounted_tape(drive, None)
                 self.manual_tape_barcode = None
+                if off_res.returncode != 0:
+                    raise TapeUnloadError(f"Failed to eject drive {drive}: {off_res.stderr or off_res.stdout}")
+                self._log_event("info", f"Tape '{mounted}' unloaded in drive {drive}. Remove cartridge manually when ready.")
                 return True
             
             # Library mode: use changer to unload
@@ -1461,6 +1620,49 @@ class TapeLibraryController:
         except Exception as e:
             raise HardwareError(f"Failed to dump tape {barcode}: {e}")
             
+    def _wait_for_ltfs_daemon_exit(
+        self,
+        mount_point: str,
+        device_path: Optional[str] = None,
+        timeout: int = 180,
+    ) -> bool:
+        """Wait for any ltfs FUSE daemon holding the mountpoint or sg device to exit."""
+        if not os.path.isdir('/proc'):
+            return True
+
+        self_pid = str(os.getpid())
+        wait_start = time.time()
+        while time.time() - wait_start < timeout:
+            ltfs_active = False
+            try:
+                for pid_name in os.listdir('/proc'):
+                    if not pid_name.isdigit() or pid_name == self_pid:
+                        continue
+                    cmd_path = os.path.join('/proc', pid_name, 'cmdline')
+                    try:
+                        with open(cmd_path, 'rb') as f:
+                            raw = f.read().decode('utf-8', errors='ignore')
+                    except OSError:
+                        continue
+                    if 'ltfs' in raw and (
+                        (mount_point and mount_point in raw)
+                        or (device_path and device_path in raw)
+                    ):
+                        ltfs_active = True
+                        break
+            except OSError:
+                return True
+
+            if not ltfs_active:
+                return True
+            time.sleep(1)
+
+        logger.warning(
+            f"Timed out after {timeout}s waiting for ltfs daemon on {mount_point} "
+            f"(device={device_path or 'any'}) to exit"
+        )
+        return False
+
     def mount_ltfs(self, barcode: str = None, drive: int = 0) -> str:
         """
         Mount tape with LTFS
@@ -1498,9 +1700,16 @@ class TapeLibraryController:
                 else:
                     raise
             
-            # Check if already mounted
+            # Check if already mounted and verified for requested barcode
+            verified_labels = getattr(self, '_verified_mount_labels', None)
+            if verified_labels is None:
+                verified_labels = {}
+                self._verified_mount_labels = verified_labels
             if self._is_ltfs_mounted(drive=drive, mount_point=mount_point):
-                return mount_point
+                if not barcode or self._barcodes_match(barcode, verified_labels.get(drive) or mounted):
+                    return mount_point
+                # Requested a specific different barcode: unmount stale mount before re-mounting
+                self.unmount_ltfs(mount_point=mount_point, drive=drive)
 
             if not self._find_fusermount():
                 raise TapeMountError("LTFS mount unavailable (fusermount not present).")
@@ -1520,18 +1729,44 @@ class TapeLibraryController:
                 '-o',
                 'devname=' + device_path
             ]
-            
+
+            self._wait_for_ltfs_daemon_exit(mount_point, device_path=device_path, timeout=60)
             result = self.command_runner.run(cmd, name="ltfs")
 
             if result.returncode != 0:
                 raise TapeMountError(f"ltfs mount failed: {result.stderr or result.stdout}")
-            
+
+            # Verify volume identity from LTFS output when a target barcode was requested
+            ltfs_output = f"{result.stdout or ''}\n{result.stderr or ''}"
+            ids = extract_ltfs_identifiers(ltfs_output)
+            detected_label = ids['barcode'] or ids['medium_label'] or ids['serial']
+            if barcode:
+                mismatch = False
+                if ids['barcode']:
+                    mismatch = not self._barcodes_match(barcode, ids['barcode'])
+                elif ids['medium_label'] or ids['serial']:
+                    mismatch = not (
+                        self._barcodes_match(barcode, ids['medium_label'])
+                        or self._barcodes_match(barcode, ids['serial'])
+                    )
+                if mismatch:
+                    try:
+                        self.unmount_ltfs(mount_point=mount_point, drive=drive)
+                    except Exception:
+                        pass
+                    self._set_mounted_tape(drive, None)
+                    verified_labels.pop(drive, None)
+                    raise TapeLoadError(f"Volume label mismatch: mounted {detected_label}, requested {barcode}")
+            verified_labels[drive] = ids['barcode'] or ids['serial'] or ids['medium_label'] or mounted or barcode
+
             # Wait for mount to be ready
             time.sleep(2)
             
             print(f"✓ Tape mounted at {mount_point}")
             return mount_point
             
+        except TapeLoadError:
+            raise
         except Exception as e:
             raise TapeMountError(f"Failed to mount LTFS: {e}")
 
@@ -1585,59 +1820,49 @@ class TapeLibraryController:
                     )
             
             print("✓ LTFS OS unmount completed")
-            
-            # CRITICAL FIX: The OS umount unmaps the filesystem almost immediately,
-            # but the physical tape drive continues writing the LTFS index blocks to tape
-            # for up to 60+ seconds. We MUST wait for the drive to truly finish before
-            # returning, otherwise subsequent `mtx unload` commands will crash with "Device busy".
-            logger.info("Waiting for LTFS index flush to complete on hardware...")
-            import time
+
+            # Wait for the ltfs FUSE daemon to finish flushing its index and close /dev/sg*
+            logger.info("Waiting for LTFS index flush and daemon exit on hardware...")
             device_sg = self._get_device_sg(drive)
-            if device_sg and os.path.exists(device_sg):
+            daemon_exited = self._wait_for_ltfs_daemon_exit(
+                mount_point, device_path=device_sg, timeout=180
+            )
+            if daemon_exited:
+                time.sleep(2)
+
+            probe_target = device_sg if (device_sg and os.path.exists(device_sg)) else self._get_device(drive)
+            if probe_target and os.path.exists(probe_target):
                 wait_start = time.time()
-                timeout = 180  # Max 3 minutes to flush index
-                
+                timeout = 120
                 while time.time() - wait_start < timeout:
-                    # check if the device is responsive to sg_logs
                     prob_res = self.command_runner.run(
-                        ['sudo', 'sg_logs', '--page=0x38', self._get_device(drive)],
+                        ['sudo', 'sg_logs', '--page=0x38', probe_target],
                         timeout=10,
                         name="sg_logs_probe",
                         allow_retry=False
                     )
-                    
                     if prob_res.returncode == 0:
                         logger.info(f"Hardware index flush complete after {int(time.time() - wait_start)}s.")
                         break
-                    
                     err = (prob_res.stderr or prob_res.stdout or "").lower()
                     if "busy" in err or "device or resource busy" in err:
-                        time.sleep(2)  # Still writing index, wait
+                        time.sleep(2)
                     elif prob_res.returncode == 127:
-                        # sg_logs missing, try mt status as fallback
                         mt_res = self.command_runner.run(
                             ['sudo', 'mt', '-f', self._get_device(drive), 'status'],
                             timeout=10,
                             name="mt_status_probe",
                             allow_retry=False
                         )
-                        if mt_res.returncode == 0:
-                            # If mt works but doesn't report busy, we might be safe or mt just isn't detailed enough.
-                            # We'll wait at least 30s total if we can't get a definitive 'busy' signal.
-                            if time.time() - wait_start > 30:
-                                time.sleep(5) # Add a small sleep to avoid thrashing
-                            else:
-                                time.sleep(5)
-                        else:
-                            # Both failed, fallback to simple sleep if we haven't waited long enough
-                            if time.time() - wait_start < 45:
-                                time.sleep(5)
-                            else:
-                                break
+                        if mt_res.returncode == 0 or time.time() - wait_start >= 45:
+                            break
+                        time.sleep(5)
                     else:
-                        # Some other error happened, maybe the device node vanished, safe to break
                         break
-                            
+
+            if hasattr(self, '_verified_mount_labels'):
+                self._verified_mount_labels.pop(drive, None)
+
             print("✓ LTFS unmount fully completed")
             return True
             

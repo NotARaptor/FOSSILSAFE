@@ -130,7 +130,10 @@ class RestoreService:
                 self.backup_engine.start_restore_job(restore_id, encryption_password=encryption_password)
 
         threading.Thread(target=run_restore, daemon=True).start()
-        return True, {"restore_id": restore_id}
+        required_tapes = list(dict.fromkeys(
+            f.get('tape_barcode') for f in restore_files if f.get('tape_barcode') and f.get('tape_barcode') != 'SYSTEM'
+        ))
+        return True, {"restore_id": restore_id, "required_tapes": required_tapes}
 
     def get_restore_jobs(self, limit: int = 50) -> List[Dict]:
         """Get all restore jobs."""
@@ -144,9 +147,10 @@ class RestoreService:
         """Confirm a tape for a restore job with full legacy logic."""
         if self.advanced_restore_engine:
             try:
+                if getattr(self.tape_controller, 'drive_only_mode', False) and hasattr(self.tape_controller, 'ensure_medium_loaded'):
+                    self.tape_controller.ensure_medium_loaded(0)
                 self.tape_controller.load_tape(barcode)
-            except Exception as e:
-                # We don't return here as it might be manually loaded
+            except Exception:
                 pass
             confirmed = self.advanced_restore_engine.confirm_tape_ready(restore_id, barcode)
             if not confirmed:

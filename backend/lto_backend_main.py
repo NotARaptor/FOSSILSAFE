@@ -3634,13 +3634,34 @@ def get_cleaning_tapes():
 # Notifications API
 # =============================================================================
 
+def _mask_notifications_config(notifications: Dict) -> Dict:
+    """Return a copy of notification config with stored SMTP password masked."""
+    masked = json.loads(json.dumps(notifications or {}))
+    smtp_cfg = masked.get('smtp')
+    if isinstance(smtp_cfg, dict) and smtp_cfg.get('password'):
+        smtp_cfg['password'] = '***REDACTED***'
+    return masked
+
+
+def _decrypt_notifications_config(notifications: Dict) -> Dict:
+    """Return a copy of notification config with encrypted SMTP password decrypted."""
+    from backend.utils.encryption import decrypt_secret
+    resolved = json.loads(json.dumps(notifications or {}))
+    smtp_cfg = resolved.get('smtp')
+    if isinstance(smtp_cfg, dict) and smtp_cfg.get('password'):
+        smtp_cfg['password'] = decrypt_secret(smtp_cfg['password'])
+    return resolved
+
+
 @app.route('/api/notifications/settings')
+@require_admin
 def get_notification_settings():
-    """Get notification configuration."""
+    """Get notification configuration (secrets masked)."""
     try:
-        settings = get_settings()
-        notifications = settings.get('notifications', {})
-        return jsonify({'success': True, 'settings': notifications})
+        if not db:
+            return _make_error_response("db_unavailable", "Database unavailable", 503)
+        notifications = db.get_setting('notifications', {}) or {}
+        return jsonify({'success': True, 'settings': _mask_notifications_config(notifications)})
     except Exception as e:
         app.logger.exception("Failed to get notification settings")
         return _make_error_response("settings_error", str(e), 500)
@@ -3648,25 +3669,32 @@ def get_notification_settings():
 @app.route('/api/notifications/settings', methods=['POST'])
 @require_admin
 def update_notification_settings():
-    """Update notification configuration."""
+    """Update notification configuration (encrypting SMTP password at rest)."""
     try:
+        if not db:
+            return _make_error_response("db_unavailable", "Database unavailable", 503)
         payload = request.get_json()
         if not payload:
             return _make_error_response("invalid_request", "Request body is required", 400)
-        
-        # Get current settings
-        settings = get_settings()
-        
-        # Update notifications section
-        settings['notifications'] = payload
-        
-        # Save settings
-        save_settings(settings)
-        
-        # Reload notification manager with new config
+
+        from backend.utils.encryption import encrypt_secret
+        existing = db.get_setting('notifications', {}) or {}
+        to_store = json.loads(json.dumps(payload))
+        smtp_new = to_store.get('smtp')
+        if isinstance(smtp_new, dict):
+            pw = smtp_new.get('password')
+            if pw in (None, '', '***REDACTED***'):
+                existing_pw = (existing.get('smtp') or {}).get('password')
+                if existing_pw:
+                    smtp_new['password'] = existing_pw
+            else:
+                smtp_new['password'] = encrypt_secret(str(pw))
+
+        db.set_setting('notifications', to_store)
+
         from backend.notifications.manager import notification_manager
-        notification_manager.load_config(payload)
-        
+        notification_manager.load_config(_decrypt_notifications_config(to_store))
+
         log_info("Notification settings updated", 'system')
         return jsonify({'success': True})
     except Exception as e:
@@ -3678,21 +3706,19 @@ def update_notification_settings():
 def test_notification():
     """Test notification delivery."""
     try:
+        if not db:
+            return _make_error_response("db_unavailable", "Database unavailable", 503)
         payload = request.get_json()
         if not payload:
             return _make_error_response("invalid_request", "Request body is required", 400)
         
-        provider_type = payload.get('provider')  # 'smtp' or 'webhook'
+        provider_type = payload.get('provider')  # 'smtp', 'webhook', or 'snmp'
         if not provider_type:
             return _make_error_response("invalid_request", "Provider type is required", 400)
         
-        # Get current settings
-        settings = get_settings()
-        notifications = settings.get('notifications', {})
-        
-        # Load config and test
+        notifications = db.get_setting('notifications', {}) or {}
         from backend.notifications.manager import notification_manager
-        notification_manager.load_config(notifications)
+        notification_manager.load_config(_decrypt_notifications_config(notifications))
         
         success, message = notification_manager.test_provider(provider_type)
         
@@ -4401,7 +4427,7 @@ def initialize_single_tape(barcode):
 
         if run_async:
             try:
-                job_id = _create_internal_job(
+                job_id = job_service.create_internal_job(
                     f"Initialize tape {barcode}",
                     "tape_initialize",
                     [barcode],
@@ -4414,23 +4440,23 @@ def initialize_single_tape(barcode):
 
             def _do_initialize():
                 try:
-                    if _is_internal_job_cancelled(job_id):
-                        _mark_internal_job_cancelled(job_id, f"Initialization for {barcode} cancelled before start")
+                    if job_service.is_internal_job_cancelled(job_id):
+                        job_service.mark_internal_job_cancelled(job_id, f"Initialization for {barcode} cancelled before start")
                         return
-                    _update_job_with_log(job_id, "running", f"Initializing tape {barcode}")
-                    _set_job_progress(job_id, "formatting", f"Formatting tape {barcode}")
-                    _add_job_log(job_id, "info", f"Initializing tape {barcode} on drive {drive}")
+                    job_service.update_job_with_log(job_id, "running", f"Initializing tape {barcode}")
+                    job_service.set_job_progress(job_id, "formatting", f"Formatting tape {barcode}")
+                    job_service.add_job_log(job_id, "info", f"Initializing tape {barcode} on drive {drive}")
                     tape_controller.load_tape(barcode, drive)
                     tape_controller.format_tape(barcode, drive=drive)
                     _refresh_tape_ltfs_metadata(barcode, drive)
                     db.update_tape_status(barcode, 'available')
                     db.update_tape_usage(barcode, 0)
                     db.update_job_progress(job_id, files_written=1)
-                    _set_job_progress(job_id, "completed", f"Tape {barcode} initialized", level="success")
-                    _update_job_with_log(job_id, "completed", f"Tape {barcode} initialized", "success")
+                    job_service.set_job_progress(job_id, "completed", f"Tape {barcode} initialized", level="success")
+                    job_service.update_job_with_log(job_id, "completed", f"Tape {barcode} initialized", "success")
                     log_success(f"Tape {barcode} initialized successfully", 'setup')
                 except Exception as exc:
-                    _update_job_with_log(job_id, "error", f"Failed to initialize tape {barcode}: {exc}", "error")
+                    job_service.update_job_with_log(job_id, "error", f"Failed to initialize tape {barcode}: {exc}", "error")
                     log_error(f"Failed to initialize tape {barcode}: {exc}", 'setup')
                 finally:
                     try:
@@ -4438,7 +4464,7 @@ def initialize_single_tape(barcode):
                     except Exception:
                         pass
                     _reconcile_library_state("initialize cleanup", expected_barcode=barcode, drive=drive)
-                    _internal_job_cancel_flags.pop(job_id, None)
+                    job_service.cleanup_job_flag(job_id)
                     drive_lock.release()
 
             threading.Thread(target=_do_initialize, daemon=True).start()
@@ -4594,7 +4620,7 @@ def initialize_app(config=None):
         Flask app instance
     """
     global db, db_unavailable_reason, source_manager, source_manager_unavailable_reason
-    global checkpoint_manager, log_manager, metrics_service, csrf, api_key_rate_limiter, library_manager
+    global checkpoint_manager, log_manager, metrics_service, csrf, api_key_rate_limiter, library_manager, webhook_service
     
     # Initialize CSRF protection (if not already initialized)
     if csrf is None:
@@ -4609,14 +4635,27 @@ def initialize_app(config=None):
         app.config['WTF_CSRF_SSL_STRICT'] = True
         if os.environ.get("FOSSILSAFE_DISABLE_CSRF") == "1" or app.debug:
             app.config['WTF_CSRF_ENABLED'] = False
-        csrf = CSRFProtect(app)
+
+        class _ApiKeyAwareCSRF(CSRFProtect):
+            """Allow header-based API key or Bearer token clients to bypass CSRF checks while enforcing cookies everywhere."""
+            def protect(self):
+                if _is_authorized_request(request):
+                    return
+                auth_hdr = request.headers.get('Authorization', '')
+                if auth_hdr.lower().startswith('bearer '):
+                    token = auth_hdr.split(' ', 1)[1].strip()
+                    from backend.auth import get_auth_manager
+                    mgr = get_auth_manager()
+                    if mgr and mgr.validate_session(token):
+                        return
+                return super().protect()
+
+        csrf = _ApiKeyAwareCSRF(app)
         
         # Exempt specific endpoints from CSRF
         csrf.exempt('backend.routes.system.get_healthz')
         csrf.exempt('backend.routes.auth.get_csrf_token')
         csrf.exempt(auth_bp)        # Auth endpoints use Bearer tokens, not CSRF cookies
-        csrf.exempt(tapes_bp)
-        csrf.exempt(diagnostics_bp)
         csrf.exempt(get_spanning_status)
         csrf.exempt(request_tape_change)
         csrf.exempt(provide_next_tape)
@@ -4710,9 +4749,17 @@ def initialize_app(config=None):
         app.register_blueprint(webhooks_bp)
         app.register_blueprint(backup_sets_bp)
     
-    # Initialize Webhook Service
+    # Initialize Webhook & Notification Services
     webhook_service = init_webhook_service(db)
     app.config['webhook_service'] = webhook_service
+    try:
+        if db:
+            saved_notif = db.get_setting('notifications', {}) or {}
+            if saved_notif:
+                from backend.notifications.manager import notification_manager
+                notification_manager.load_config(_decrypt_notifications_config(saved_notif))
+    except Exception as notif_init_err:
+        log_warning(f"Failed to load notification settings: {notif_init_err}", 'system')
     
     # Store in app context for route access
     app.db = db
@@ -4912,7 +4959,7 @@ def initialize_tape_controller() -> Dict[str, Optional[str]]:
     Returns:
         Dictionary describing tape hardware availability
     """
-    global tape_controller, library_manager, backup_engine, advanced_restore_engine, duplication_engine, streaming_pipeline, scheduler, autopilot, preflight_checker, autodetect_no_hardware_logged
+    global tape_controller, library_manager, backup_engine, advanced_restore_engine, duplication_engine, streaming_pipeline, scheduler, autopilot, preflight_checker, autodetect_no_hardware_logged, webhook_service
 
     # Ensure dependencies are initialized
     if db is None:

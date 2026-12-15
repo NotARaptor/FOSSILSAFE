@@ -136,6 +136,22 @@ class BackupScheduler:
                 if schedule.get('enabled'):
                     self._add_schedule_job(schedule)
 
+    def reload_schedules(self):
+        """Synchronize APScheduler jobs with enabled schedules in the database."""
+        with self._lock:
+            for job_id in list(self._loaded_schedules.values()):
+                try:
+                    self.scheduler.remove_job(job_id)
+                except JobLookupError:
+                    pass
+                except Exception:
+                    pass
+            self._loaded_schedules.clear()
+            schedules = self.db.get_schedules()
+            for schedule in schedules:
+                if schedule.get('enabled'):
+                    self._add_schedule_job(schedule)
+
     def _add_schedule_job(self, schedule):
         """Add a single schedule to APScheduler."""
         schedule_id = schedule.get('id')

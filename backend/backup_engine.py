@@ -31,6 +31,7 @@ from enum import Enum
 import logging
 import random
 from backend.services.hook_service import hook_service
+from backend.drive_reservations import drive_reservations
 
 logger = logging.getLogger(__name__)
 
@@ -690,37 +691,15 @@ class BackupEngine:
              return
 
         self.db.log_entry('info', 'archival', f"Executing archival deletion for job {job_id}")
-        
-        # Get files from snapshot
-        snapshots = self.db.get_backup_snapshots(job_id)
-        if not snapshots:
-             self.db.log_entry('error', 'archival', f"No snapshot found for job {job_id}")
-             return
-             
-        # Use first snapshot (usually only one per job)
-        snapshot = snapshots[0]
-        manifest_path = snapshot.get('manifest_path')
-        if not manifest_path or not os.path.exists(manifest_path):
-             self.db.log_entry('error', 'archival', f"Manifest missing for job {job_id}")
-             return
-             
-        try:
-            with open(manifest_path, 'r') as f:
-                manifest = json.load(f)
-        except Exception as e:
-            self.db.log_entry('error', 'archival', f"Failed to load manifest: {e}")
-            return
 
-        source_path = manifest.get('sources', [''])[0]
-        files = manifest.get('files', [])
-        
-        # Determine source type and credentials
         source_id = job.get('source_id')
         source = self.source_manager.get_source(source_id, include_password=True) if self.source_manager else None
         if not source:
-             self.db.log_entry('error', 'archival', f"Source not found for archival deletion")
-             return
+            self.db.log_entry('error', 'archival', "Source not found for archival deletion")
+            return
 
+        source_path = source.get('source_path') or job.get('smb_path') or ''
+        job_files = self.db.get_files_by_job(job_id) or []
         source_type = source.get('source_type', 'smb')
         deleted_count = 0
         failed_count = 0
@@ -732,12 +711,13 @@ class BackupEngine:
                 'domain': source.get('domain', '')
             }
             
-            for file_entry in files:
-                # Only delete files that were actually backed up (not skipped)
-                if file_entry.get('reason') and file_entry.get('reason') != PLAN_REASON_NEW and file_entry.get('reason') != PLAN_REASON_CHANGED and file_entry.get('reason') != PLAN_REASON_MISSING:
-                     continue
-                     
-                rel_path = file_entry.get('path') 
+            for file_entry in job_files:
+                rel_path = file_entry.get('file_path_on_tape')
+                if not rel_path and file_entry.get('file_path'):
+                    fp = file_entry['file_path']
+                    rel_path = os.path.relpath(fp, source_path) if source_path and fp.startswith(source_path) else fp
+                if not rel_path:
+                    continue
                 
                 success = self.smb_client.delete_file(source_path, credentials['username'], credentials['password'], rel_path, credentials['domain'])
                 if success:
@@ -1384,7 +1364,18 @@ class BackupEngine:
             raise Exception(f"Source type '{source_type}' not supported for backups")
         
         main_mount_point = None
+        drive_reserved = False
         try:
+            acquired, busy_reason = drive_reservations.acquire(
+                drive,
+                "backup",
+                job_id,
+                detail=f"tapes={','.join(str(t) for t in tapes)}",
+            )
+            if not acquired:
+                raise RuntimeError(busy_reason or f"Drive {drive} is busy")
+            drive_reserved = True
+
             # Handle NFS mounting for the whole job
             if source_type == 'nfs':
                 success, mount_result = NFSSource.mount(
@@ -1617,8 +1608,9 @@ class BackupEngine:
                 progress.current_file = state.get('current_file', '')
                 progress.errors = state.get('errors', [])
             
-            # Spanning flow (if multiple tapes and spanning_manager available)
-            if self.spanning_manager and len(tapes) > 1 and not (job.get('duplicate') or is_streaming_enabled(self.db)):
+            # Spanning flow (only when multi_tape_mode is explicitly configured as tar)
+            multi_tape_mode = (self.db.get_setting('multi_tape_mode', 'ltfs') or 'ltfs').lower()
+            if self.spanning_manager and len(tapes) > 1 and multi_tape_mode == 'tar' and not (job.get('duplicate') or is_streaming_enabled(self.db)):
                 self.db.add_job_log(job_id, "info", "Using tar-based multi-tape spanning")
                 success = self._backup_with_tar(
                     job_id=job_id,
@@ -1670,6 +1662,7 @@ class BackupEngine:
                 tape_bytes_written = 0
                 tape_used = 0
                 tape_capacity = 0
+                tape_used_measured = False
                 tape_written_files: List[Dict] = []
 
                 try:
@@ -1715,13 +1708,39 @@ class BackupEngine:
                         current_tape_idx += 1
                         continue
 
-                    # Get tape capacity
+                    # Measure actual LTFS volume capacity and free space
                     tape_info = self.db.get_tape(tape_barcode)
                     tape_capacity = tape_info.get('capacity_bytes', 0) if tape_info else 0
                     tape_used = tape_info.get('used_bytes', 0) if tape_info else 0
-                    tape_available = tape_capacity - tape_used - MIN_FREE_SPACE_BUFFER
-                    
+                    try:
+                        if mount_point and os.path.exists(mount_point):
+                            st = os.statvfs(mount_point)
+                            measured_total = int(st.f_frsize * st.f_blocks)
+                            measured_avail = int(st.f_frsize * st.f_bavail)
+                            measured_used = max(0, measured_total - measured_avail)
+                            if measured_total > 0:
+                                tape_capacity = measured_total
+                                tape_used = measured_used
+                                tape_used_measured = True
+                                try:
+                                    self.db.execute(
+                                        "UPDATE tapes SET capacity_bytes = ? WHERE barcode = ?",
+                                        (measured_total, tape_barcode),
+                                    )
+                                    self.db.commit()
+                                except Exception:
+                                    pass
+                    except Exception as stat_err:
+                        logger.warning(f"statvfs failed for {mount_point}: {stat_err}")
+
+                    tape_available = max(0, tape_capacity - tape_used - MIN_FREE_SPACE_BUFFER) if tape_capacity > 0 else 0
                     self.db.add_job_log(job_id, "info", f"Tape {tape_barcode}: capacity={tape_capacity}, used={tape_used}, available={tape_available}")
+                    if tape_available <= 0:
+                        err_msg = f"No usable tape capacity available on {tape_barcode} (capacity={tape_capacity}, used={tape_used})"
+                        self.db.add_job_log(job_id, "error", err_msg)
+                        progress.errors.append({'type': 'no_capacity', 'tape': tape_barcode, 'error': err_msg})
+                        current_tape_idx += 1
+                        continue
 
                     if resume_state and tape_barcode == resume_current_tape:
                         try:
@@ -1733,6 +1752,8 @@ class BackupEngine:
                             logger.warning(f"Failed to read resume tape usage: {e}")
 
                     # Backup files to this tape
+                    consecutive_error_msg = None
+                    consecutive_error_count = 0
                     while file_idx < len(files_to_backup) and tape_bytes_written < tape_available:
                         file_info = files_to_backup[file_idx]
                         file_path = file_info.get('path', '')
@@ -1770,6 +1791,8 @@ class BackupEngine:
                         self.db.add_job_log(job_id, "info", f"Backing up file {file_idx+1}/{len(files_to_backup)}: {file_path} ({file_size} bytes)")
                         self._emit_job_update(job_id, 'running', f'Backing up: {file_path}')
 
+                        switch_to_next_tape = False
+                        abort_tape_errors = False
                         try:
                             success, checksum, tape_position = self._backup_single_file(
                                 job_id, file_info, smb_path, credentials,
@@ -1777,6 +1800,8 @@ class BackupEngine:
                             )
 
                             if success:
+                                consecutive_error_msg = None
+                                consecutive_error_count = 0
                                 # Record in database
                                 self.db.add_archived_file(
                                     job_id=job_id,
@@ -1809,31 +1834,63 @@ class BackupEngine:
                                 if progress.processed_files % 10 == 0:
                                     self._update_progress(job_id)
                             else:
-                                self.db.add_job_log(job_id, "error", f"Backup failed for {file_path}: {checksum}")
+                                err_str = str(checksum or '')
+                                err_lower = err_str.lower()
+                                if 'no space left' in err_lower or 'enospc' in err_lower or 'end of medium' in err_lower or 'errno 28' in err_lower:
+                                    self.db.add_job_log(job_id, "warning", f"Tape {tape_barcode} reached end of space while writing {file_path}; switching tape")
+                                    switch_to_next_tape = True
+                                else:
+                                    self.db.add_job_log(job_id, "error", f"Backup failed for {file_path}: {checksum}")
+                                    err_entry = {
+                                        'type': 'backup_failed',
+                                        'file': file_path,
+                                        'path': file_path,
+                                        'size': file_size,
+                                        'error': checksum,
+                                    }
+                                    progress.errors.append(err_entry)
+                                    failed_files.append(err_entry)
+                                    if err_str == consecutive_error_msg:
+                                        consecutive_error_count += 1
+                                    else:
+                                        consecutive_error_msg = err_str
+                                        consecutive_error_count = 1
+                                    if consecutive_error_count >= 5:
+                                        self.db.add_job_log(job_id, "error", f"Aborting tape {tape_barcode} after {consecutive_error_count} consecutive identical write errors: {err_str}")
+                                        abort_tape_errors = True
+
+                        except Exception as e:
+                            err_str = str(e)
+                            err_lower = err_str.lower()
+                            if 'no space left' in err_lower or 'enospc' in err_lower or 'end of medium' in err_lower or 'errno 28' in err_lower:
+                                self.db.add_job_log(job_id, "warning", f"Tape {tape_barcode} reached end of space while writing {file_path}; switching tape")
+                                switch_to_next_tape = True
+                            else:
+                                logger.exception(f"Exception during backup of {file_path}")
+                                self.db.add_job_log(job_id, "error", f"Exception backing up {file_path}: {e}")
                                 err_entry = {
-                                    'type': 'backup_failed',
+                                    'type': 'backup_exception',
                                     'file': file_path,
                                     'path': file_path,
                                     'size': file_size,
-                                    'error': checksum,
+                                    'error': err_str,
                                 }
                                 progress.errors.append(err_entry)
                                 failed_files.append(err_entry)
+                                if err_str == consecutive_error_msg:
+                                    consecutive_error_count += 1
+                                else:
+                                    consecutive_error_msg = err_str
+                                    consecutive_error_count = 1
+                                if consecutive_error_count >= 5:
+                                    self.db.add_job_log(job_id, "error", f"Aborting tape {tape_barcode} after {consecutive_error_count} consecutive identical write errors: {err_str}")
+                                    abort_tape_errors = True
 
-                        except Exception as e:
-                            logger.exception(f"Exception during backup of {file_path}")
-                            self.db.add_job_log(job_id, "error", f"Exception backing up {file_path}: {e}")
-                            err_entry = {
-                                'type': 'backup_exception',
-                                'file': file_path,
-                                'path': file_path,
-                                'size': file_size,
-                                'error': str(e),
-                            }
-                            progress.errors.append(err_entry)
-                            failed_files.append(err_entry)
-                        
+                        if switch_to_next_tape:
+                            break
                         file_idx += 1
+                        if abort_tape_errors:
+                            break
 
                         # Update progress
                         self._update_progress(job_id)
@@ -1841,6 +1898,25 @@ class BackupEngine:
                         # Checkpoint periodically
                         if progress.processed_files % CHECKPOINT_INTERVAL == 0:
                             self._save_checkpoint(job_id, file_idx, tape_barcode, file_path)
+
+                    # Sequential end-of-tape verification BEFORE catalog write and unmount
+                    if verify and mount_point and tape_written_files and not self.cancel_flags[job_id].is_set():
+                        self._emit_job_update(job_id, 'running', f'Verifying {len(tape_written_files)} file(s) on {tape_barcode}...')
+                        verify_failed = self._verify_tape_contents(
+                            job_id=job_id,
+                            tape_barcode=tape_barcode,
+                            mount_point=mount_point,
+                            written_files=tape_written_files,
+                            compression=compression,
+                            encryption=encryption,
+                            encryption_password=encryption_password,
+                        )
+                        if verify_failed:
+                            failed_set = {f['path'] for f in verify_failed}
+                            tape_written_files = [f for f in tape_written_files if f['path'] not in failed_set]
+                            succeeded_paths.difference_update(failed_set)
+                            progress.errors.extend(verify_failed)
+                            failed_files.extend(verify_failed)
 
                     # Write per-job catalog to tape BEFORE unmounting
                     if mount_point and tape_written_files:
@@ -1890,7 +1966,8 @@ class BackupEngine:
 
                     if tape_loaded:
                         try:
-                            self.db.update_tape_usage(tape_barcode, tape_used + tape_bytes_written)
+                            if tape_used_measured or tape_bytes_written > 0:
+                                self.db.update_tape_usage(tape_barcode, tape_used + tape_bytes_written)
                             self.db.update_tape_status(tape_barcode, 'available')
                         except Exception as e:
                             logger.error(f"Failed to update tape usage: {e}")
@@ -2012,12 +2089,78 @@ class BackupEngine:
             if self.webhook_service:
                 self.webhook_service.trigger_event("JOB_FAILED", {"job_id": job_id, "error": str(e)})
         finally:
+            if drive_reserved:
+                drive_reservations.release(drive, job_id)
             if main_mount_point:
                 try:
                     NFSSource.unmount(main_mount_point)
                 except Exception as cleanup_e:
                     logger.error(f"Failed to unmount NFS source: {cleanup_e}")
 
+
+    def _write_to_tape(self, src_path: str, dest_path: str) -> None:
+        """Copy file contents and mtime to LTFS without preserving restrictive source mode bits."""
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        if os.path.exists(dest_path):
+            try:
+                os.chmod(dest_path, 0o644)
+            except OSError:
+                pass
+        shutil.copyfile(src_path, dest_path)
+        st = os.stat(src_path)
+        os.utime(dest_path, (st.st_atime, st.st_mtime))
+        try:
+            os.chmod(dest_path, 0o644)
+        except OSError:
+            pass
+
+    def _verify_tape_contents(
+        self,
+        job_id: int,
+        tape_barcode: str,
+        mount_point: str,
+        written_files: List[Dict],
+        compression: str,
+        encryption: str,
+        encryption_password: Optional[str] = None,
+    ) -> List[Dict]:
+        """Sequentially verify all written files on a mounted tape before catalog write."""
+        failures: List[Dict] = []
+        total = len(written_files)
+        for idx, entry in enumerate(written_files, 1):
+            rel_path = entry.get('file_path_on_tape') or entry.get('path') or ''
+            expected_hash = entry.get('checksum')
+            dest_path = os.path.join(mount_point, rel_path.lstrip('/'))
+            try:
+                if not os.path.exists(dest_path):
+                    raise FileNotFoundError(f"Written file missing on tape: {rel_path}")
+                with tempfile.TemporaryDirectory() as verify_tmp:
+                    verify_path = dest_path
+                    if encryption == 'software' and encryption_password:
+                        decrypted_temp = os.path.join(verify_tmp, 'decrypted.tmp')
+                        salt = EncryptionManager.read_salt(dest_path)
+                        key, _ = EncryptionManager.derive_key(encryption_password, salt)
+                        manager = EncryptionManager(key)
+                        manager.decrypt_file(dest_path, decrypted_temp)
+                        verify_path = decrypted_temp
+                    if compression and compression != 'none':
+                        verify_path = self._decompress_file(verify_path, compression, output_dir=verify_tmp)
+                    actual_hash = self.calculate_checksum(verify_path)
+                if expected_hash and actual_hash != expected_hash:
+                    raise ValueError(f"Checksum mismatch for {rel_path}: expected {expected_hash}, got {actual_hash}")
+            except Exception as exc:
+                err_msg = f"Verification failed: {exc}"
+                self.db.add_job_log(job_id, "error", f"{rel_path}: {err_msg}")
+                failures.append({
+                    'type': 'verify_failed',
+                    'file': rel_path,
+                    'path': rel_path,
+                    'size': entry.get('size', 0),
+                    'error': err_msg,
+                })
+            if idx % 500 == 0 or idx == total:
+                self.db.add_job_log(job_id, "info", f"Verifying {tape_barcode}: {idx}/{total}")
+        return failures
 
     def _backup_single_file(self, job_id: int, file_info: dict, smb_path: str,
                            credentials: dict, mount_point: str, 
@@ -2097,61 +2240,21 @@ class BackupEngine:
                 # No file-level modification needed here, but we mark it for verification logic
                 pass
             
-            # Copy to tape
+            # Copy to tape (content + mtime only, never inherit read-only source mode bits)
             dest_path = os.path.join(mount_point, file_path)
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            
             try:
-                shutil.copy2(final_file, dest_path)
+                self._write_to_tape(final_file, dest_path)
             except Exception as e:
                 return False, f"Tape write failed: {e}", None
-            
-            # Verify on tape if requested
+
             if verify:
                 try:
-                    verify_path = dest_path
-                    if encryption_password:
-                        # Decrypt to temp
-                        decrypted_temp = dest_path + '.dec.tmp'
-                        try:
-                            salt = EncryptionManager.read_salt(dest_path)
-                            key, _ = EncryptionManager.derive_key(encryption_password, salt)
-                            manager = EncryptionManager(key)
-                            manager.decrypt_file(dest_path, decrypted_temp)
-                            verify_path = decrypted_temp
-                        except Exception as e:
-                            return False, f"Verification decryption failed: {e}", None
-
-                    if compression and compression != 'none':
-                        # Decompress and verify
-                        decompressed = self._decompress_file(verify_path, compression)
-                        # If we decrypted, verify_path was a temp file, remove it
-                        if verify_path != dest_path:
-                            try:
-                                os.remove(verify_path)
-                            except OSError:
-                                pass
-                        verify_path = decompressed
-                    
-                    # Now calculate checksum of the plaintext result
-                    reconstructed_checksum = self.calculate_checksum(verify_path)
-                    
-                    # Cleanup temp verify files
-                    if verify_path != dest_path:
-                        try:
-                            os.remove(verify_path)
-                        except OSError:
-                            pass
-                    
-                    if reconstructed_checksum != checksum:
-                         try:
-                             os.remove(dest_path)
-                         except OSError:
-                             pass
-                         return False, "Verification failed: checksum mismatch", None
-                         
+                    expected_written_size = os.path.getsize(final_file)
+                    actual_written_size = os.stat(dest_path).st_size
+                    if actual_written_size != expected_written_size:
+                        return False, f"Size mismatch after write ({actual_written_size} != {expected_written_size})", None
                 except Exception as e:
-                    return False, f"Verification failed: {e}", None
+                    return False, f"Post-write size check failed: {e}", None
 
 
             tape_position = self._get_tape_position(dest_path)
@@ -2188,9 +2291,12 @@ class BackupEngine:
         
         return output_path
     
-    def _decompress_file(self, file_path: str, compression: str) -> str:
-        """Decompress a file"""
-        output_path = file_path + '.decompressed'
+    def _decompress_file(self, file_path: str, compression: str, output_dir: Optional[str] = None) -> str:
+        """Decompress a file into output_dir when provided (never alongside read-only/tape media)."""
+        if output_dir:
+            output_path = os.path.join(output_dir, os.path.basename(file_path) + '.decompressed')
+        else:
+            output_path = file_path + '.decompressed'
         
         if compression == 'zstd':
             subprocess.run(['zstd', '-d', '-f', '-q', file_path, '-o', output_path], check=True)

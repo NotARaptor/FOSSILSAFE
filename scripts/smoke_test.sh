@@ -111,7 +111,10 @@ status_code() {
   local output_file
   output_file="$(mktemp)"
   local code
-  code="$("${CURL_BIN}" -sS --max-time 5 -o "${output_file}" -w "%{http_code}" "$@" "${url}" || echo "000")"
+  if ! code="$("${CURL_BIN}" -sS --max-time 5 -o "${output_file}" -w "%{http_code}" "$@" "${url}" 2>/dev/null)"; then
+    code="${code:-000}"
+  fi
+  code="${code:-000}"
   echo "${code}" "${output_file}"
 }
 

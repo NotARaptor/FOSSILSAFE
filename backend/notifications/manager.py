@@ -1,12 +1,15 @@
 """
 Notification manager to coordinate notification providers.
 """
+import logging
 import threading
 from typing import Dict, Any, List, Tuple
 from backend.notifications.base import NotificationProvider
 from backend.notifications.smtp_notifier import SMTPNotifier
 from backend.notifications.webhook_notifier import WebhookNotifier
 from backend.notifications.snmp_notifier import SnmpNotifier
+
+logger = logging.getLogger(__name__)
 
 
 class NotificationManager:
@@ -36,20 +39,18 @@ class NotificationManager:
         self.config = config
         self.providers = []
         
-        # Initialize SMTP provider if configured
-        smtp_config = config.get('smtp', {})
-        if smtp_config.get('enabled'):
-            self.providers.append(SMTPNotifier(smtp_config))
-        
-        # Initialize Webhook provider if configured
-        webhook_config = config.get('webhook', {})
-        if webhook_config.get('enabled'):
-            self.providers.append(WebhookNotifier(webhook_config))
-
-        # Initialize SNMP provider if configured
-        snmp_config = config.get('snmp', {})
-        if snmp_config.get('enabled'):
-            self.providers.append(SnmpNotifier(snmp_config))
+        # Initialize providers with per-provider fault isolation
+        for key, provider_cls in (
+            ('smtp', SMTPNotifier),
+            ('webhook', WebhookNotifier),
+            ('snmp', SnmpNotifier),
+        ):
+            provider_cfg = config.get(key, {})
+            if isinstance(provider_cfg, dict) and provider_cfg.get('enabled'):
+                try:
+                    self.providers.append(provider_cls(provider_cfg))
+                except Exception as exc:
+                    logger.warning(f"Failed to initialize {key} notification provider: {exc}")
     
     def send_notification(self, event_type: str, data: Dict[str, Any]) -> List[Tuple[str, bool, str]]:
         """

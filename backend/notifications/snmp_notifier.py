@@ -2,10 +2,6 @@
 SNMP Trap notification provider.
 """
 from typing import Dict, Any, Tuple, Optional
-from pysnmp.hlapi import (
-    SnmpEngine, CommunityData, UdpTransportTarget, ContextData,
-    NotificationType, ObjectIdentity, OctetString
-)
 from backend.notifications.base import NotificationProvider
 
 class SnmpNotifier(NotificationProvider):
@@ -37,6 +33,14 @@ class SnmpNotifier(NotificationProvider):
             return False, "SNMP notifier is disabled"
             
         try:
+            try:
+                from pysnmp.hlapi import (
+                    SnmpEngine, CommunityData, UdpTransportTarget, ContextData,
+                    NotificationType, ObjectIdentity, OctetString
+                )
+            except Exception as imp_err:
+                return False, f"SNMP library unavailable: {imp_err}"
+
             target_ip = self.config.get('target_ip')
             target_port = int(self.config.get('target_port', 162))
             community = self.config.get('community', 'public')
@@ -85,6 +89,14 @@ class SnmpNotifier(NotificationProvider):
     def test_connection(self) -> Tuple[bool, str]:
         """Test SNMP configuration by sending a generic test trap."""
         try:
+            try:
+                from pysnmp.hlapi import (
+                    SnmpEngine, CommunityData, UdpTransportTarget, ContextData,
+                    NotificationType, ObjectIdentity, OctetString
+                )
+            except Exception as imp_err:
+                return False, f"SNMP library unavailable: {imp_err}"
+
             target_ip = self.config.get('target_ip')
             if not target_ip:
                 return False, "Target IP not configured"

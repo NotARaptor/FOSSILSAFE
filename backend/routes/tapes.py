@@ -576,6 +576,17 @@ def bulk_move_tapes():
     except Exception as e:
         return error_response(str(e))
 
+def forget_tape_contents(db, barcode: str) -> None:
+    """Clear archived catalog entries for a formatted/wiped tape."""
+    if hasattr(db, 'delete_archived_files_for_tape'):
+        db.delete_archived_files_for_tape(barcode)
+    elif hasattr(db, 'clear_tape_files'):
+        db.clear_tape_files(barcode)
+    else:
+        db.execute("DELETE FROM archived_files WHERE tape_barcode = ?", (barcode,))
+        db.commit()
+
+
 @tapes_bp.route('/api/library/bulk-format', methods=['POST'])
 @tapes_bp.route('/api/tapes/<barcode>/format', methods=['POST'])
 @require_admin
@@ -648,6 +659,7 @@ def format_tape(barcode=None):
                         capacity = tape_controller.get_capacity_bytes_for_generation(tape_controller._parse_generation(b))
                         db_conn.execute("UPDATE tapes SET capacity_bytes = ?, used_bytes = 0, ltfs_formatted = 1, status = 'available' WHERE barcode = ?", (capacity, b))
                         db_conn.commit()
+                        forget_tape_contents(db, b)
                         db.update_tape_trust_status(b, 'trusted')
                     except Exception as db_err:
                         job_service.update_job_with_log(job_id, "running", f"Warning: Failed to reset DB state for {b}: {db_err}")
@@ -778,10 +790,15 @@ def wipe_tape(barcode=None):
                     try:
                         tape_controller.wipe_tape(b, drive=drive, mode=erase_mode)
                         
-                        # Apply wiped state to database
+                        # Apply wiped state to database (preserve physical capacity_bytes; mark ltfs_formatted per mode)
                         try:
-                            db.execute("UPDATE tapes SET capacity_bytes = 0, used_bytes = 0, ltfs_formatted = 0, status = 'available', volume_name = '' WHERE barcode = ?", (b,))
+                            formatted_flag = 1 if erase_mode == 'format' else 0
+                            db.execute(
+                                "UPDATE tapes SET used_bytes = 0, ltfs_formatted = ?, status = 'available', volume_name = '' WHERE barcode = ?",
+                                (formatted_flag, b),
+                            )
                             db.commit()
+                            forget_tape_contents(db, b)
                             db.update_tape_trust_status(b, 'trusted')
                         except Exception as db_err:
                             logger.error(f"Failed to reset database state for wiped tape {b}: {db_err}")

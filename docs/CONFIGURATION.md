@@ -36,7 +36,7 @@ The installer always writes **lowercase** keys and removes any legacy uppercase 
       "mkltfs": 3600
     },
     "erase_timeout_seconds": 7200,
-    "mtx_unload_order": "drive_slot",
+    "mtx_unload_order": "slot_drive",
     "scan_mode_default": "deep",
     "deep_scan_interval_seconds": 60
   },
@@ -80,7 +80,7 @@ Key details:
 - **`diagnostics_dir`**: Directory for diagnostics reports and artifacts.
 - **`allowed_origins`**: CORS allowlist (array of strings).
 - **`tape.*`**: Optional tape device and timeout configuration.
-  - **`tape.mtx_unload_order`**: `drive_slot` (default) or `slot_drive` for libraries that invert `mtx unload` argument order.
+  - **`tape.mtx_unload_order`**: `slot_drive` (default) or `drive_slot` for libraries that invert `mtx unload` argument order.
   - **`tape.scan_mode_default`**: Default scan mode for `/api/library/scan` (`fast` or `deep`).
   - **`tape.deep_scan_interval_seconds`**: Minimum seconds between deep scans (inventory + status).
 

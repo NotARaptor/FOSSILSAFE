@@ -2,7 +2,7 @@ import os
 
 bind = f"{os.getenv('FOSSILSAFE_BACKEND_BIND', '127.0.0.1')}:{os.getenv('FOSSILSAFE_BACKEND_PORT', '5000')}"
 worker_class = "gthread"
-threads = 4
+threads = int(os.environ.get("FOSSILSAFE_GUNICORN_THREADS", "32"))
 workers = 1
 timeout = 120
 keepalive = 5

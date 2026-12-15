@@ -19,6 +19,8 @@ fossilsafe ALL=(root) NOPASSWD: /usr/bin/umount /mnt/fossilsafe/external/*
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/umount -f /mnt/fossilsafe/external/*
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/umount /mnt/ltfs*
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/umount -f /mnt/ltfs*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/umount /var/lib/fossilsafe/mnt/drive_*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/umount -f /var/lib/fossilsafe/mnt/drive_*
 
 # Tape/LTFS operations
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/ltfs -o devname=* /mnt/ltfs*
@@ -29,8 +31,16 @@ fossilsafe ALL=(root) NOPASSWD: /usr/bin/ltfsck *
 fossilsafe ALL=(root) NOPASSWD: /usr/local/bin/ltfsck *
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/sg_logs --page=0x38 /dev/*
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/sg_requests --progress /dev/*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/sg_prevent --allow /dev/*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/sg_read_attr /dev/*
+fossilsafe ALL=(root) NOPASSWD: /usr/sbin/tapeinfo -f /dev/*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/tapeinfo -f /dev/*
 fossilsafe ALL=(root) NOPASSWD: /bin/mt -f /dev/* status
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/mt -f /dev/* status
+fossilsafe ALL=(root) NOPASSWD: /bin/mt -f /dev/* load
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/mt -f /dev/* load
+fossilsafe ALL=(root) NOPASSWD: /bin/mt -f /dev/* offline
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/mt -f /dev/* offline
 
 # External media - restricted to read-only or nosuid
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/mount -o *nosuid\,nodev* /dev/sd[a-z][0-9] /mnt/fossilsafe/external/*

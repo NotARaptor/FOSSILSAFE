@@ -17,7 +17,7 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
     const [jobType, setJobType] = useState('backup')
     const [sources, setSources] = useState<any[]>([])
     const [selectedSourceId, setSelectedSourceId] = useState<number | null>(null)
-    const [compression, setCompression] = useState('zstd')
+    const [compression, setCompression] = useState('none')
     const [frequency, setFrequency] = useState<Frequency>('daily')
     const [time, setTime] = useState('02:00')
     const [dayOfWeek, setDayOfWeek] = useState('mon')
@@ -55,7 +55,7 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
         setSelectedSourceId(null)
         setFrequency('daily')
         setTime('02:00')
-        setCompression('zstd')
+        setCompression('none')
         setError('')
     }
 
@@ -94,6 +94,7 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
                 name,
                 cron,
                 job_type: jobType,
+                backup_mode: jobType === 'archive' ? 'full' : 'full',
                 source_id: selectedSourceId,
                 compression: compression,
                 enabled: true

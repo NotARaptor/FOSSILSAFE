@@ -10,30 +10,57 @@ from backend.notifications.base import NotificationProvider
 
 class SMTPNotifier(NotificationProvider):
     """Email notification provider using SMTP."""
-    
+
+    def _normalized_settings(self) -> Dict[str, Any]:
+        """Support both backend (smtp_server/use_tls) and UI (host/port/user/encryption) keys."""
+        cfg = self.config or {}
+        server = cfg.get('smtp_server') or cfg.get('host') or ''
+        port = int(cfg.get('smtp_port') or cfg.get('port') or 587)
+        username = cfg.get('username') or cfg.get('user') or ''
+        password = cfg.get('password') or ''
+        from_addr = cfg.get('from_address') or cfg.get('from_email') or username
+        to_addr = cfg.get('to_address') or cfg.get('to_email') or ''
+        encryption = str(cfg.get('encryption') or '').lower()
+        use_tls = cfg.get('use_tls')
+        if use_tls is None:
+            use_tls = encryption in ('tls', 'starttls', 'ssl', '')
+        use_ssl = (port == 465) or (encryption == 'ssl')
+        return {
+            'server': server,
+            'port': port,
+            'username': username,
+            'password': password,
+            'from_addr': from_addr,
+            'to_addr': to_addr,
+            'use_tls': bool(use_tls),
+            'use_ssl': use_ssl,
+        }
+
+    @staticmethod
+    def _open_client(settings: Dict[str, Any]):
+        """Open SMTP or SMTP_SSL connection according to port/encryption mode."""
+        if settings['use_ssl']:
+            return smtplib.SMTP_SSL(settings['server'], settings['port'], timeout=10)
+        client = smtplib.SMTP(settings['server'], settings['port'], timeout=10)
+        if settings['use_tls']:
+            client.starttls()
+        return client
+
     def send(self, event_type: str, data: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
         """Send email notification."""
         if not self.is_enabled():
             return False, "SMTP notifier is disabled"
         
         try:
-            # Get configuration
-            smtp_server = self.config.get('smtp_server')
-            smtp_port = self.config.get('smtp_port', 587)
-            username = self.config.get('username')
-            password = self.config.get('password')
-            from_addr = self.config.get('from_address', username)
-            to_addr = self.config.get('to_address')
-            use_tls = self.config.get('use_tls', True)
-            
-            if not all([smtp_server, username, password, to_addr]):
+            s = self._normalized_settings()
+            if not all([s['server'], s['to_addr']]):
                 return False, "SMTP configuration incomplete"
             
             # Create message
             msg = MIMEMultipart('alternative')
             msg['Subject'] = self.format_event_title(event_type, data)
-            msg['From'] = from_addr
-            msg['To'] = to_addr
+            msg['From'] = s['from_addr'] or s['to_addr']
+            msg['To'] = s['to_addr']
             
             # Plain text version
             text_body = self.format_event_message(event_type, data)
@@ -45,11 +72,9 @@ class SMTPNotifier(NotificationProvider):
             html_part = MIMEText(html_body, 'html')
             msg.attach(html_part)
             
-            # Send email
-            with smtplib.SMTP(smtp_server, smtp_port, timeout=10) as server:
-                if use_tls:
-                    server.starttls()
-                server.login(username, password)
+            with self._open_client(s) as server:
+                if s['username'] and s['password']:
+                    server.login(s['username'], s['password'])
                 server.send_message(msg)
             
             return True, None
@@ -64,19 +89,13 @@ class SMTPNotifier(NotificationProvider):
     def test_connection(self) -> Tuple[bool, str]:
         """Test SMTP connection."""
         try:
-            smtp_server = self.config.get('smtp_server')
-            smtp_port = self.config.get('smtp_port', 587)
-            username = self.config.get('username')
-            password = self.config.get('password')
-            use_tls = self.config.get('use_tls', True)
-            
-            if not all([smtp_server, username, password]):
+            s = self._normalized_settings()
+            if not s['server']:
                 return False, "SMTP configuration incomplete"
             
-            with smtplib.SMTP(smtp_server, smtp_port, timeout=10) as server:
-                if use_tls:
-                    server.starttls()
-                server.login(username, password)
+            with self._open_client(s) as server:
+                if s['username'] and s['password']:
+                    server.login(s['username'], s['password'])
             
             return True, "SMTP connection successful"
             

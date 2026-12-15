@@ -18,7 +18,7 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
     const [jobType, setJobType] = useState('backup')
     const [sources, setSources] = useState<any[]>([])
     const [selectedSourceId, setSelectedSourceId] = useState<number | null>(null)
-    const [compression, setCompression] = useState('zstd')
+    const [compression, setCompression] = useState('none')
     const [frequency, setFrequency] = useState<Frequency>('daily')
     const [time, setTime] = useState('02:00')
     const [dayOfWeek, setDayOfWeek] = useState('mon')
@@ -33,7 +33,7 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
                 setName(schedule.name || '')
                 setJobType(schedule.job_type || 'backup')
                 setSelectedSourceId(schedule.source_id || null)
-                setCompression(schedule.compression || 'zstd')
+                setCompression(schedule.compression || 'none')
                 parseCron(schedule.cron)
             }
         }
@@ -113,6 +113,7 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
                 name,
                 cron,
                 job_type: jobType,
+                backup_mode: schedule?.backup_mode || 'full',
                 source_id: selectedSourceId,
                 compression: compression,
             }

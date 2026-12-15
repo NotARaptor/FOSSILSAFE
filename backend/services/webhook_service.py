@@ -24,25 +24,46 @@ class WebhookService:
         return cls._instance
     
     def __init__(self, db=None):
+        if db is not None or not self._initialized:
+            self.db = db
         if self._initialized:
             return
-        self.db = db
         self._initialized = True
         logger.info("WebhookService initialized")
 
     def trigger_event(self, event_type: str, payload: Dict[str, Any]):
-        """Trigger a webhook event asynchronously."""
-        if not self.db:
-            logger.warning("WebhookService: No database connection")
-            return
-
+        """Trigger a webhook and notification event asynchronously."""
         thread = threading.Thread(target=self._dispatch_event, args=(event_type, payload))
         thread.daemon = True
         thread.start()
 
+    @staticmethod
+    def _normalize_notification_event(event_type: str) -> str:
+        mapping = {
+            'JOB_START': 'job_started',
+            'JOB_STARTED': 'job_started',
+            'JOB_COMPLETED': 'job_completed',
+            'JOB_FAILED': 'job_failed',
+            'TAPE_CHANGE_REQUIRED': 'tape_needed',
+            'TAPE_NEEDED': 'tape_needed',
+            'RESTORE_COMPLETED': 'restore_completed',
+            'RESTORE_FAILED': 'restore_failed',
+        }
+        return mapping.get((event_type or '').upper(), (event_type or '').lower())
+
     def _dispatch_event(self, event_type: str, payload: Dict[str, Any]):
         """Internal dispatcher that runs in a background thread."""
         try:
+            try:
+                from backend.notifications.manager import notification_manager
+                if notification_manager.providers:
+                    norm_event = self._normalize_notification_event(event_type)
+                    notification_manager.send_notification(norm_event, dict(payload or {}))
+            except Exception as notif_err:
+                logger.warning(f"Notification dispatch error: {notif_err}")
+
+            if not self.db:
+                return
             webhooks = self.db.get_webhooks(active_only=True)
             if not webhooks:
                 return

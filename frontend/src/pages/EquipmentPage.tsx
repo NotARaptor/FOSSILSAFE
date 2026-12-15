@@ -53,10 +53,16 @@ export default function EquipmentPage() {
             return;
         }
 
+        let isInitial = true;
         const fetchData = async () => {
-            setLoading(true);
-            const driveRes = await api.getDriveHealth();
-            const statsRes = await api.getSystemStats();
+            if (isInitial) {
+                setLoading(true);
+                isInitial = false;
+            }
+            const [driveRes, statsRes] = await Promise.all([
+                api.getDriveHealth(),
+                api.getSystemStats(),
+            ]);
 
             if (driveRes.success && driveRes.data) {
                 setDrives(driveRes.data.drives.map(d => ({
@@ -74,11 +80,13 @@ export default function EquipmentPage() {
             }
 
             if (statsRes.success && statsRes.data) {
+                const libInfo = (statsRes.data as any).library_info;
+                const isDriveOnly = Boolean(libInfo?.drive_only);
                 setLibraries([{
-                    id: 'LIB-DEFAULT',
-                    name: 'Integrated Library',
+                    id: isDriveOnly ? 'DRIVE-ONLY' : 'LIB-DEFAULT',
+                    name: isDriveOnly ? 'Standalone Drive' : (libInfo?.name || 'Integrated Library'),
                     status: 'Active',
-                    slots: `${statsRes.data.tapes_online} / ${statsRes.data.total_slots}`,
+                    slots: isDriveOnly ? '0 / 0' : `${statsRes.data.tapes_online} / ${statsRes.data.total_slots}`,
                     drives: driveRes.data?.drives.length || 0
                 }]);
             }

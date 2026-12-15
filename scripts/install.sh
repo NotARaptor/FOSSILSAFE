@@ -2242,6 +2242,7 @@ fi
 ok "Virtual environment ready at ${VENV_DIR}."
 
 install -d -m 0750 -o root -g "${SERVICE_USER}" "$(dirname "${CONFIG_PATH}")"
+install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "$(dirname "${CONFIG_PATH}")/hooks.d"
 install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DATA_DIR}"
 DB_DIR="$(dirname "${DB_PATH}")"
 install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DB_DIR}"
@@ -2867,10 +2868,10 @@ if [[ -x "${SCRIPT_DIR}/smoke_test.sh" ]]; then
   set -e
   if [[ "${smoke_status}" -ne 0 ]]; then
     err "Smoke tests failed (exit ${smoke_status})."
-    err "Smoke test command: env ${smoke_env[*]} ${SCRIPT_DIR}/smoke_test.sh"
+    err "Smoke test command: env API_KEY=<redacted> BACKEND_PORT=${BACKEND_PORT} UI_PORT=${UI_PORT} HEADLESS=${HEADLESS} PYTHON_BIN=${VENV_DIR}/bin/python ${SCRIPT_DIR}/smoke_test.sh"
     err "Smoke test output (tail):"
     tail -n 120 "${smoke_output}" >&2 || true
-    err "Rerun command: env ${smoke_env[*]} ${SCRIPT_DIR}/smoke_test.sh"
+    err "Rerun command: env API_KEY=<redacted> BACKEND_PORT=${BACKEND_PORT} UI_PORT=${UI_PORT} HEADLESS=${HEADLESS} PYTHON_BIN=${VENV_DIR}/bin/python ${SCRIPT_DIR}/smoke_test.sh"
     rm -f "${smoke_output}"
     record_failure "smoke tests" "${smoke_status}"
     exit "${smoke_status}"

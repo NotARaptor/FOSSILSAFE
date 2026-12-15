@@ -235,6 +235,7 @@ class CatalogRebuildEngine:
             return 0
         
         total_imported = 0
+        cleared_tapes = set()
         
         for catalog in self.discovered_catalogs:
             trust_level = catalog.get('_trust_level') or get_trust_level(catalog)
@@ -249,18 +250,25 @@ class CatalogRebuildEngine:
                 backup_set_id = catalog['backup_set_id']
                 job_id = catalog.get('job_id', 0)
                 sources = catalog.get('sources', [])
+                tape_barcode = catalog.get('tape_barcode', '')
                 
+                # Replace prior rebuilt entries for this tape once per import cycle
+                if tape_barcode and tape_barcode not in cleared_tapes:
+                    self.db.execute("DELETE FROM archived_files WHERE tape_barcode = ?", (tape_barcode,))
+                    cleared_tapes.add(tape_barcode)
+
                 # Add backup set
                 self.db.add_backup_set(backup_set_id, sources)
                 
-                # Add files
+                # Add files (supporting both legacy and DB column key aliases)
                 for file_entry in catalog.get('files', []):
-                    file_path = file_entry.get('path') or file_entry.get('file_path_on_tape') or ''
+                    file_path = file_entry.get('file_path') or file_entry.get('path') or file_entry.get('file_path_on_tape') or ''
                     if not file_path:
                         continue
                     file_name = os.path.basename(file_path)
                     file_ext = os.path.splitext(file_name)[1].lower() if '.' in file_name else ''
-                    file_mtime = file_entry.get('mtime') or file_entry.get('date')
+                    file_size = file_entry.get('file_size') if file_entry.get('file_size') is not None else file_entry.get('size', 0)
+                    file_mtime = file_entry.get('file_mtime') or file_entry.get('mtime') or file_entry.get('date')
                     file_path_on_tape = file_entry.get('file_path_on_tape') or file_path
                     self.db.execute("""
                         INSERT OR IGNORE INTO archived_files 
@@ -272,10 +280,10 @@ class CatalogRebuildEngine:
                         file_path,
                         file_name,
                         file_ext,
-                        file_entry.get('size', 0),
+                        file_size,
                         file_mtime,
                         file_entry.get('checksum', ''),
-                        catalog.get('tape_barcode', ''),
+                        tape_barcode,
                         file_path_on_tape,
                         file_entry.get('tape_position'),
                         backup_set_id

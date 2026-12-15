@@ -47,6 +47,7 @@ class ConnectionPool:
         self.timeout = timeout
         self._pool = queue.Queue(maxsize=pool_size)
         self._all_connections = []
+        self._checked_out: Dict[int, tuple] = {}
         self._lock = threading.Lock()
         self._local = threading.local()
         self._closed = False
@@ -114,6 +115,27 @@ class ConnectionPool:
                 if len(self._all_connections) < self.pool_size:
                     conn = self._create_connection()
 
+        # Reclaim connections leaked by dead background threads before blocking
+        if conn is None:
+            reclaimed = []
+            with self._lock:
+                for cid, (c_obj, owner_thread) in list(self._checked_out.items()):
+                    if owner_thread is not None and not owner_thread.is_alive():
+                        reclaimed.append(c_obj)
+                        del self._checked_out[cid]
+            for c_obj in reclaimed:
+                try:
+                    c_obj.rollback()
+                    self._pool.put(c_obj, block=False)
+                except Exception:
+                    try:
+                        c_obj.close()
+                    except Exception:
+                        pass
+                    with self._lock:
+                        if c_obj in self._all_connections:
+                            self._all_connections.remove(c_obj)
+
         # Wait if still no connection
         if conn is None:
             try:
@@ -125,6 +147,8 @@ class ConnectionPool:
             except queue.Empty:
                 raise TimeoutError(f"Could not get database connection within {self.timeout}s")
 
+        with self._lock:
+            self._checked_out[id(conn)] = (conn, threading.current_thread())
         self._local.conn = conn
         return conn
     
@@ -151,6 +175,8 @@ class ConnectionPool:
         """Return a connection to the pool."""
         if self._closed or conn is None:
             return
+        with self._lock:
+            self._checked_out.pop(id(conn), None)
         # Clear any stale thread-local reference
         if hasattr(self._local, 'conn') and self._local.conn is conn:
             self._local.conn = None
@@ -745,7 +771,7 @@ class Database:
                 cron TEXT NOT NULL,
                 tapes TEXT,
                 verify BOOLEAN DEFAULT 1,
-                compression TEXT DEFAULT 'zstd',
+                compression TEXT DEFAULT 'none',
                 duplicate BOOLEAN DEFAULT 0,
                 drive INTEGER DEFAULT 0,
                 backup_mode TEXT DEFAULT 'full',
@@ -1254,10 +1280,14 @@ class Database:
                  drive_index, location_type, trust_status)
                 VALUES (?, ?, ?, ?, ?, 0, 0, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(barcode) DO UPDATE SET
-                    generation = excluded.generation,
+                    generation = CASE
+                        WHEN excluded.generation IS NOT NULL AND excluded.generation != 'Unknown'
+                        THEN excluded.generation
+                        ELSE COALESCE(tapes.generation, excluded.generation)
+                    END,
                     status = excluded.status,
                     slot = excluded.slot,
-                    capacity_bytes = COALESCE(tapes.capacity_bytes, excluded.capacity_bytes),
+                    capacity_bytes = COALESCE(NULLIF(tapes.capacity_bytes, 0), excluded.capacity_bytes),
                     alias = COALESCE(excluded.alias, tapes.alias),
                     ltfs_formatted = COALESCE(tapes.ltfs_formatted, excluded.ltfs_formatted),
                     ltfs_verified_at = COALESCE(tapes.ltfs_verified_at, excluded.ltfs_verified_at),
@@ -1443,7 +1473,7 @@ class Database:
         
         cursor.execute('''
             SELECT * FROM jobs 
-            WHERE status IN ('running', 'pending', 'queued', 'paused', 'blocked', 'cancel_requested')
+            WHERE status IN ('running', 'pending', 'queued', 'paused', 'blocked', 'waiting_for_tape', 'cancel_requested')
             ORDER BY started_at DESC
         ''')
         rows = cursor.fetchall()
@@ -2329,7 +2359,7 @@ class Database:
     # Schedule operations
     def create_schedule(self, name: str, source_id: str,
                        cron: str, tapes: List[str], verify: bool = True,
-                       compression: str = 'zstd', duplicate: bool = False,
+                       compression: str = 'none', duplicate: bool = False,
                        enabled: bool = True, source_config: Dict = None,
                        drive: int = 0, backup_mode: str = 'full') -> int:
         """
@@ -2528,7 +2558,8 @@ class Database:
             timestamp_field = 'completed_at'
 
         if timestamp_field:
-            fields.append(f'{timestamp_field} = CURRENT_TIMESTAMP')
+            fields.append(f'{timestamp_field} = ?')
+            values.append(now_utc_iso())
 
         values.append(restore_id)
         sql = f"UPDATE restore_jobs SET {', '.join(fields)} WHERE id = ?"
@@ -2692,16 +2723,18 @@ class Database:
         return cursor.lastrowid
 
     def get_job_logs(self, job_id: int, limit: int = 200) -> List[Dict]:
-        """Get recent logs for a job."""
+        """Get recent logs for a job in chronological order."""
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute('''
             SELECT * FROM job_logs
             WHERE job_id = ?
-            ORDER BY timestamp ASC
+            ORDER BY id DESC
             LIMIT ?
         ''', (job_id, limit))
-        return [dict(row) for row in cursor.fetchall()]
+        rows = [dict(row) for row in cursor.fetchall()]
+        rows.reverse()
+        return rows
 
     # ==========================================================================
     # File Search (using archived_files)
@@ -3033,7 +3066,7 @@ class Database:
         entries = [dict(row) for row in cursor.fetchall()]
         
         if not entries:
-            return {'valid': True, 'total_entries': 0, 'verified': 0}
+            return {'valid': True, 'empty': True, 'total_entries': 0, 'verified': 0}
         
         previous_hash = ''
         verified_count = 0
@@ -3702,7 +3735,8 @@ class Database:
             timestamp_field = 'completed_at'
 
         if timestamp_field:
-            fields.append(f'{timestamp_field} = CURRENT_TIMESTAMP')
+            fields.append(f'{timestamp_field} = ?')
+            values.append(now_utc_iso())
 
         values.append(job_id)
         sql = f"UPDATE jobs SET {', '.join(fields)} WHERE id = ?"
