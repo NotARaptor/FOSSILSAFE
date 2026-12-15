@@ -1,0 +1,52 @@
+[Unit]
+Description=FossilSafe LTO Backup Appliance
+Documentation=https://fossilsafe.io
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{SERVICE_USER}}
+Group={{SERVICE_GROUP}}
+SupplementaryGroups={{TAPE_GROUP}}
+WorkingDirectory={{INSTALL_DIR}}
+Environment=PYTHONPATH={{INSTALL_DIR}}
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=FOSSILSAFE_CONFIG_PATH={{CONFIG_PATH}}
+Environment=FOSSILSAFE_DATA_DIR={{DATA_DIR}}
+Environment=FOSSILSAFE_BACKEND_BIND={{BACKEND_BIND}}
+Environment=FOSSILSAFE_BACKEND_PORT={{BACKEND_PORT}}
+Environment=FOSSILSAFE_SKIP_SHUTDOWN_UNLOAD=0
+Environment=PYTHONUNBUFFERED=1
+# Ensure mount/log/data directories exist before systemd mount namespace setup (+ runs as root)
+ExecStartPre=+/bin/mkdir -p {{DATA_DIR}} /var/log/fossilsafe /mnt/fossilsafe/nfs /mnt/fossilsafe/smb /mnt/fossilsafe/external /mnt/ltfs
+ExecStartPre=+/bin/chown {{SERVICE_USER}}:{{SERVICE_GROUP}} {{DATA_DIR}} /var/log/fossilsafe /mnt/fossilsafe /mnt/fossilsafe/nfs /mnt/fossilsafe/smb /mnt/fossilsafe/external /mnt/ltfs
+ExecStart={{VENV_DIR}}/bin/gunicorn -c {{INSTALL_DIR}}/gunicorn.conf.py backend.wsgi_safe:app
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=300
+KillSignal=SIGTERM
+KillMode=process
+
+# Security hardening:
+# Keep ProtectSystem=strict, ProtectHome=true, PrivateTmp=true, and ProtectControlGroups=true.
+# Prefix optional runtime ReadWritePaths with '-' so systemd never aborts with 226/NAMESPACE
+# if a mount directory has not been created yet.
+# Delegate privileged mount/umount/LTFS calls via least-privilege /etc/sudoers.d/fossilsafe
+# instead of granting CAP_SYS_ADMIN directly to the web process.
+# Omit ProtectKernelTunables, ProtectKernelModules, LockPersonality, and RestrictRealtime
+# because systemd implies NoNewPrivileges=yes with those flags, which would block sudo.
+NoNewPrivileges=false
+RestrictSUIDSGID=false
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectControlGroups=true
+ReadWritePaths={{DATA_DIR}} {{INSTALL_DIR}} -/var/log/fossilsafe -/mnt/fossilsafe -/mnt/ltfs -/etc/fossilsafe
+DeviceAllow=/dev/fuse rw
+DeviceAllow=char-sg rw
+DeviceAllow=char-st rw
+DeviceAllow=char-ch rw
+
+[Install]
+WantedBy=multi-user.target
