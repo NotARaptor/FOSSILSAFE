@@ -1,0 +1,257 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+import SettingsPage from '../pages/SettingsPage'
+import CreateScheduleModal from '../components/schedules/CreateScheduleModal'
+import EditScheduleModal from '../components/schedules/EditScheduleModal'
+import { BrowserUploadStep } from '../components/BrowserUploadStep'
+import BackupSetsPage from '../pages/BackupSetsPage'
+import SetupWizard from '../pages/SetupWizard'
+import { ToastProvider } from '../contexts/ToastContext'
+import { AuthProvider } from '../contexts/AuthContext'
+import { api } from '../lib/api'
+
+vi.mock('../lib/demoMode', () => ({
+  useDemoMode: () => ({ isDemoMode: false, toggleDemoMode: vi.fn() }),
+}))
+
+vi.mock('../contexts/AuthContext', () => ({
+  useAuth: () => ({ user: { id: 1, username: 'admin', role: 'admin' }, logout: vi.fn() }),
+  AuthProvider: ({ children }: any) => children,
+}))
+
+function wrap(ui: React.ReactNode, initialEntries: string[] = ['/']) {
+  return render(
+    <MemoryRouter initialEntries={initialEntries}>
+      <AuthProvider>
+        <ToastProvider>{ui}</ToastProvider>
+      </AuthProvider>
+    </MemoryRouter>
+  )
+}
+
+describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API errors', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('SettingsPage handles partial Notifications response without crashing, omits duplicate Sign Out, and formats Audit Log timestamp + CSV', async () => {
+    vi.spyOn(api, 'getNotificationSettings').mockResolvedValue({
+      success: true,
+      data: {
+        settings: { smtp: { enabled: true, host: 'mail.example.com', port: 587 } } as any,
+      },
+    })
+    vi.spyOn(api, 'getAuditLog').mockResolvedValue({
+      success: true,
+      data: {
+        entries: [{ timestamp: '2026-12-16T09:15:00Z', username: 'admin', action: 'login', detail: 'OK' }],
+      } as any,
+    })
+    vi.spyOn(api, 'getComplianceStats').mockResolvedValue({ success: true, data: {} })
+    vi.spyOn(api, 'getAuditVerificationHistory').mockResolvedValue({ success: true, data: { history: [] } })
+
+    wrap(<SettingsPage />, ['/settings?tab=Notifications'])
+    await waitFor(() => expect(screen.getByText('SNMP Traps')).toBeInTheDocument())
+    expect(screen.queryByRole('button', { name: /Sign Out/i })).not.toBeInTheDocument()
+
+    // Switch to Audit Log -> must not show Invalid Date
+    fireEvent.click(screen.getByRole('button', { name: 'Audit Log' }))
+    await waitFor(() => expect(screen.getByText('login')).toBeInTheDocument())
+    expect(screen.queryByText(/Invalid Date/i)).not.toBeInTheDocument()
+
+    // Switch to Maintenance -> Log Retention default must NOT be '0' (Purge All)
+    vi.spyOn(api, 'getTapes').mockResolvedValue({ success: true, data: { tapes: [] } })
+    vi.spyOn(api, 'getKMSConfig').mockResolvedValue({ success: true, data: { type: 'local' } as any })
+    vi.spyOn(api, 'getStreamingConfig').mockResolvedValue({ success: true, data: { enabled: false, max_queue_size_gb: 10, max_queue_files: 1000, producer_threads: 2, staging_dir: '/var/lib/fossilsafe/staging' } })
+    vi.spyOn(api, 'getMailSlotConfig').mockResolvedValue({ success: true, data: { enabled: true, auto_detect: true } })
+    vi.spyOn(api, 'getSystemStats').mockResolvedValue({ success: true, data: { mailslot_enabled: false, mailslot_count: 0 } as any })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Maintenance' }))
+    await waitFor(() => expect(screen.getByLabelText(/Log Retention Policy/i)).toBeInTheDocument())
+    expect((screen.getByLabelText(/Log Retention Policy/i) as HTMLSelectElement).value).toBe('')
+    expect(screen.getByText(/0 mail slots detected/i)).toBeInTheDocument()
+  })
+
+  it('CreateScheduleModal disables non-SMB sources and requires explicit Archive confirmation; EditScheduleModal preserves custom cron', async () => {
+    vi.spyOn(api, 'getSources').mockResolvedValue({
+      success: true,
+      data: {
+        sources: [
+          { id: 1, name: 'SMB Share', source_type: 'smb', source_path: 'smb://nas/share' },
+          { id: 2, name: 'S3 Bucket', source_type: 's3', config: { bucket: 'bkt' } },
+        ],
+      },
+    })
+    const createSpy = vi.spyOn(api, 'createSchedule').mockResolvedValue({ success: true, data: { schedule_id: '1' } })
+
+    wrap(<CreateScheduleModal isOpen={true} onClose={vi.fn()} onSuccess={vi.fn()} />)
+    await waitFor(() => expect(screen.getByRole('option', { name: /S3 Bucket \(S3\) — Not supported/i })).toBeDisabled())
+
+    fireEvent.change(screen.getByLabelText(/Schedule Name/i), { target: { value: 'Weekly Archive' } })
+    fireEvent.change(screen.getByLabelText(/Source \(SMB Supported\)/i), { target: { value: '1' } })
+    fireEvent.change(screen.getByLabelText(/Job Type/i), { target: { value: 'archive' } })
+
+    // Archive confirmation required
+    expect(screen.getByRole('button', { name: 'Create Schedule' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(screen.getByRole('button', { name: 'Create Schedule' }))
+
+    await waitFor(() => expect(createSpy).toHaveBeenCalledWith(expect.objectContaining({
+      job_type: 'archive',
+      source_id: '1',
+      archival_policy: 'delete_source',
+      confirm_archive_delete: true,
+    })))
+
+    // EditScheduleModal preserves custom cron (*/15 4 1 * *)
+    const updateSpy = vi.spyOn(api, 'updateSchedule').mockResolvedValue({ success: true, data: {} as any })
+    wrap(
+      <EditScheduleModal
+        isOpen={true}
+        onClose={vi.fn()}
+        onSuccess={vi.fn()}
+        schedule={{ id: 5, name: 'Monthly', cron: '*/15 4 1 * *', job_type: 'backup', source_id: 1, compression: 'zstd' }}
+      />
+    )
+    await waitFor(() => expect(screen.getByDisplayValue('*/15 4 1 * *')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith(5, expect.objectContaining({ cron: '*/15 4 1 * *' })))
+  })
+
+  it('BrowserUploadStep sends total_size and byte offset', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ csrf_token: 'tok' }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, data: { session_id: 's-1' } }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ success: true }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, data: { staging_path: '/tmp/up.bin' } }) })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const onDone = vi.fn()
+    wrap(<BrowserUploadStep groupId="grp" onUploadComplete={onDone} />)
+
+    const dropzone = screen.getByTestId('upload-drop-zone')
+    const file = new File([new Uint8Array(64)], 'payload.bin', { type: 'application/octet-stream' })
+    fireEvent.drop(dropzone, {
+      dataTransfer: {
+        files: [file],
+        items: [{ kind: 'file', type: 'application/octet-stream', getAsFile: () => file }],
+        types: ['Files'],
+      },
+    })
+
+    await waitFor(() => expect(screen.getByTestId('upload-button')).toBeEnabled())
+    fireEvent.click(screen.getByTestId('upload-button'))
+    await waitFor(() => expect(onDone).toHaveBeenCalledWith(['/tmp/up.bin']))
+
+    const sessionCall = fetchMock.mock.calls.find((c) => c[0] === '/api/uploads/session')
+    expect(JSON.parse(sessionCall![1].body)).toEqual(expect.objectContaining({ total_size: 64, filename: 'payload.bin' }))
+    const chunkCall = fetchMock.mock.calls.find((c) => String(c[0]).startsWith('/api/uploads/chunk/'))
+    expect((chunkCall![1].body as FormData).get('offset')).toBe('0')
+  })
+
+  it('BackupSetsPage Snapshot Info button opens snapshot detail dialog with formatted size', async () => {
+    vi.spyOn(api, 'getBackupSets').mockResolvedValue({
+      success: true,
+      data: { backup_sets: [{ id: 'set-alpha', sources: ['/srv/data'], created_at: '2026-12-16T08:00:00Z' } as any] },
+    })
+    vi.spyOn(api, 'getBackupSetDetails').mockResolvedValue({
+      success: true,
+      data: {
+        backup_set: { id: 'set-alpha', sources: ['/srv/data'] } as any,
+        snapshots: [{ id: 12, created_at: '2026-12-16T08:00:00Z', total_bytes: 2048, total_files: 4, tape_map: { HDA044L6: 4 } } as any],
+      },
+    })
+    vi.spyOn(api, 'getBackupSetGraph').mockResolvedValue({
+      success: true,
+      data: { graph: { nodes: [], edges: [] } },
+    })
+
+    wrap(<BackupSetsPage />)
+    await waitFor(() => expect(screen.getByText('Snapshots')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Snapshots' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /Inspect snapshot 12/i })).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: /Inspect snapshot 12/i }))
+    expect(screen.getByText('Snapshot #12 Details')).toBeInTheDocument()
+    expect(screen.getByText('4 file(s)')).toBeInTheDocument()
+  })
+
+  it('ApiClient normalizes object error responses on HTTP 200 to plain strings', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({ success: false, error: { code: 'bad_req', message: 'Structured failure' } }),
+      })
+    )
+
+    const res = await api.get('/api/dummy')
+    expect(res.success).toBe(false)
+    expect(res.error).toBe('Structured failure')
+    expect(res.code).toBe('bad_req')
+  })
+
+  it('EditScheduleModal resets archive delete confirmation when source changes and SetupWizard never persists apiKey', async () => {
+    vi.spyOn(api, 'getSources').mockResolvedValue({
+      success: true,
+      data: {
+        sources: [
+          { id: 1, name: 'SMB Primary', source_type: 'smb', source_path: 'smb://nas/p1' },
+          { id: 3, name: 'SMB Secondary', source_type: 'smb', source_path: 'smb://nas/p2' },
+        ],
+      },
+    })
+    const updateSpy = vi.spyOn(api, 'updateSchedule').mockResolvedValue({ success: true, data: {} as any })
+
+    wrap(
+      <EditScheduleModal
+        isOpen={true}
+        onClose={vi.fn()}
+        onSuccess={vi.fn()}
+        schedule={{
+          id: 9,
+          name: 'Archive Job',
+          cron: '0 2 * * *',
+          job_type: 'archive',
+          source_id: 1,
+          compression: 'zstd',
+          archival_policy: 'delete_source',
+          confirm_archive_delete: true,
+        }}
+      />
+    )
+    const saveBtn = await screen.findByRole('button', { name: 'Save Changes' })
+    expect(saveBtn).not.toBeDisabled()
+
+    // Changing source on an existing Archive schedule clears confirmation and blocks saving until re-confirmed
+    fireEvent.change(screen.getByLabelText(/Source \(SMB Supported\)/i), { target: { value: '3' } })
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled()
+
+    fireEvent.click(screen.getByRole('checkbox'))
+    expect(screen.getByRole('button', { name: 'Save Changes' })).not.toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith(9, expect.objectContaining({
+      source_id: '3',
+      job_type: 'archive',
+      confirm_archive_delete: true,
+    })))
+
+    // SetupWizard secure mode does not persist apiKey in localStorage
+    vi.spyOn(api, 'getSetupStatus').mockResolvedValue({ success: true, data: { setup_mode: 'secure' } } as any)
+    if (typeof localStorage !== 'undefined' && typeof localStorage.clear === 'function') {
+      localStorage.clear()
+    }
+    wrap(<SetupWizard onComplete={vi.fn()} />)
+    await waitFor(() => expect(screen.getByText(/Strict Mode: API Key Required/i)).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: /Begin Setup/i }))
+    const apiInput = await screen.findByPlaceholderText(/Installation API Key/i)
+    fireEvent.change(apiInput, { target: { value: 'secret-appliance-key' } })
+    fireEvent.click(screen.getByRole('button', { name: /Verify & Continue/i }))
+    await waitFor(() => expect(screen.getByText(/Create Admin Account/i)).toBeInTheDocument())
+    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+      expect(localStorage.getItem('apiKey')).toBeNull()
+    }
+  })
+})

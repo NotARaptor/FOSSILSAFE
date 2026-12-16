@@ -60,13 +60,9 @@ admin_tools/
 *.bin
 test_venv/
 
-# Test suites and local test fixtures
-backend/tests/
-tests/
-scripts/e2e/
-frontend/src/test/
-frontend/src/**/*.test.ts
-frontend/src/**/*.test.tsx
+# Local test fixtures / e2e scratch scripts (keep portable backend/tests and frontend unit tests tracked)
+/tests/
+/scripts/e2e/
 
 # Dev/Testing artifacts (recursive)
 **/.pytest_cache/
