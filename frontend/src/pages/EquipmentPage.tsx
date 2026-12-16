@@ -388,8 +388,8 @@ export default function EquipmentPage() {
                                     </div>
 
                                     <div className="mt-8 flex gap-3">
-                                        <button onClick={() => navigate('/tapes')} className="flex-1 py-3 rounded bg-[#18181b] border border-[#27272a] text-[10px] font-bold text-[#71717a] hover:text-white uppercase tracking-widest transition-all">Inventory Browse</button>
-                                        <button onClick={() => navigate('/')} className="flex-1 py-3 rounded bg-[#18181b] border border-[#27272a] text-[10px] font-bold text-[#71717a] hover:text-white uppercase tracking-widest transition-all">Move Command</button>
+                                        <button type="button" onClick={() => navigate('/tapes')} className="flex-1 py-3 rounded bg-[#18181b] border border-[#27272a] text-[10px] font-bold text-[#a1a1aa] hover:text-white uppercase tracking-widest transition-all">Inventory Browse</button>
+                                        <button type="button" onClick={() => navigate('/?focus=library')} className="flex-1 py-3 rounded bg-[#18181b] border border-[#27272a] text-[10px] font-bold text-[#a1a1aa] hover:text-white uppercase tracking-widest transition-all">Move Command</button>
                                     </div>
                                 </div>
                             ))}

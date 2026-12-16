@@ -166,14 +166,9 @@ class BackupScheduler:
         
         parts = cron_expr.strip().split()
         try:
-            trigger = CronTrigger(
-                second=parts[0],
-                minute=parts[1],
-                hour=parts[2],
-                day=parts[3],
-                month=parts[4],
-                day_of_week=parts[5]
-            )
+            trigger = self._build_cron_trigger(cron_expr)
+            if not trigger:
+                raise ValueError(f"Unsupported cron format: {cron_expr}")
             job_id = f"schedule_{schedule_id}"
             self.scheduler.add_job(
                 self._execute_scheduled_backup,
@@ -186,6 +181,42 @@ class BackupScheduler:
             logger.info(f"Loaded schedule {schedule_id} with job {job_id}")
         except Exception as e:
             logger.error(f"Failed to add schedule {schedule_id}: {e}")
+
+    @staticmethod
+    def _build_cron_trigger(cron_expr: str) -> Optional[CronTrigger]:
+        """Build a UTC CronTrigger from a 5- or 6-field cron expression."""
+        parts = str(cron_expr or '').strip().split()
+        if len(parts) == 5:
+            return CronTrigger(
+                minute=parts[0],
+                hour=parts[1],
+                day=parts[2],
+                month=parts[3],
+                day_of_week=parts[4],
+                timezone=timezone.utc,
+            )
+        if len(parts) == 6:
+            return CronTrigger(
+                second=parts[0],
+                minute=parts[1],
+                hour=parts[2],
+                day=parts[3],
+                month=parts[4],
+                day_of_week=parts[5],
+                timezone=timezone.utc,
+            )
+        return None
+
+    @staticmethod
+    def compute_next_run_for_cron(cron_expr: str) -> Optional[datetime]:
+        """Compute next UTC trigger time directly from a 5- or 6-field cron expression."""
+        try:
+            trigger = BackupScheduler._build_cron_trigger(cron_expr)
+            if not trigger:
+                return None
+            return trigger.get_next_fire_time(None, datetime.now(timezone.utc))
+        except Exception:
+            return None
 
     def _execute_scheduled_backup(self, schedule_id: int):
         """Execute a scheduled job (backup or verification)"""
@@ -257,8 +288,12 @@ class BackupScheduler:
                         logger.warning(f"Job for schedule {schedule_id} already running, skipping")
                         return
 
+                sched_job_type = (schedule.get('job_type') or schedule.get('schedule_type') or 'backup').strip().lower()
+                if sched_job_type not in ('backup', 'archive'):
+                    sched_job_type = 'backup'
                 job_id = self.db.create_job(
                     name=job_name,
+                    job_type=sched_job_type,
                     source_id=source_id,
                     tapes=tapes,
                     verify=verify_enabled,
@@ -267,7 +302,8 @@ class BackupScheduler:
                     drive=target_drive,
                     compression=schedule.get('compression', 'none'),
                     encryption=schedule.get('encryption', 'none'),
-                    backup_mode=schedule.get('backup_mode', 'full')
+                    backup_mode=schedule.get('backup_mode', 'full'),
+                    archival_policy='delete_source_after_verify' if sched_job_type == 'archive' else 'standard',
                 )
                 self.db.update_schedule_last_run(schedule_id)
             
@@ -299,17 +335,18 @@ class BackupScheduler:
     def get_next_run(self, schedule_id: int) -> Optional[datetime]:
         """Get the next scheduled run time for a schedule"""
         with self._lock:
-            if schedule_id not in self._loaded_schedules:
-                return None
-            
-            try:
-                job = self.scheduler.get_job(self._loaded_schedules[schedule_id])
-                if job and job.next_run_time:
-                    return job.next_run_time
-                return None
-                
-            except Exception:
-                return None
+            if schedule_id in self._loaded_schedules:
+                try:
+                    job = self.scheduler.get_job(self._loaded_schedules[schedule_id])
+                    if job and job.next_run_time:
+                        return job.next_run_time
+                except Exception:
+                    pass
+
+        schedule = self.db.get_schedule(schedule_id)
+        if schedule and schedule.get('enabled', True):
+            return self.compute_next_run_for_cron(schedule.get('cron', ''))
+        return None
 
     def get_next_scheduled(self) -> Optional[dict]:
         """Get the next scheduled job across all schedules."""

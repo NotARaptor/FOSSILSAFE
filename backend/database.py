@@ -843,6 +843,11 @@ class Database:
             pass
 
         try:
+            cursor.execute("ALTER TABLE schedules ADD COLUMN job_type TEXT DEFAULT 'backup'")
+        except sqlite3.Error:
+            pass
+
+        try:
             cursor.execute("ALTER TABLE schedules ADD COLUMN encryption TEXT DEFAULT 'none'")
         except sqlite3.Error:
             pass
@@ -2482,31 +2487,22 @@ class Database:
                        cron: str, tapes: List[str], verify: bool = True,
                        compression: str = 'none', duplicate: bool = False,
                        enabled: bool = True, source_config: Dict = None,
-                       drive: int = 0, backup_mode: str = 'full') -> int:
+                       drive: int = 0, backup_mode: str = 'full',
+                       job_type: str = 'backup') -> int:
         """
-        Create a new backup schedule.
-        
-        Args:
-            name: Schedule name
-            source_id: Source identifier to use
-            cron: Cron expression (5-6 fields: [sec] min hour day month day_of_week)
-            tapes: List of tape barcodes to use
-            verify: Whether to verify after backup
-            compression: Compression type (zstd, gzip, lz4, none)
-            duplicate: Whether to create duplicate copy
-            enabled: Whether schedule is active
-            
-        Returns:
-            Schedule ID
+        Create a new backup or archive schedule.
         """
         conn = self._get_conn()
         cursor = conn.cursor()
+        norm_job_type = (job_type or 'backup').strip().lower()
+        if norm_job_type not in ('backup', 'archive'):
+            norm_job_type = 'backup'
         
         cursor.execute('''
             INSERT INTO schedules
             (name, smb_path, credential_name, cron, tapes, verify, compression, duplicate, enabled, source_config,
-             drive, backup_mode, source_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             drive, backup_mode, source_id, job_type, schedule_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             name,
             (source_config.get('source_path') or '') if source_config else '',
@@ -2521,6 +2517,8 @@ class Database:
             drive,
             backup_mode,
             source_id,
+            norm_job_type,
+            norm_job_type,
         ))
         
         conn.commit()
@@ -2537,6 +2535,7 @@ class Database:
         schedules = []
         for row in rows:
             schedule = dict(row)
+            schedule['job_type'] = schedule.get('job_type') or schedule.get('schedule_type') or 'backup'
             schedule['tapes'] = json.loads(schedule['tapes']) if schedule['tapes'] else []
             if schedule.get('source_config'):
                 try:
@@ -4247,7 +4246,7 @@ class Database:
         valid_fields = (
             'name', 'cron', 'tapes', 'verify', 'compression', 
             'duplicate', 'drive', 'backup_mode', 'enabled', 
-            'source_id', 'source_config'
+            'source_id', 'source_config', 'job_type', 'schedule_type'
         )
         
         for key, value in kwargs.items():

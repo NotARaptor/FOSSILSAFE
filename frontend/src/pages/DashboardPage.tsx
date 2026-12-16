@@ -775,7 +775,8 @@ export default function DashboardPage() {
                     {/* Quick Action Area */}
                     <div className="p-4 border-t border-[#27272a] bg-[#18181b]/50">
                         <button
-                            onClick={() => navigate('/jobs')}
+                            type="button"
+                            onClick={() => navigate('/jobs?action=create')}
                             className="w-full flex items-center justify-center gap-2 py-2 rounded text-[10px] font-bold transition-all uppercase tracking-[0.15em] border bg-primary/10 border-primary/30 text-primary hover:bg-primary hover:text-black"
                         >
                             <span className="material-symbols-outlined text-sm">add</span>
@@ -793,7 +794,8 @@ export default function DashboardPage() {
                         Event Log
                     </h2>
                     <button
-                        onClick={() => navigate('/jobs')}
+                        type="button"
+                        onClick={() => navigate('/jobs?tab=all')}
                         className="text-[10px] text-muted-foreground hover:text-white flex items-center gap-1 transition-colors font-bold uppercase tracking-wider"
                     >
                         View All

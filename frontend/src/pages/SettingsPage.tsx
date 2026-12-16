@@ -1,9 +1,11 @@
-import { useState, useEffect } from "react"
+import React, { useState, useEffect } from "react"
 import { useSearchParams } from "react-router-dom"
 import { cn } from "@/lib/utils"
 import { useDemoMode } from "@/lib/demoMode"
 import { api } from "@/lib/api"
+import { formatLocalTimestamp } from "@/lib/format"
 import { useAuth } from "@/contexts/AuthContext"
+import { useToast } from "@/contexts/ToastContext"
 import AddUserModal from "@/components/AddUserModal"
 import CatalogExportModal from "@/components/maintenance/CatalogExportModal"
 import AddSourceModal from "@/components/AddSourceModal"
@@ -14,6 +16,67 @@ import { Loader2 } from "lucide-react"
 import WebhooksPanel from "@/components/WebhooksPanel"
 
 const TABS = ['General', 'Sources', 'Users', 'SSO/OIDC', 'Automation', 'Notifications', 'Audit Log', 'Diagnostics', 'Maintenance'];
+
+const DEFAULT_NOTIFICATION_CONFIG = {
+    smtp: { enabled: false, host: '', port: 587, user: '', password: '', encryption: 'starttls' },
+    webhook: { enabled: false, webhook_url: '', webhook_type: 'generic' },
+    snmp: { enabled: false, target_host: '', port: 162, community: 'public' },
+};
+
+function mergeNotificationSettings(raw: any) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    return {
+        smtp: { ...DEFAULT_NOTIFICATION_CONFIG.smtp, ...(src.smtp || {}) },
+        webhook: { ...DEFAULT_NOTIFICATION_CONFIG.webhook, ...(src.webhook || {}) },
+        snmp: { ...DEFAULT_NOTIFICATION_CONFIG.snmp, ...(src.snmp || {}) },
+    };
+}
+
+class SettingsTabErrorBoundary extends React.Component<
+    { children: React.ReactNode; tabName: string; onReturnGeneral: () => void },
+    { hasError: boolean; error: Error | null }
+> {
+    constructor(props: { children: React.ReactNode; tabName: string; onReturnGeneral: () => void }) {
+        super(props);
+        this.state = { hasError: false, error: null };
+    }
+
+    static getDerivedStateFromError(error: Error) {
+        return { hasError: true, error };
+    }
+
+    render() {
+        if (this.state.hasError) {
+            return (
+                <div role="alert" className="p-6 rounded-lg border border-destructive/30 bg-destructive/10 space-y-3">
+                    <h3 className="text-sm font-bold text-destructive-text uppercase tracking-wider">
+                        {this.props.tabName} Section Error
+                    </h3>
+                    <p className="text-xs text-[#e4e4e7]">
+                        {this.state.error?.message || 'An error occurred rendering this settings section.'}
+                    </p>
+                    <div className="flex gap-3">
+                        <button
+                            type="button"
+                            onClick={() => this.setState({ hasError: false, error: null })}
+                            className="px-3 py-1.5 rounded bg-[#18181b] border border-[#27272a] text-white text-xs font-bold uppercase"
+                        >
+                            Retry Section
+                        </button>
+                        <button
+                            type="button"
+                            onClick={this.props.onReturnGeneral}
+                            className="px-3 py-1.5 rounded bg-primary text-black text-xs font-bold uppercase"
+                        >
+                            Back to General
+                        </button>
+                    </div>
+                </div>
+            );
+        }
+        return this.props.children;
+    }
+}
 
 
 
@@ -44,7 +107,8 @@ export default function SettingsPage() {
         ;
     const [showSourceModal, setShowSourceModal] = useState(false);
     const { isDemoMode, toggleDemoMode } = useDemoMode();
-    const { logout, user: currentUser } = useAuth();
+    const { user: currentUser } = useAuth();
+    const { showToast } = useToast();
 
     // System info state
     const [systemInfo, setSystemInfo] = useState<any>(null);
@@ -67,11 +131,7 @@ export default function SettingsPage() {
     const [ssoSuccess, setSsoSuccess] = useState('');
 
     // Notifications state
-    const [notificationConfig, setNotificationConfig] = useState<any>({
-        smtp: { enabled: false, host: '', port: 587, user: '', password: '', encryption: 'starttls' },
-        webhook: { enabled: false, webhook_url: '', webhook_type: 'generic' },
-        snmp: { enabled: false, target_host: '', port: 162, community: 'public' }
-    });
+    const [notificationConfig, setNotificationConfig] = useState<any>(() => mergeNotificationSettings(null));
     const [notifLoading, setNotifLoading] = useState(false);
     const [notifSuccess, setNotifSuccess] = useState('');
     const [notifError, setNotifError] = useState('');
@@ -102,6 +162,8 @@ export default function SettingsPage() {
         manual_index?: number;
     }>({ enabled: true, auto_detect: true });
     const [mailSlotLoading, setMailSlotLoading] = useState(false);
+    const [mailSlotHardware, setMailSlotHardware] = useState<{ enabled: boolean; count: number } | null>(null);
+    const [logRetentionSelection, setLogRetentionSelection] = useState<string>('');
 
     // Diagnostics state
     const [diagnosticsHealth, setDiagnosticsHealth] = useState<any>(null);
@@ -146,6 +208,15 @@ export default function SettingsPage() {
             fetchTapes();
             fetchKMSConfig();
             fetchStreamingConfig();
+            fetchMailSlotConfig();
+            api.getSystemStats().then((res) => {
+                if (res.success && res.data) {
+                    setMailSlotHardware({
+                        enabled: Boolean(res.data.mailslot_enabled),
+                        count: Number(res.data.mailslot_count ?? 0),
+                    });
+                }
+            }).catch(() => {});
         } else if (activeTab === 'SSO/OIDC') {
             fetchSSOConfig();
         } else if (activeTab === 'Sources') {
@@ -178,14 +249,22 @@ export default function SettingsPage() {
         try {
             const res = await api.updateMailSlotConfig(updates);
             if (!res.success) {
-                alert('Failed to update mail slot config: ' + res.error);
-                fetchMailSlotConfig(); // Revert
+                showToast('Failed to update mail slot config: ' + (res.error || 'Unknown error'), 'error');
+                fetchMailSlotConfig();
             } else {
-                fetchSystemInfo(); // Update stats
+                showToast('Mail slot preference updated', 'success');
+                fetchSystemInfo();
+                const statsRes = await api.getSystemStats();
+                if (statsRes.success && statsRes.data) {
+                    setMailSlotHardware({
+                        enabled: Boolean(statsRes.data.mailslot_enabled),
+                        count: Number(statsRes.data.mailslot_count ?? 0),
+                    });
+                }
             }
-        } catch (e) {
-            alert('Network error');
-            fetchMailSlotConfig(); // Revert
+        } catch {
+            showToast('Network error updating mail slots', 'error');
+            fetchMailSlotConfig();
         }
     };
 
@@ -207,13 +286,12 @@ export default function SettingsPage() {
         try {
             const res = await api.runDiagnostics();
             if (res.success) {
-                // Diagnostics run in background via job
-                alert(`Diagnostics job started: ${res.data?.job_id}. You can track it in the Jobs page.`);
+                showToast(`Diagnostics job #${res.data?.job_id} started. Track progress in Jobs.`, 'success');
             } else {
-                alert(`Failed to start diagnostics: ${res.error}`);
+                showToast(`Failed to start diagnostics: ${res.error || 'Unknown error'}`, 'error');
             }
         } catch (e) {
-            alert(`Error: ${e}`);
+            showToast(`Failed to run diagnostics: ${e instanceof Error ? e.message : String(e)}`, 'error');
         }
     };
 
@@ -224,11 +302,12 @@ export default function SettingsPage() {
             const res = await api.generateSupportBundle();
             if (res.success) {
                 setBundleResult(res.data || null);
+                showToast('Support bundle generated', 'success');
             } else {
-                alert(`Failed to generate support bundle: ${res.error}`);
+                showToast(`Failed to generate support bundle: ${res.error || 'Unknown error'}`, 'error');
             }
         } catch (e) {
-            alert(`Error: ${e}`);
+            showToast(`Failed to generate bundle: ${e instanceof Error ? e.message : String(e)}`, 'error');
         } finally {
             setBundleLoading(false);
         }
@@ -265,12 +344,14 @@ export default function SettingsPage() {
         try {
             const res = await api.updateKMSConfig(kmsConfig);
             if (res.success) {
-                alert('KMS Configuration Saved');
+                showToast('KMS Configuration Saved', 'success');
                 fetchKMSConfig();
             } else {
-                alert('Error: ' + res.error);
+                showToast('Failed to save KMS config: ' + (res.error || 'Unknown error'), 'error');
             }
-        } catch (e) { alert('Network Error'); }
+        } catch {
+            showToast('Network error saving KMS config', 'error');
+        }
         setKmsLoading(false);
     };
 
@@ -279,11 +360,13 @@ export default function SettingsPage() {
         try {
             const res = await api.updateStreamingConfig(streamingConfig);
             if (res.success) {
-                alert('Streaming Configuration Saved');
+                showToast('Streaming Configuration Saved', 'success');
             } else {
-                alert('Error: ' + res.error);
+                showToast('Failed to save streaming config: ' + (res.error || 'Unknown error'), 'error');
             }
-        } catch (e) { alert('Network Error'); }
+        } catch {
+            showToast('Network error saving streaming config', 'error');
+        }
         setStreamingLoading(false);
     };
 
@@ -308,24 +391,26 @@ export default function SettingsPage() {
         }
     };
 
-    const handleDeleteSource = (sourceId: number) => {
+    const handleDeleteSource = (source: any) => {
+        const srcName = source?.name || `Source #${source?.id ?? ''}`;
         setConfirmModal({
             isOpen: true,
-            title: 'Delete Source',
-            message: 'Are you sure you want to delete this source? This will remove the connection configuration. Any jobs using this source will fail until updated.',
+            title: `Delete Source "${srcName}"`,
+            message: `Delete "${srcName}" (${(source?.source_type || source?.type || 'unknown').toUpperCase()})? Scheduled backups or archive jobs referencing this source will fail until reassigned.`,
             variant: 'danger',
             confirmText: 'Delete Source',
             onConfirm: async () => {
                 if (isDemoMode) {
-                    setSources(prev => prev.filter(s => s.id !== sourceId));
+                    setSources(prev => prev.filter(s => s.id !== source.id));
                     return;
                 }
 
-                const res = await api.deleteSource(sourceId);
+                const res = await api.deleteSource(source.id);
                 if (res.success) {
+                    showToast(`Deleted source "${srcName}"`, 'success');
                     fetchSources();
                 } else {
-                    console.error('Failed to delete source: ' + (res.error || 'Unknown error'));
+                    showToast('Failed to delete source: ' + (res.error || 'Unknown error'), 'error');
                 }
             }
         });
@@ -463,16 +548,17 @@ export default function SettingsPage() {
             confirmText: 'Delete User',
             onConfirm: async () => {
                 if (isDemoMode) {
-                    alert('Demo Mode: User ' + username + ' deleted.');
+                    showToast(`Demo Mode: User ${username} deleted.`, 'info');
                     setUsers(prev => prev.filter(u => u.id !== userId));
                     return;
                 }
 
                 const res = await api.deleteUser(userId);
                 if (res.success) {
+                    showToast(`User ${username} deleted`, 'success');
                     fetchUsers();
                 } else {
-                    console.error('Failed to delete user: ' + (res.error || 'Unknown error'));
+                    showToast('Failed to delete user: ' + (res.error || 'Unknown error'), 'error');
                 }
             }
         });
@@ -480,11 +566,11 @@ export default function SettingsPage() {
 
     const fetchNotificationSettings = async () => {
         if (isDemoMode) {
-            setNotificationConfig({
+            setNotificationConfig(mergeNotificationSettings({
                 smtp: { enabled: true, host: 'smtp.demo.com', port: 587, user: 'backup@demo.com', password: 'password', encryption: 'ssl' },
                 webhook: { enabled: false, webhook_url: 'https://discord.com/api/webhooks/...', webhook_type: 'discord' },
                 snmp: { enabled: false, target_host: '10.0.0.5', port: 162, community: 'fs-public' }
-            });
+            }));
             return;
         }
 
@@ -492,7 +578,7 @@ export default function SettingsPage() {
         try {
             const res = await api.getNotificationSettings();
             if (res.success && res.data?.settings) {
-                setNotificationConfig(res.data.settings);
+                setNotificationConfig(mergeNotificationSettings(res.data.settings));
             }
         } catch (err) {
             console.error(err);
@@ -509,10 +595,11 @@ export default function SettingsPage() {
             const res = await api.updateNotificationSettings(notificationConfig);
             if (res.success) {
                 setNotifSuccess('Notification settings saved');
+                showToast('Notification settings saved', 'success');
             } else {
                 setNotifError(res.error || 'Failed to save settings');
             }
-        } catch (err) {
+        } catch {
             setNotifError('Network error');
         } finally {
             setNotifLoading(false);
@@ -524,12 +611,12 @@ export default function SettingsPage() {
         try {
             const res = await api.testNotification(provider);
             if (res.success) {
-                alert(`Test for ${provider} successful: ${res.data?.message}`);
+                showToast(`Test for ${provider.toUpperCase()} successful: ${res.data?.message || 'Sent'}`, 'success');
             } else {
-                alert(`Test for ${provider} failed: ${res.error}`);
+                showToast(`Test for ${provider.toUpperCase()} failed: ${res.error || 'Unknown error'}`, 'error');
             }
-        } catch (err) {
-            alert('Test failed: Network error');
+        } catch {
+            showToast('Test failed: Network error', 'error');
         } finally {
             setTestingProvider(null);
         }
@@ -632,40 +719,77 @@ export default function SettingsPage() {
         }
     };
 
-    const handleRotateKmsKey = async () => {
-        if (!window.confirm("Are you sure you want to rotate the master encryption key? This is only for the local provider.")) return;
-
-        try {
-            const res = await api.rotateKmsKey();
-            if (res.success) {
-                alert("Master key rotated successfully.");
-            } else {
-                alert("Rotation failed: " + res.error);
-            }
-        } catch (e) {
-            alert("Network error");
-        }
+    const handleRotateKmsKey = () => {
+        setConfirmModal({
+            isOpen: true,
+            title: 'Rotate Master KMS Key',
+            message: 'Are you sure you want to rotate the master encryption key? This only applies to the local key provider.',
+            variant: 'warning',
+            confirmText: 'Rotate Key',
+            onConfirm: async () => {
+                try {
+                    const res = await api.rotateKmsKey();
+                    if (res.success) {
+                        showToast('Master encryption key rotated successfully.', 'success');
+                    } else {
+                        showToast('Rotation failed: ' + (res.error || 'Unknown error'), 'error');
+                    }
+                } catch {
+                    showToast('Network error rotating master key', 'error');
+                }
+            },
+        });
     };
 
     const handleSyncCatalog = async () => {
         setSyncLoading(true);
         try {
             if (isDemoMode) {
-                await new Promise(r => setTimeout(r, 1000));
-                alert("Demo Mode: Catalog synced to cloud destinations.");
+                showToast('Demo Mode: Catalog synced to cloud destinations.', 'info');
             } else {
                 const res = await api.syncCatalog();
                 if (res.success) {
-                    alert(`Sync successful: ${res.data?.message || 'Done'}`);
+                    showToast(`Sync successful: ${res.data?.message || 'Done'}`, 'success');
                 } else {
-                    alert(`Sync failed: ${res.error}`);
+                    showToast(`Sync failed: ${res.error || 'Unknown error'}`, 'error');
                 }
             }
         } catch (e: any) {
-            alert("Error: " + e.message);
+            showToast('Sync error: ' + (e?.message || 'Unknown error'), 'error');
         } finally {
             setSyncLoading(false);
         }
+    };
+
+    const handleExportAuditCsv = () => {
+        if (auditLogs.length === 0) {
+            showToast('No audit entries available to export', 'info');
+            return;
+        }
+        const csvEscape = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+        const rows = [
+            ['timestamp', 'username', 'action', 'details'].map(csvEscape).join(','),
+            ...auditLogs.map((log) =>
+                [
+                    log.timestamp || log.created_at || '',
+                    log.username || '',
+                    log.action || '',
+                    log.detail || log.message || '',
+                ]
+                    .map(csvEscape)
+                    .join(',')
+            ),
+        ];
+        const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `fossilsafe-audit-log-${new Date().toISOString().slice(0, 10)}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast(`Exported ${auditLogs.length} audit entries to CSV`, 'success');
     };
 
     return (
@@ -675,34 +799,34 @@ export default function SettingsPage() {
                     <h1 className="text-xl font-bold tracking-tight text-white uppercase antialiased">System Settings</h1>
                     <div className="flex items-center gap-2 mt-1">
                         {isDemoMode && (
-                            <span className="px-1.5 py-0.5 rounded text-[8px] font-mono font-bold bg-warning/10 text-warning border border-warning/20 uppercase tracking-widest">Demo Mode</span>
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-warning/10 text-warning border border-warning/20 uppercase tracking-widest">Demo Mode</span>
                         )}
                     </div>
                 </div>
-                <button
-                    onClick={() => logout()}
-                    className="text-[10px] font-bold text-[#71717a] hover:text-destructive uppercase tracking-widest flex items-center gap-2"
-                >
-                    <span className="material-symbols-outlined text-lg">logout</span>
-                    Sign Out
-                </button>
             </header>
 
             {/* Tab Navigation */}
-            <div className="flex border-b border-[#27272a] -mx-6 px-6">
+            <div className="flex border-b border-[#27272a] -mx-6 px-6 overflow-x-auto">
                 {TABS.map(tab => (
                     <button
+                        type="button"
                         key={tab}
                         onClick={() => handleTabChange(tab)}
                         className={cn(
-                            "px-6 py-4 text-[10px] font-bold uppercase tracking-[0.2em] transition-all border-b-2",
-                            activeTab === tab ? "text-primary border-primary bg-primary/5" : "text-[#71717a] border-transparent hover:text-white"
+                            "px-5 py-4 text-[10px] font-bold uppercase tracking-[0.18em] transition-all border-b-2 whitespace-nowrap shrink-0",
+                            activeTab === tab ? "text-primary border-primary bg-primary/5" : "text-[#a1a1aa] border-transparent hover:text-white"
                         )}
                     >
                         {tab}
                     </button>
                 ))}
             </div>
+
+            <SettingsTabErrorBoundary
+                key={activeTab}
+                tabName={activeTab}
+                onReturnGeneral={() => handleTabChange('General')}
+            >
 
             {/* General Tab */}
             {activeTab === 'General' && (
@@ -785,37 +909,45 @@ export default function SettingsPage() {
                                         <span className="material-symbols-outlined text-4xl opacity-50">folder_off</span>
                                         No sources configured
                                     </td></tr>
-                                ) : sources.map((source) => (
+                                ) : sources.map((source) => {
+                                    const srcType = String(source.source_type || source.type || 'smb').toLowerCase();
+                                    const srcPath =
+                                        source.source_path ||
+                                        source.config?.path ||
+                                        (source.config?.bucket ? `${source.config.bucket} @ ${source.config.endpoint || 'S3'}` : '') ||
+                                        '--';
+                                    return (
                                     <tr key={source.id} className="hover:bg-white/[0.02] transition-colors group">
                                         <td className="px-6 py-4 font-mono text-white font-bold">{source.name}</td>
                                         <td className="px-6 py-4">
                                             <span className={cn(
                                                 "px-2 py-1 rounded border text-[9px] font-bold uppercase tracking-widest",
-                                                source.type === 'smb' ? "bg-blue-500/10 text-blue-400 border-blue-500/20" :
-                                                    source.type === 's3' ? "bg-orange-500/10 text-orange-400 border-orange-500/20" :
-                                                        "bg-[#27272a] text-[#71717a] border-[#3f3f46]"
+                                                srcType === 'smb' ? "bg-blue-500/10 text-blue-400 border-blue-500/20" :
+                                                    srcType === 's3' ? "bg-orange-500/10 text-orange-400 border-orange-500/20" :
+                                                        "bg-[#27272a] text-[#e4e4e7] border-[#3f3f46]"
                                             )}>
-                                                {source.type}
+                                                {srcType}
                                             </span>
                                         </td>
-                                        <td className="px-6 py-4 font-mono text-[10px] text-[#a1a1aa] truncate max-w-[200px]">
-                                            {source.type === 'smb' ? source.config.path :
-                                                source.type === 's3' ? `${source.config.bucket} @${source.config.endpoint} ` :
-                                                    JSON.stringify(source.config)}
+                                        <td className="px-6 py-4 font-mono text-[11px] text-[#e4e4e7] truncate max-w-[260px]" title={String(srcPath)}>
+                                            {srcPath}
                                         </td>
-                                        <td className="px-6 py-4 text-[#71717a] font-mono text-[10px] uppercase">
-                                            {new Date(source.created_at).toLocaleDateString()}
+                                        <td className="px-6 py-4 text-[#a1a1aa] font-mono text-[10px] uppercase">
+                                            {source.created_at ? formatLocalTimestamp(source.created_at) : '--'}
                                         </td>
                                         <td className="px-6 py-4 text-right">
                                             <button
-                                                onClick={() => handleDeleteSource(source.id)}
-                                                className="text-[#71717a] hover:text-destructive transition-colors opacity-0 group-hover:opacity-100"
+                                                type="button"
+                                                aria-label={`Delete source ${source.name}`}
+                                                onClick={() => handleDeleteSource(source)}
+                                                className="p-1.5 rounded text-[#a1a1aa] hover:text-destructive-text hover:bg-destructive/10 transition-colors"
                                             >
                                                 <span className="material-symbols-outlined text-lg">delete</span>
                                             </button>
                                         </td>
                                     </tr>
-                                ))}
+                                    );
+                                })}
                             </tbody>
                         </table>
                     </div>
@@ -1272,7 +1404,11 @@ export default function SettingsPage() {
                                         </span>
                                         {verifyingAudit ? 'Verifying...' : 'Integrity Check'}
                                     </button>
-                                    <button className="px-4 py-2 bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] text-[#a1a1aa] hover:text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={handleExportAuditCsv}
+                                        className="px-4 py-2 bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] text-[#e4e4e7] hover:text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center gap-2"
+                                    >
                                         <span className="material-symbols-outlined text-sm">download</span>
                                         Export CSV
                                     </button>
@@ -1320,7 +1456,9 @@ export default function SettingsPage() {
                                             <tr><td colSpan={4} className="px-4 py-8 text-center text-[#71717a]">No audit entries found</td></tr>
                                         ) : auditLogs.map((log, i) => (
                                             <tr key={i} className="hover:bg-white/[0.02] transition-colors">
-                                                <td className="px-4 py-4 font-mono text-[#71717a] text-[10px]">{new Date(log.created_at).toLocaleString()}</td>
+                                                <td className="px-4 py-4 font-mono text-[#a1a1aa] text-[10px]">
+                                                    {formatLocalTimestamp(log.timestamp || log.created_at)}
+                                                </td>
                                                 <td className="px-4 py-4 font-mono text-white">{log.username}</td>
                                                 <td className="px-4 py-4">
                                                     <span className="px-2 py-1 rounded bg-[#18181b] border border-[#27272a] text-[9px] font-bold uppercase tracking-widest">{log.action}</span>
@@ -1519,7 +1657,19 @@ export default function SettingsPage() {
                                     <div className="flex items-center justify-between mb-2">
                                         <div className="flex-1 pr-4">
                                             <span className="block text-[10px] font-bold text-white uppercase tracking-wider mb-1">Mail Slots (Import/Export)</span>
-                                            <span className="block text-[9px] text-[#71717a] leading-tight">Enable dedicated ports for tape import/export operations</span>
+                                            <span className="block text-[10px] text-[#a1a1aa] leading-tight">
+                                                Configured: <strong className="text-white">{mailSlotConfig.enabled ? 'Enabled' : 'Disabled'}</strong>
+                                                {mailSlotHardware && (
+                                                    <>
+                                                        {' · '}Hardware Effective:{' '}
+                                                        <strong className={mailSlotHardware.enabled && mailSlotHardware.count > 0 ? 'text-primary' : 'text-amber-300'}>
+                                                            {mailSlotHardware.enabled && mailSlotHardware.count > 0
+                                                                ? `${mailSlotHardware.count} active mail slot(s)`
+                                                                : 'Disabled (0 mail slots detected on library)'}
+                                                        </strong>
+                                                    </>
+                                                )}
+                                            </span>
                                         </div>
                                         <label className="flex items-center cursor-pointer group shrink-0">
                                             <div className="relative">
@@ -1592,38 +1742,50 @@ export default function SettingsPage() {
                         <div className="bg-[#121214] border border-[#27272a] rounded p-6">
                             <h3 className="text-xs font-bold text-white uppercase tracking-[0.25em] mb-4">System Logs</h3>
                             <div className="flex items-center justify-between mb-4 p-3 bg-[#18181b] rounded border border-[#27272a]">
-                                <span className="text-[10px] text-[#71717a] uppercase tracking-wider">Log Retention Policy</span>
+                                <label htmlFor="log-retention-select" className="text-[10px] text-[#a1a1aa] uppercase tracking-wider">Log Retention Policy</label>
                                 <select
+                                    id="log-retention-select"
+                                    value={logRetentionSelection}
                                     onChange={(e) => {
                                         const days = e.target.value;
+                                        if (!days) return;
+                                        setLogRetentionSelection(days);
                                         setConfirmModal({
                                             isOpen: true,
-                                            title: 'Log Cleanup',
-                                            message: `Apply retention policy? Logs older than ${days} days will be deleted.`,
-                                            variant: 'warning',
+                                            title: 'Apply Log Cleanup Policy',
+                                            message: days === '0'
+                                                ? 'Purge ALL system logs now? This cannot be undone.'
+                                                : `Apply retention policy? Logs older than ${days} days will be deleted.`,
+                                            variant: days === '0' ? 'danger' : 'warning',
+                                            confirmText: days === '0' ? 'Purge Logs' : 'Apply Policy',
                                             onConfirm: async () => {
                                                 if (isDemoMode) {
-                                                    alert('Demo Mode: Logs would be cleaned up.');
+                                                    showToast('Demo Mode: Logs would be cleaned up.', 'info');
                                                 } else {
-                                                    api.cleanupLogs(Number(days)).then(res => {
-                                                        if (res.success) console.log(`Cleanup successful. Deleted ${res.data?.deleted_count} entries.`);
-                                                        else console.error('Cleanup failed: ' + res.error);
-                                                    });
+                                                    const res = await api.cleanupLogs(Number(days));
+                                                    if (res.success) {
+                                                        showToast(`Cleanup complete (${res.data?.deleted_count ?? 0} entries removed)`, 'success');
+                                                    } else {
+                                                        showToast('Cleanup failed: ' + (res.error || 'Unknown error'), 'error');
+                                                    }
                                                 }
+                                                setLogRetentionSelection('');
                                             }
                                         });
                                     }}
-                                    className="bg-black/40 border border-[#27272a] rounded text-[10px] text-white px-2 py-1 outline-none cursor-pointer hover:border-primary/50 transition-colors"
+                                    className="bg-black/40 border border-[#27272a] rounded text-[11px] text-white px-2.5 py-1 outline-none cursor-pointer hover:border-primary/50 transition-colors"
                                 >
-                                    <option value="0">No Logs (Purge All)</option>
+                                    <option value="">Select retention...</option>
                                     <option value="7">Keep 7 Days</option>
                                     <option value="30">Keep 30 Days</option>
                                     <option value="90">Keep 90 Days</option>
                                     <option value="365">Keep 1 Year</option>
+                                    <option value="0">Purge All Logs</option>
                                 </select>
                             </div>
                             <button
-                                onClick={async () => {
+                                type="button"
+                                onClick={() => {
                                     setConfirmModal({
                                         isOpen: true,
                                         title: 'Clear All Logs',
@@ -1632,16 +1794,19 @@ export default function SettingsPage() {
                                         confirmText: 'Clear Logs',
                                         onConfirm: async () => {
                                             if (isDemoMode) {
-                                                alert('Demo Mode: All logs would be cleared.');
+                                                showToast('Demo Mode: All logs would be cleared.', 'info');
                                             } else {
                                                 const res = await api.cleanupLogs(0);
-                                                if (res.success) console.log(`Logs cleared. Deleted ${res.data?.deleted_count} entries.`);
-                                                else console.error('Failed to clear logs: ' + res.error);
+                                                if (res.success) {
+                                                    showToast(`Logs cleared (${res.data?.deleted_count ?? 0} entries deleted)`, 'success');
+                                                } else {
+                                                    showToast('Failed to clear logs: ' + (res.error || 'Unknown error'), 'error');
+                                                }
                                             }
                                         }
                                     });
                                 }}
-                                className="w-full py-3 bg-destructive/10 border border-destructive/20 text-destructive hover:bg-destructive hover:text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center justify-center gap-2 transition-all shadow-sm hover:shadow-destructive/20"
+                                className="w-full py-3 bg-destructive/15 border border-destructive/30 text-destructive-text hover:bg-destructive hover:text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center justify-center gap-2 transition-all"
                             >
                                 <span className="material-symbols-outlined text-sm">delete_forever</span>
                                 Clear System Logs
@@ -1822,15 +1987,16 @@ export default function SettingsPage() {
                 )
             }
 
+            </SettingsTabErrorBoundary>
+
             {/* Modal: Create User */}
             <AddUserModal
                 isOpen={showUserModal}
                 onClose={() => setShowUserModal(false)}
                 onSuccess={() => {
-                    // In real app, we would refresh the users list here
-                    if (isDemoMode) {
-                        // Just show a notification or update mock state
-                        console.log('User created in demo mode')
+                    showToast('User account created', 'success');
+                    if (!isDemoMode) {
+                        void fetchUsers();
                     }
                 }}
             />

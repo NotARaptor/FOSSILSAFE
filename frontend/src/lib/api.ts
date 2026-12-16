@@ -121,7 +121,11 @@ export class ApiClient {
     private baseUrl = ''
 
     private getToken(): string | null {
-        return localStorage.getItem('token')
+        try {
+            return typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null
+        } catch {
+            return null
+        }
     }
 
     private async request<T>(
@@ -157,7 +161,7 @@ export class ApiClient {
             })
 
             let data: any;
-            const contentType = res.headers.get("content-type") || "";
+            const contentType = res.headers?.get?.("content-type") || "";
             if (contentType.includes("application/json")) {
                 try {
                     data = await res.json();
@@ -196,13 +200,19 @@ export class ApiClient {
                 }
             }
 
-            // Normalize response to always have success and data property
+            // Normalize response to always have success and string error property
             if (data && typeof data === 'object' && 'success' in data && typeof data.success === 'boolean') {
                 const { success, error, code, detail, data: nestedData, ...rest } = data;
+                const normalizedError =
+                    typeof error === 'object' && error !== null
+                        ? (error.message || JSON.stringify(error))
+                        : error;
+                const normalizedCode =
+                    code || (typeof error === 'object' && error !== null ? error.code : undefined);
                 return {
                     success,
-                    error,
-                    code,
+                    error: normalizedError,
+                    code: normalizedCode,
                     detail,
                     data: nestedData || (Object.keys(rest).length > 0 ? rest : undefined)
                 } as ApiResponse<T>;

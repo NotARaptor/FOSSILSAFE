@@ -341,8 +341,25 @@ class AuthManager:
     
     def list_users(self) -> list:
         """List all users (without password hashes)."""
-        results = self.db.execute("SELECT id, username, role, is_active, created_at, last_login FROM users").fetchall()
-        return [dict(r) for r in results]
+        results = self.db.execute(
+            """
+            SELECT
+                id,
+                username,
+                role,
+                is_active,
+                created_at,
+                last_login,
+                CASE WHEN totp_secret IS NOT NULL AND TRIM(totp_secret) != '' THEN 1 ELSE 0 END AS has_2fa
+            FROM users
+            """
+        ).fetchall()
+        rows = []
+        for r in results:
+            d = dict(r)
+            d['has_2fa'] = bool(d.get('has_2fa'))
+            rows.append(d)
+        return rows
     
     def update_user(self, user_id: int, role: str = None, is_active: bool = None) -> bool:
         """Update a user's role and/or active status."""

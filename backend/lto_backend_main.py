@@ -1837,7 +1837,18 @@ def healthz():
 @app.route('/api/schedules', methods=['GET'])
 @require_role('viewer')
 def get_schedules():
+    from datetime import timezone
     schedules = db.get_schedules()
+    for s in schedules:
+        next_dt = None
+        if s.get('enabled', True) and scheduler:
+            next_dt = scheduler.get_next_run(s['id'])
+        if next_dt is not None:
+            if next_dt.tzinfo is None:
+                next_dt = next_dt.replace(tzinfo=timezone.utc)
+            s['next_run'] = next_dt.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+        else:
+            s['next_run'] = None
     return success_response(data={'schedules': schedules})
 
 @app.route('/api/schedules', methods=['POST'])
@@ -1885,6 +1896,9 @@ def create_schedule():
             return error_response(message=f'Invalid drive selection: {drive}', code="invalid_drive", status_code=400)
 
         backup_mode = data.get('backup_mode', 'full')
+        raw_job_type = (data.get('job_type') or 'backup').strip().lower()
+        if raw_job_type not in ('backup', 'archive'):
+            return error_response(message=f"Unsupported schedule job_type '{raw_job_type}'", code="invalid_job_type", status_code=400)
 
         compression = data.get('compression')
         if not compression:
@@ -1901,7 +1915,8 @@ def create_schedule():
             enabled=data.get('enabled', True),
             source_config={'source_id': source_id, 'source_path': source_path, 'source_type': source_type},
             drive=drive,
-            backup_mode=backup_mode
+            backup_mode=backup_mode,
+            job_type=raw_job_type,
         )
         scheduler.reload_schedules()
         log_success(f"Created schedule #{schedule_id}: {data['name']}", 'schedule')
@@ -1952,12 +1967,26 @@ def update_schedule_route(schedule_id):
             source_id = str(data['source_id']).strip()
             source = source_manager.get_source(source_id, include_password=False)
             if not source: return jsonify({'success': False, 'error': f"Source '{source_id}' not found"}), 400
+            if (source.get('source_type') or 'smb') != 'smb':
+                return _make_error_response(
+                    "not_implemented",
+                    "Schedules currently require SMB sources",
+                    501,
+                    f"Source type '{source.get('source_type')}' is not implemented for schedules",
+                )
             updates['source_id'] = source_id
             updates['source_config'] = {
                 'source_id': source_id,
                 'source_path': source.get('source_path', ''),
                 'source_type': source.get('source_type', 'smb')
             }
+
+        if 'job_type' in data:
+            jt = str(data['job_type'] or 'backup').strip().lower()
+            if jt not in ('backup', 'archive'):
+                return error_response(message=f"Unsupported schedule job_type '{jt}'", code="invalid_job_type", status_code=400)
+            updates['job_type'] = jt
+            updates['schedule_type'] = jt
 
         for field in ('tapes', 'verify', 'duplicate', 'drive', 'backup_mode', 'enabled'):
             if field in data:

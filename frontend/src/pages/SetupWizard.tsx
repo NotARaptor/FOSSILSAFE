@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
 import { QRCodeSVG } from "qrcode.react"
@@ -44,9 +44,21 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
     const [error, setError] = useState('')
     const [isLoading, setIsLoading] = useState(false)
+    const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
+    const completeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
     useEffect(() => {
         checkStatus()
+        return () => {
+            if (pollIntervalRef.current) {
+                clearInterval(pollIntervalRef.current)
+                pollIntervalRef.current = null
+            }
+            if (completeTimeoutRef.current) {
+                clearTimeout(completeTimeoutRef.current)
+                completeTimeoutRef.current = null
+            }
+        }
     }, [])
 
     const checkStatus = async () => {
@@ -207,16 +219,23 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     }
 
     const pollTapeInit = async () => {
-        const interval = setInterval(async () => {
+        if (pollIntervalRef.current) clearInterval(pollIntervalRef.current)
+        pollIntervalRef.current = setInterval(async () => {
             try {
                 const res = await api.get<{ running: boolean; current: number; total: number; last_barcode: string | null; error: string | null; complete: boolean }>('/api/setup/tape-init/status')
                 if (res.success && res.data) {
                     setInitProgress(res.data)
                     if (res.data.complete) {
-                        clearInterval(interval)
-                        setTimeout(() => setStep('complete'), 2000)
+                        if (pollIntervalRef.current) {
+                            clearInterval(pollIntervalRef.current)
+                            pollIntervalRef.current = null
+                        }
+                        completeTimeoutRef.current = setTimeout(() => setStep('complete'), 2000)
                     } else if (res.data.error) {
-                        clearInterval(interval)
+                        if (pollIntervalRef.current) {
+                            clearInterval(pollIntervalRef.current)
+                            pollIntervalRef.current = null
+                        }
                         setError(res.data.error)
                     }
                 }

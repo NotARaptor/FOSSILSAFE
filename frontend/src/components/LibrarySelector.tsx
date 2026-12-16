@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { api } from '../lib/api'
 import { Server, ChevronDown, Check } from 'lucide-react'
 import { cn } from '../lib/utils'
@@ -10,6 +11,7 @@ interface Library {
 }
 
 const LibrarySelector: React.FC = () => {
+    const navigate = useNavigate()
     const [libraries, setLibraries] = useState<Library[]>([])
     const [activeLibrary, setActiveLibrary] = useState<string | null>(null)
     const [loading, setLoading] = useState(true)
@@ -91,7 +93,14 @@ const LibrarySelector: React.FC = () => {
                         ))}
                     </div>
                     <div className="p-3 bg-black/40 border-t border-[#27272a]">
-                        <button className="w-full py-2 bg-primary/10 border border-primary/20 text-primary hover:bg-primary/20 rounded text-[9px] font-bold uppercase tracking-widest transition-all">
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setIsOpen(false)
+                                navigate('/equipment')
+                            }}
+                            className="w-full py-2 bg-primary/10 border border-primary/20 text-primary hover:bg-primary/20 rounded text-[9px] font-bold uppercase tracking-widest transition-all"
+                        >
                             Manage Libraries
                         </button>
                     </div>

@@ -41,8 +41,14 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
         try {
             setFiles(prev => prev.map(f => f.id === fileObj.id ? { ...f, status: 'uploading' } : f));
 
-            // Get Auth Token
-            const token = localStorage.getItem('token');
+            let token: string | null = null;
+            try {
+                token = typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function'
+                    ? localStorage.getItem('token')
+                    : null;
+            } catch {
+                token = null;
+            }
 
             // Get CSRF Token
             let csrfToken = '';
@@ -63,15 +69,15 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
                 return h;
             };
 
-            // 1. Create Session
+            // 1. Create Session (matches backend /api/uploads/session total_size field)
             const sessionRes = await fetch('/api/uploads/session', {
                 method: 'POST',
                 credentials: 'include',
                 headers: getHeaders('application/json'),
                 body: JSON.stringify({
                     filename: fileObj.file.name,
-                    size: fileObj.file.size,
-                    total_chunks: Math.ceil(fileObj.file.size / (10 * 1024 * 1024)), // 10MB chunks
+                    total_size: fileObj.file.size,
+                    total_chunks: Math.max(1, Math.ceil(fileObj.file.size / (10 * 1024 * 1024))),
                     group_id: groupId
                 })
             });
@@ -80,12 +86,12 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
             if (sessionRes.status === 401) throw new Error("Unauthorized");
 
             const sessionData = await sessionRes.json();
-            if (!sessionData.success) throw new Error(sessionData.error);
+            if (!sessionData.success) throw new Error(sessionData.error?.message || sessionData.error || 'Failed to create upload session');
             const sessionId = sessionData.data.session_id;
 
-            // 2. Upload Chunks
+            // 2. Upload Chunks using byte offsets matching backend /api/uploads/chunk/<id>
             const CHUNK_SIZE = 10 * 1024 * 1024; // 10MB
-            const totalChunks = Math.ceil(fileObj.file.size / CHUNK_SIZE);
+            const totalChunks = Math.max(1, Math.ceil(fileObj.file.size / CHUNK_SIZE));
 
             for (let i = 0; i < totalChunks; i++) {
                 const start = i * CHUNK_SIZE;
@@ -94,7 +100,7 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
 
                 const formData = new FormData();
                 formData.append('chunk', chunk);
-                formData.append('chunk_index', i.toString());
+                formData.append('offset', String(start));
 
                 const chunkRes = await fetch(`/api/uploads/chunk/${sessionId}`, {
                     method: 'POST',
@@ -103,7 +109,11 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
                     body: formData
                 });
 
-                if (!chunkRes.ok) throw new Error(`Chunk upload failed: ${chunkRes.statusText}`);
+                if (!chunkRes.ok) {
+                    const errBody = await chunkRes.json().catch(() => null);
+                    const msg = errBody?.error?.message || errBody?.error || chunkRes.statusText;
+                    throw new Error(`Chunk upload failed: ${msg}`);
+                }
 
                 // Update progress
                 const progress = Math.round(((i + 1) / totalChunks) * 100);

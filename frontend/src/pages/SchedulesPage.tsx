@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react"
 import { api } from "@/lib/api"
 import { useDemoMode } from "@/lib/demoMode"
+import { formatLocalTimestamp, getDisplayTimeZone } from "@/lib/format"
 import CreateScheduleModal from "@/components/schedules/CreateScheduleModal"
 import EditScheduleModal from "@/components/schedules/EditScheduleModal"
 import { ErrorState } from "@/components/ui/ErrorState"
@@ -93,7 +94,7 @@ export default function SchedulesPage() {
                                 <th className="px-6 py-4">Name</th>
                                 <th className="px-6 py-4">Schedule (Cron)</th>
                                 <th className="px-6 py-4">Type</th>
-                                <th className="px-6 py-4">Next Run</th>
+                                <th className="px-6 py-4">Next Run ({getDisplayTimeZone()})</th>
                                 <th className="px-6 py-4">Status</th>
                                 <th className="px-6 py-4 text-right">Actions</th>
                             </tr>
@@ -122,24 +123,30 @@ export default function SchedulesPage() {
                                     <td className="px-6 py-4">
                                         <span className="px-2 py-1 rounded bg-[#27272a] border border-[#3f3f46] text-[10px] uppercase font-bold text-[#a1a1aa]">{schedule.job_type}</span>
                                     </td>
-                                    <td className="px-6 py-4 font-mono text-primary">{schedule.next_run || '-'}</td>
+                                    <td className="px-6 py-4 font-mono text-primary">
+                                        {schedule.next_run ? formatLocalTimestamp(schedule.next_run) : (schedule.enabled ? 'Pending' : 'Paused')}
+                                    </td>
                                     <td className="px-6 py-4">
-                                        <span className={`px-2 py-1 rounded text-[9px] font-bold uppercase tracking-widest ${schedule.enabled ? 'bg-primary/10 text-primary border border-primary/20' : 'bg-[#27272a] text-[#71717a]'}`}>
+                                        <span className={`px-2 py-1 rounded text-[9px] font-bold uppercase tracking-widest ${schedule.enabled ? 'bg-primary/10 text-primary border border-primary/20' : 'bg-[#27272a] text-[#a1a1aa]'}`}>
                                             {schedule.enabled ? 'Active' : 'Disabled'}
                                         </span>
                                     </td>
                                     <td className="px-6 py-4 text-right">
                                         <div className="flex justify-end gap-2">
                                             <button
+                                                type="button"
                                                 onClick={() => setEditSchedule({ isOpen: true, data: schedule })}
-                                                className="text-[#71717a] hover:text-primary transition-colors opacity-0 group-hover:opacity-100"
+                                                aria-label={`Edit schedule ${schedule.name}`}
+                                                className="p-1.5 rounded text-[#a1a1aa] hover:text-primary hover:bg-white/5 transition-colors"
                                                 title="Edit Schedule"
                                             >
                                                 <span className="material-symbols-outlined text-lg">edit</span>
                                             </button>
                                             <button
+                                                type="button"
                                                 onClick={() => setConfirmModal({ isOpen: true, id: schedule.id })}
-                                                className="text-[#71717a] hover:text-destructive transition-colors opacity-0 group-hover:opacity-100"
+                                                aria-label={`Delete schedule ${schedule.name}`}
+                                                className="p-1.5 rounded text-[#a1a1aa] hover:text-destructive-text hover:bg-destructive/10 transition-colors"
                                                 title="Delete Schedule"
                                             >
                                                 <span className="material-symbols-outlined text-lg">delete</span>

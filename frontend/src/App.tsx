@@ -159,12 +159,33 @@ class ErrorBoundary extends React.Component<{ children: ReactNode }, { hasError:
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-black text-white p-8 flex flex-col items-center justify-center">
-          <h1 className="text-2xl text-destructive mb-4">Application Crash</h1>
-          <div id="error-boundary-message" className="bg-zinc-900 p-4 rounded border border-zinc-800 font-mono text-xs whitespace-pre-wrap max-w-2xl">
+        <div className="min-h-screen bg-black text-white p-8 flex flex-col items-center justify-center gap-4">
+          <h1 className="text-2xl text-destructive-text font-bold uppercase tracking-wider">Application Error</h1>
+          <p className="text-xs text-[#a1a1aa] max-w-md text-center">
+            An unexpected rendering error occurred. You can retry the view or return safely to the dashboard.
+          </p>
+          <div id="error-boundary-message" className="bg-zinc-900 p-4 rounded border border-zinc-800 font-mono text-xs whitespace-pre-wrap max-w-2xl w-full overflow-auto max-h-64">
             {this.state.error?.toString()}
-            <br />
-            {this.state.error?.stack}
+            {this.state.error?.stack ? `\n${this.state.error.stack}` : ''}
+          </div>
+          <div className="flex items-center gap-3 mt-2">
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, error: null })}
+              className="px-4 py-2 rounded bg-[#18181b] border border-[#27272a] hover:bg-[#27272a] text-white text-xs font-bold uppercase tracking-wider"
+            >
+              Retry View
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ hasError: false, error: null });
+                window.location.href = '/';
+              }}
+              className="px-4 py-2 rounded bg-primary hover:bg-green-400 text-black text-xs font-bold uppercase tracking-wider"
+            >
+              Return to Dashboard
+            </button>
           </div>
         </div>
       );

@@ -52,7 +52,8 @@ def create_session():
         filename = secure_filename(raw_filename) if isinstance(raw_filename, str) else ''
         if not filename:
             return error_response("Valid filename is required", status_code=400)
-        total_size = int(data.get('total_size', 0))
+        raw_total = data.get('total_size') if data.get('total_size') is not None else data.get('size', 0)
+        total_size = int(raw_total or 0)
         if total_size < 0:
             return error_response("total_size must be non-negative", status_code=400)
 

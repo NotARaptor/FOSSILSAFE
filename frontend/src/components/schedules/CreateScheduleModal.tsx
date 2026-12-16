@@ -2,6 +2,8 @@ import { useState, useEffect } from "react"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { useDemoMode } from "@/lib/demoMode"
+import { getDisplayTimeZone } from "@/lib/format"
+import { buildCronFromForm, getSourceType, isScheduleSupportedSource, ScheduleFrequency } from "@/lib/schedule"
 
 interface CreateScheduleModalProps {
     isOpen: boolean
@@ -9,16 +11,15 @@ interface CreateScheduleModalProps {
     onSuccess: () => void
 }
 
-type Frequency = 'daily' | 'weekly' | 'custom'
-
 export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: CreateScheduleModalProps) {
     const { isDemoMode } = useDemoMode()
     const [name, setName] = useState('')
-    const [jobType, setJobType] = useState('backup')
+    const [jobType, setJobType] = useState<'backup' | 'archive'>('backup')
+    const [confirmArchiveDelete, setConfirmArchiveDelete] = useState(false)
     const [sources, setSources] = useState<any[]>([])
     const [selectedSourceId, setSelectedSourceId] = useState<string>('')
     const [compression, setCompression] = useState('none')
-    const [frequency, setFrequency] = useState<Frequency>('daily')
+    const [frequency, setFrequency] = useState<ScheduleFrequency>('daily')
     const [time, setTime] = useState('02:00')
     const [dayOfWeek, setDayOfWeek] = useState('mon')
     const [customCron, setCustomCron] = useState('0 2 * * *')
@@ -27,22 +28,22 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
 
     useEffect(() => {
         if (isOpen) {
-            fetchSources()
+            void fetchSources()
         }
     }, [isOpen])
 
     const fetchSources = async () => {
         if (isDemoMode) {
             setSources([
-                { id: 1, name: 'Production Share', type: 'smb', config: { path: '//nas-01/production' } },
-                { id: 2, name: 'Media Assets', type: 's3', config: { bucket: 'corporate-media-assets' } }
+                { id: 1, name: 'Production Share', source_type: 'smb', type: 'smb', config: { path: '//nas-01/production' } },
+                { id: 2, name: 'Media Assets', source_type: 's3', type: 's3', config: { bucket: 'corporate-media-assets' } },
             ])
             return
         }
         try {
             const res = await api.getSources()
             if (res.success && res.data) {
-                setSources(res.data.sources)
+                setSources(res.data.sources || [])
             }
         } catch (err) {
             console.error("Failed to fetch sources", err)
@@ -52,9 +53,12 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
     const reset = () => {
         setName('')
         setJobType('backup')
+        setConfirmArchiveDelete(false)
         setSelectedSourceId('')
         setFrequency('daily')
         setTime('02:00')
+        setDayOfWeek('mon')
+        setCustomCron('0 2 * * *')
         setCompression('none')
         setError('')
     }
@@ -64,24 +68,20 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
         onClose()
     }
 
-    const getCronExpression = () => {
-        if (frequency === 'custom') return customCron
-
-        const [hour, minute] = time.split(':')
-        const m = parseInt(minute) || 0
-        const h = parseInt(hour) || 0
-
-        if (frequency === 'daily') {
-            return `${m} ${h} * * *`
-        } else if (frequency === 'weekly') {
-            return `${m} ${h} * * ${dayOfWeek}`
-        }
-        return '* * * * *'
-    }
+    const selectedSource = sources.find((s) => String(s.id) === String(selectedSourceId))
+    const selectedSourceSupported = selectedSource ? isScheduleSupportedSource(selectedSource) : true
 
     const handleSubmit = async () => {
-        if (!name || !selectedSourceId) {
-            setError('Please fill in all required fields')
+        if (!name.trim() || !selectedSourceId) {
+            setError('Please enter a schedule name and select an eligible SMB source')
+            return
+        }
+        if (!selectedSourceSupported) {
+            setError(`Scheduled jobs currently require SMB sources; "${selectedSource?.name}" (${getSourceType(selectedSource)}) is unsupported.`)
+            return
+        }
+        if (jobType === 'archive' && !confirmArchiveDelete) {
+            setError('Please confirm source file deletion after verification for Archive schedules.')
             return
         }
 
@@ -89,23 +89,20 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
         setError('')
 
         try {
-            const cron = getCronExpression()
+            const cron = buildCronFromForm(frequency, time, dayOfWeek, customCron)
             const scheduleData = {
-                name,
+                name: name.trim(),
                 cron,
                 job_type: jobType,
-                backup_mode: jobType === 'archive' ? 'full' : 'full',
+                backup_mode: 'full',
                 source_id: selectedSourceId,
-                compression: compression,
-                enabled: true
+                compression,
+                enabled: true,
             }
 
             if (isDemoMode) {
-                // Simulate success
-                setTimeout(() => {
-                    onSuccess()
-                    handleClose()
-                }, 1000)
+                onSuccess()
+                handleClose()
             } else {
                 const res = await api.createSchedule(scheduleData)
                 if (res.success) {
@@ -115,7 +112,7 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
                     setError(res.error || 'Failed to create schedule')
                 }
             }
-        } catch (err) {
+        } catch {
             setError('Network error')
         } finally {
             setIsSubmitting(false)
@@ -124,30 +121,33 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
 
     if (!isOpen) return null
 
+    const cronPreview = buildCronFromForm(frequency, time, dayOfWeek, customCron)
+
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="create-schedule-title">
             <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={handleClose} />
-            <div className="relative w-full max-w-lg bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden">
+            <div className="relative w-full max-w-lg bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
                 <div className="flex items-center justify-between px-6 py-4 border-b border-[#27272a]">
-                    <h2 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                    <h2 id="create-schedule-title" className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
                         <span className="material-symbols-outlined text-primary">calendar_add_on</span>
                         Create Schedule
                     </h2>
-                    <button onClick={handleClose} className="text-[#71717a] hover:text-white">
+                    <button type="button" onClick={handleClose} aria-label="Close create schedule modal" className="text-[#a1a1aa] hover:text-white">
                         <span className="material-symbols-outlined">close</span>
                     </button>
                 </div>
 
-                <div className="p-6 space-y-4">
+                <div className="p-6 space-y-4 overflow-y-auto custom-scrollbar">
                     {error && (
-                        <div className="p-3 bg-destructive/10 border border-destructive/20 rounded text-destructive text-xs">
+                        <div role="alert" className="p-3 bg-destructive/15 border border-destructive/30 rounded text-destructive-text text-xs">
                             {error}
                         </div>
                     )}
 
-                    <div className="space-y-2">
-                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest">Schedule Name</label>
+                    <div className="space-y-1.5">
+                        <label htmlFor="create-sched-name" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">Schedule Name</label>
                         <input
+                            id="create-sched-name"
                             type="text"
                             value={name}
                             onChange={(e) => setName(e.target.value)}
@@ -156,36 +156,69 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
                         />
                     </div>
 
-                    <div className="grid grid-cols-2 gap-4">
-                        <div className="space-y-2">
-                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest">Job Type</label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div className="space-y-1.5">
+                            <label htmlFor="create-sched-type" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">Job Type</label>
                             <select
+                                id="create-sched-type"
                                 value={jobType}
-                                onChange={(e) => setJobType(e.target.value)}
+                                onChange={(e) => {
+                                    const val = e.target.value as 'backup' | 'archive'
+                                    setJobType(val)
+                                    if (val !== 'archive') setConfirmArchiveDelete(false)
+                                }}
                                 className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-sm text-white focus:border-primary/50 outline-none"
                             >
                                 <option value="backup">Backup (Keep Source)</option>
-                                <option value="archive">Archive (Move to Tape)</option>
+                                <option value="archive">Archive (Delete Source After Verify)</option>
                             </select>
                         </div>
-                        <div className="space-y-2">
-                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest">Source</label>
+                        <div className="space-y-1.5">
+                            <label htmlFor="create-sched-source" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">Source (SMB Supported)</label>
                             <select
+                                id="create-sched-source"
                                 value={selectedSourceId}
                                 onChange={(e) => setSelectedSourceId(e.target.value)}
                                 className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-sm text-white focus:border-primary/50 outline-none"
                             >
-                                <option value="" disabled>Select a source</option>
-                                {sources.map(s => (
-                                    <option key={s.id} value={s.id}>{s.name} ({s.type})</option>
-                                ))}
+                                <option value="" disabled>Select an SMB source</option>
+                                {sources.map(s => {
+                                    const supported = isScheduleSupportedSource(s)
+                                    const srcType = getSourceType(s).toUpperCase()
+                                    return (
+                                        <option key={s.id} value={s.id} disabled={!supported}>
+                                            {s.name} ({srcType}){supported ? '' : ' — Not supported for schedules'}
+                                        </option>
+                                    )
+                                })}
                             </select>
                         </div>
                     </div>
 
-                    <div className="space-y-2">
-                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest">Compression</label>
+                    {jobType === 'archive' && (
+                        <div className="p-3 rounded bg-amber-500/10 border border-amber-500/30 space-y-2">
+                            <div className="text-xs font-bold text-amber-300 uppercase tracking-wider">
+                                Destructive Source Pruning
+                            </div>
+                            <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                                Scheduled Archive jobs permanently remove source files from the SMB share once tape write and checksum verification succeed.
+                            </p>
+                            <label className="flex items-start gap-2 cursor-pointer text-xs text-white">
+                                <input
+                                    type="checkbox"
+                                    checked={confirmArchiveDelete}
+                                    onChange={(e) => setConfirmArchiveDelete(e.target.checked)}
+                                    className="mt-0.5"
+                                />
+                                <span>I confirm source files may be deleted automatically after verified archival.</span>
+                            </label>
+                        </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                        <label htmlFor="create-sched-comp" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">Compression</label>
                         <select
+                            id="create-sched-comp"
                             value={compression}
                             onChange={(e) => setCompression(e.target.value)}
                             className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-sm text-white focus:border-primary/50 outline-none"
@@ -198,17 +231,21 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
                     </div>
 
                     <div className="border-t border-[#27272a] pt-4 mt-2">
-                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest mb-3 block">Frequency</label>
+                        <div className="flex items-center justify-between mb-3">
+                            <span className="text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">Frequency (UTC Cron)</span>
+                            <span className="text-[10px] font-mono text-[#a1a1aa]">Local TZ: {getDisplayTimeZone()}</span>
+                        </div>
                         <div className="flex gap-2 mb-4">
-                            {(['daily', 'weekly', 'custom'] as Frequency[]).map(f => (
+                            {(['daily', 'weekly', 'custom'] as ScheduleFrequency[]).map(f => (
                                 <button
+                                    type="button"
                                     key={f}
                                     onClick={() => setFrequency(f)}
                                     className={cn(
                                         "flex-1 py-2 text-xs font-bold uppercase tracking-wider rounded border transition-all",
                                         frequency === f
                                             ? "bg-primary/10 border-primary text-primary"
-                                            : "bg-[#18181b] border-[#27272a] text-[#71717a] hover:bg-[#27272a]"
+                                            : "bg-[#18181b] border-[#27272a] text-[#a1a1aa] hover:bg-[#27272a]"
                                     )}
                                 >
                                     {f}
@@ -217,9 +254,10 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
                         </div>
 
                         {frequency === 'daily' && (
-                            <div className="space-y-2">
-                                <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest">Run At Time</label>
+                            <div className="space-y-1.5">
+                                <label htmlFor="create-sched-daily-time" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">Run At Time (UTC)</label>
                                 <input
+                                    id="create-sched-daily-time"
                                     type="time"
                                     value={time}
                                     onChange={(e) => setTime(e.target.value)}
@@ -230,9 +268,10 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
 
                         {frequency === 'weekly' && (
                             <div className="space-y-4">
-                                <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest">Day of Week</label>
+                                <div className="space-y-1.5">
+                                    <label htmlFor="create-sched-dow" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">Day of Week (UTC)</label>
                                     <select
+                                        id="create-sched-dow"
                                         value={dayOfWeek}
                                         onChange={(e) => setDayOfWeek(e.target.value)}
                                         className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-sm text-white focus:border-primary/50 outline-none"
@@ -246,9 +285,10 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
                                         <option value="sun">Sunday</option>
                                     </select>
                                 </div>
-                                <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest">Run At Time</label>
+                                <div className="space-y-1.5">
+                                    <label htmlFor="create-sched-weekly-time" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">Run At Time (UTC)</label>
                                     <input
+                                        id="create-sched-weekly-time"
                                         type="time"
                                         value={time}
                                         onChange={(e) => setTime(e.target.value)}
@@ -259,34 +299,40 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
                         )}
 
                         {frequency === 'custom' && (
-                            <div className="space-y-2">
-                                <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest">Cron Expression</label>
+                            <div className="space-y-1.5">
+                                <label htmlFor="create-sched-cron" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">Cron Expression (5 or 6 fields, UTC)</label>
                                 <input
+                                    id="create-sched-cron"
                                     type="text"
                                     value={customCron}
                                     onChange={(e) => setCustomCron(e.target.value)}
-                                    placeholder="* * * * *"
+                                    placeholder="0 2 * * *"
                                     className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-sm font-mono text-white focus:border-primary/50 outline-none"
                                 />
-                                <p className="text-[10px] text-[#71717a]">Format: min hour dom mon dow</p>
+                                <p className="text-[11px] text-[#a1a1aa]">Format: min hour dom mon dow (or sec min hour dom mon dow)</p>
                             </div>
                         )}
+                        <div className="mt-2 text-[10px] font-mono text-[#a1a1aa]">
+                            Cron preview (UTC): <span className="text-white">{cronPreview}</span>
+                        </div>
                     </div>
                 </div>
 
                 <div className="px-6 py-4 border-t border-[#27272a] bg-[#09090b] flex justify-end gap-2">
                     <button
+                        type="button"
                         onClick={handleClose}
-                        className="px-4 py-2 text-[#71717a] hover:text-white text-xs font-bold uppercase tracking-wider transition-colors"
+                        className="px-4 py-2 text-[#a1a1aa] hover:text-white text-xs font-bold uppercase tracking-wider transition-colors"
                     >
                         Cancel
                     </button>
                     <button
-                        onClick={handleSubmit}
-                        disabled={isSubmitting}
+                        type="button"
+                        onClick={() => void handleSubmit()}
+                        disabled={isSubmitting || (jobType === 'archive' && !confirmArchiveDelete)}
                         className={cn(
-                            "px-6 py-2 bg-primary hover:bg-green-400 text-black text-xs font-bold uppercase tracking-wider rounded transition-all shadow-[0_4px_12px_rgba(25,230,100,0.2)]",
-                            isSubmitting && "opacity-50 cursor-not-allowed"
+                            "px-6 py-2 bg-primary hover:bg-green-400 text-black text-xs font-bold uppercase tracking-wider rounded transition-all",
+                            (isSubmitting || (jobType === 'archive' && !confirmArchiveDelete)) && "opacity-50 cursor-not-allowed"
                         )}
                     >
                         {isSubmitting ? 'Creating...' : 'Create Schedule'}

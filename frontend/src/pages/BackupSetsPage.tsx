@@ -15,6 +15,7 @@ export default function BackupSetsPage() {
     const [snapshots, setSnapshots] = useState<Snapshot[]>([])
     const [graphData, setGraphData] = useState<GraphData | null>(null)
     const [activeTab, setActiveTab] = useState<'topology' | 'snapshots'>('topology')
+    const [inspectedSnapshot, setInspectedSnapshot] = useState<Snapshot | null>(null)
 
     useEffect(() => {
         fetchBackupSets()
@@ -212,7 +213,12 @@ export default function BackupSetsPage() {
                                                                 </div>
                                                             ))}
                                                         </div>
-                                                        <button className="p-2 rounded hover:bg-white/5 text-[#71717a] hover:text-white transition-all">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setInspectedSnapshot(snap)}
+                                                            aria-label={`Inspect snapshot ${snap.id}`}
+                                                            className="p-2 rounded hover:bg-white/10 text-[#a1a1aa] hover:text-white transition-all"
+                                                        >
                                                             <Info className="size-4" />
                                                         </button>
                                                     </div>
@@ -223,6 +229,55 @@ export default function BackupSetsPage() {
                                 </div>
                             </div>
                         )}
+                    </div>
+                </div>
+            )}
+            {inspectedSnapshot && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="snapshot-details-title">
+                    <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={() => setInspectedSnapshot(null)} />
+                    <div className="relative w-full max-w-md bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden p-6 space-y-4">
+                        <div className="flex items-center justify-between border-b border-[#27272a] pb-3">
+                            <h3 id="snapshot-details-title" className="text-sm font-bold text-white uppercase tracking-wider">
+                                Snapshot #{inspectedSnapshot.id} Details
+                            </h3>
+                            <button
+                                type="button"
+                                onClick={() => setInspectedSnapshot(null)}
+                                aria-label="Close snapshot details"
+                                className="text-[#a1a1aa] hover:text-white text-xs font-bold uppercase"
+                            >
+                                Close
+                            </button>
+                        </div>
+                        <div className="space-y-2 text-xs font-mono">
+                            <div className="flex justify-between gap-2">
+                                <span className="text-[#a1a1aa]">Backup Set:</span>
+                                <span className="text-white truncate">{selectedSet?.id}</span>
+                            </div>
+                            <div className="flex justify-between gap-2">
+                                <span className="text-[#a1a1aa]">Created:</span>
+                                <span className="text-white">{formatLocalTimestamp(inspectedSnapshot.created_at)}</span>
+                            </div>
+                            <div className="flex justify-between gap-2">
+                                <span className="text-[#a1a1aa]">Total Files:</span>
+                                <span className="text-white">{(inspectedSnapshot.total_files ?? 0).toLocaleString()}</span>
+                            </div>
+                            <div className="flex justify-between gap-2">
+                                <span className="text-[#a1a1aa]">Total Size:</span>
+                                <span className="text-primary">{formatStorageBytes(inspectedSnapshot.total_bytes)}</span>
+                            </div>
+                            <div className="pt-2 border-t border-[#27272a]">
+                                <div className="text-[#a1a1aa] mb-1">Cartridge File Distribution:</div>
+                                <div className="space-y-1">
+                                    {Object.entries(inspectedSnapshot.tape_map || {}).map(([bc, count]) => (
+                                        <div key={bc} className="flex justify-between text-[11px] bg-black/40 px-2 py-1 rounded">
+                                            <span className="text-primary">{bc}</span>
+                                            <span className="text-white">{String(count)} file(s)</span>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        </div>
                     </div>
                 </div>
             )}
