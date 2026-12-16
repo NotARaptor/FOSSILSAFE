@@ -111,8 +111,10 @@ class WebhookService:
             headers['X-FossilSafe-Signature'] = f"sha256={signature}"
 
         try:
-            response = requests.post(url, data=payload_bytes, headers=headers, timeout=10)
-            if response.status_code >= 400:
+            response = requests.post(url, data=payload_bytes, headers=headers, timeout=10, allow_redirects=False)
+            if 300 <= response.status_code < 400:
+                logger.warning(f"Blocked webhook redirect for {url}: Status {response.status_code}")
+            elif response.status_code >= 400:
                 logger.warning(f"Webhook delivery failed for {url}: Status {response.status_code}")
             else:
                 logger.debug(f"Webhook delivered to {url}")

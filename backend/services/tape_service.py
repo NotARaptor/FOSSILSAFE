@@ -58,6 +58,7 @@ class TapeService:
             "restore",
             "health_check",
             "tape_wipe",
+            "tape_format",
             "tape_initialize",
             "library_load",
             "library_unload",

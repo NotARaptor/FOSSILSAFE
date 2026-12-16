@@ -101,7 +101,7 @@ def get_tapes():
         return error_response(str(e), code="tape_inventory_failed")
 
 @tapes_bp.route('/api/library/scan', methods=['POST'])
-@tapes_bp.route('/api/tapes/scan', methods=['POST', 'GET'])
+@tapes_bp.route('/api/tapes/scan', methods=['POST'])
 @require_role('operator')
 def scan_library():
     """Trigger a library scan (fast or deep)."""
@@ -110,12 +110,8 @@ def scan_library():
         return error_response("Tape service unavailable", status_code=503)
 
     try:
-        # In POST, mode might be in JSON. In GET, in query args.
-        if request.method == 'POST':
-            payload = request.get_json(silent=True) or {}
-            mode = payload.get("mode")
-        else:
-            mode = request.args.get("mode")
+        payload = request.get_json(silent=True) or {}
+        mode = payload.get("mode")
             
         settings = tape_service.get_scan_settings()
         mode = (mode or settings["default_mode"]).lower()
@@ -288,10 +284,16 @@ def confirm_tape_inserted():
 @require_role('operator')
 def eject_manual_tape():
     """Signal manual tape removal in drive-only mode."""
+    from backend.drive_reservations import drive_reservations
     tape_controller = cast(Any, _get_controller())
     if not tape_controller:
         return error_response("Tape hardware unavailable", status_code=503)
 
+    lib_id = _get_library_id()
+    owner_id = f"eject:{int(time.time() * 1000)}"
+    acquired, busy_reason = drive_reservations.acquire(0, "manual_eject", owner_id, library_id=lib_id)
+    if not acquired:
+        return error_response(busy_reason or "Drive is busy", status_code=409)
     try:
         if not tape_controller.is_drive_only():
             return error_response('This endpoint is only for drive-only mode', status_code=400)
@@ -303,60 +305,95 @@ def eject_manual_tape():
         return success_response(message='Tape ejected', data={'previous_tape': previous_tape})
     except Exception as e:
         return error_response(str(e))
+    finally:
+        drive_reservations.release(0, owner_id, library_id=lib_id)
 
 @tapes_bp.route('/api/library/load/<barcode>', methods=['POST'])
 @require_role('operator')
 def load_tape(barcode):
     """Load a tape by barcode into the first available drive."""
+    from backend.drive_reservations import drive_reservations
     tape_controller = cast(Any, _get_controller())
     if not tape_controller:
         return error_response("Tape hardware unavailable", status_code=503)
 
+    lib_id = _get_library_id()
     try:
         drive = int(request.args.get('drive', 0) or 0)
+    except (TypeError, ValueError):
+        return error_response("Invalid drive index", status_code=400)
+    owner_id = f"load:{barcode}:{int(time.time() * 1000)}"
+    acquired, busy_reason = drive_reservations.acquire(drive, "library_load", owner_id, detail=barcode, library_id=lib_id)
+    if not acquired:
+        return error_response(busy_reason or f"Drive {drive} is busy", status_code=409)
+    try:
         tape_controller.load_tape(barcode, drive=drive)
         current_app.log_info(f"Tape {barcode} loaded into drive {drive}", 'tape')
         return success_response(message=f"Tape {barcode} loaded")
     except Exception as e:
         return error_response(str(e))
+    finally:
+        drive_reservations.release(drive, owner_id, library_id=lib_id)
 
 @tapes_bp.route('/api/library/unload', methods=['POST'])
 @require_role('operator')
 def unload_tape():
     """Unload the tape from a drive."""
+    from backend.drive_reservations import drive_reservations
     tape_controller = cast(Any, _get_controller())
     if not tape_controller:
         return error_response("Tape hardware unavailable", status_code=503)
 
+    lib_id = _get_library_id()
+    data = request.get_json(silent=True) or {}
     try:
-        data = request.get_json() or {}
         drive = int(data.get('drive', 0) or 0)
+    except (TypeError, ValueError):
+        return error_response("Invalid drive index", status_code=400)
+    owner_id = f"unload:{drive}:{int(time.time() * 1000)}"
+    acquired, busy_reason = drive_reservations.acquire(drive, "library_unload", owner_id, library_id=lib_id)
+    if not acquired:
+        return error_response(busy_reason or f"Drive {drive} is busy", status_code=409)
+    try:
         tape_controller.unload_tape(drive=drive)
         current_app.log_info(f"Drive {drive} unloaded", 'tape')
         return success_response(message=f"Drive {drive} unloaded")
     except Exception as e:
         return error_response(str(e))
+    finally:
+        drive_reservations.release(drive, owner_id, library_id=lib_id)
 
 @tapes_bp.route('/api/library/force-unload', methods=['POST'])
 @require_admin
 def force_unload_tape():
     """Force an unload by moving a tape from drive to slot directly."""
+    from backend.drive_reservations import drive_reservations
     tape_controller = cast(Any, _get_controller())
     job_service = cast(Any, getattr(current_app, 'job_service', None))
     if not tape_controller or not job_service:
         return error_response("Services unavailable", status_code=503)
 
+    lib_id = _get_library_id()
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         drive = int(data.get('drive', 0) or 0)
         dest_slot = data.get('dest_slot')
-        
-        job_id = job_service.create_internal_job(
-            f"Force unload drive {drive}",
-            "library_force_unload",
-            [],
-            drive=drive
-        )
+
+        owner_id = f"force_unload:{drive}:{int(time.time() * 1000)}"
+        acquired, busy_reason = drive_reservations.acquire(drive, "library_force_unload", owner_id, library_id=lib_id)
+        if not acquired:
+            return error_response(busy_reason or f"Drive {drive} is busy", status_code=409)
+
+        try:
+            job_id = job_service.create_internal_job(
+                f"Force unload drive {drive}",
+                "library_force_unload",
+                [],
+                drive=drive
+            )
+        except Exception:
+            drive_reservations.release(drive, owner_id, library_id=lib_id)
+            raise
 
         def _do_force_unload():
             try:
@@ -367,6 +404,7 @@ def force_unload_tape():
             except Exception as e:
                 job_service.update_job_with_log(job_id, "error", f"Force unload failed: {e}", "error")
             finally:
+                drive_reservations.release(drive, owner_id, library_id=lib_id)
                 job_service.cleanup_job_flag(job_id)
 
         threading.Thread(target=_do_force_unload, daemon=True).start()
@@ -599,13 +637,19 @@ def format_tape(barcode=None):
         return error_response("Services unavailable", status_code=503)
 
     try:
-        data = request.get_json() or {}
+        from backend.drive_reservations import drive_reservations
+        data = request.get_json(silent=True) or {}
         barcodes = [barcode] if barcode else data.get('barcodes', [])
         drive_str = str(data.get('drive', 0) or 0)
         drive = int(drive_str)
-        
+        lib_id = _get_library_id()
+
         if not barcodes:
             return error_response("No barcodes provided", status_code=400)
+
+        confirmation = data.get('confirmation')
+        if confirmation != "BULK_FORMAT" and not (barcode and confirmation == barcode):
+            return error_response("Type 'BULK_FORMAT' (or the barcode for single tape) to confirm", status_code=400)
             
         # Check WORM locks and cleaning tapes
         cleaning_tapes = []
@@ -635,9 +679,18 @@ def format_tape(barcode=None):
                     })
             return error_response(f"Tapes {', '.join(locked)} are under WORM retention lock and cannot be formatted.", status_code=403)
             
+        owner_id = f"format:{drive}:{int(time.time() * 1000)}"
+        acquired, busy_reason = drive_reservations.acquire(drive, "tape_format", owner_id, detail=",".join(barcodes), library_id=lib_id)
+        if not acquired:
+            return error_response(busy_reason or f"Drive {drive} is busy", status_code=409)
+
         job_name = f"Format {', '.join(barcodes)}" if len(barcodes) <= 2 else f"Bulk Format ({len(barcodes)} tapes)"
-        job_id = job_service.create_internal_job(job_name, "tape_format", barcodes, drive=drive, total_size=len(barcodes) * 100, total_files=len(barcodes))
-        
+        try:
+            job_id = job_service.create_internal_job(job_name, "tape_format", barcodes, drive=drive, total_size=len(barcodes) * 100, total_files=len(barcodes))
+        except Exception:
+            drive_reservations.release(drive, owner_id, library_id=lib_id)
+            raise
+
         def _do_format():
             try:
                 for idx, b in enumerate(barcodes):
@@ -652,8 +705,8 @@ def format_tape(barcode=None):
                         
                     tape_controller.format_tape(b, force=True, drive=drive, progress_callback=on_format_progress)
                     
-                    # Ensure database reflects that tape is formatted
-                    # Reset tape metrics after format
+                    # Ensure database reflects that tape is formatted and clear old catalog entries
+                    db_sync_err = None
                     try:
                         db_conn = db._get_conn()
                         capacity = tape_controller.get_capacity_bytes_for_generation(tape_controller._parse_generation(b))
@@ -662,7 +715,7 @@ def format_tape(barcode=None):
                         forget_tape_contents(db, b)
                         db.update_tape_trust_status(b, 'trusted')
                     except Exception as db_err:
-                        job_service.update_job_with_log(job_id, "running", f"Warning: Failed to reset DB state for {b}: {db_err}")
+                        db_sync_err = db_err
                     finally:
                         db.release_connection()
                     
@@ -671,12 +724,16 @@ def format_tape(barcode=None):
                         tape_controller.unload_tape(drive=drive)
                     except Exception as unload_err:
                         job_service.update_job_with_log(job_id, "running", f"Warning: Failed to unload tape {b} after format: {unload_err}")
+
+                    if db_sync_err is not None:
+                        raise RuntimeError(f"Format succeeded on tape {b} but database update failed: {db_sync_err}")
                         
                 db.update_job_info(job_id, {"bytes_written": len(barcodes) * 100})
                 job_service.update_job_with_log(job_id, "completed", f"Formatted {len(barcodes)} tapes successfully", "success")
             except Exception as e:
                 job_service.update_job_with_log(job_id, "error", str(e), "error")
             finally:
+                drive_reservations.release(drive, owner_id, library_id=lib_id)
                 db.release_connection()
                 job_service.cleanup_job_flag(job_id)
 
@@ -740,10 +797,21 @@ def wipe_tape(barcode=None):
                     })
             return error_response(f"Tapes {', '.join(locked)} are under WORM retention lock and cannot be wiped.", status_code=403)
         
+        from backend.drive_reservations import drive_reservations
+        lib_id = _get_library_id()
+        owner_id = f"wipe:{drive}:{int(time.time() * 1000)}"
+        acquired, busy_reason = drive_reservations.acquire(drive, "tape_wipe", owner_id, detail=",".join(barcodes), library_id=lib_id)
+        if not acquired:
+            return error_response(busy_reason or f"Drive {drive} is busy", status_code=409)
+
         mode_labels = {'quick': 'Quick Erase', 'format': 'Reformat', 'secure': 'Secure Erase'}
         mode_label = mode_labels.get(erase_mode, erase_mode)
         job_name = f"{mode_label} {', '.join(barcodes)}" if len(barcodes) <= 2 else f"Bulk {mode_label} ({len(barcodes)} tapes)"
-        job_id = job_service.create_internal_job(job_name, "tape_wipe", barcodes, drive=drive)
+        try:
+            job_id = job_service.create_internal_job(job_name, "tape_wipe", barcodes, drive=drive)
+        except Exception:
+            drive_reservations.release(drive, owner_id, library_id=lib_id)
+            raise
         
         def _do_wipe():
             import subprocess
@@ -791,6 +859,7 @@ def wipe_tape(barcode=None):
                         tape_controller.wipe_tape(b, drive=drive, mode=erase_mode)
                         
                         # Apply wiped state to database (preserve physical capacity_bytes; mark ltfs_formatted per mode)
+                        db_sync_err = None
                         try:
                             formatted_flag = 1 if erase_mode == 'format' else 0
                             db.execute(
@@ -801,6 +870,7 @@ def wipe_tape(barcode=None):
                             forget_tape_contents(db, b)
                             db.update_tape_trust_status(b, 'trusted')
                         except Exception as db_err:
+                            db_sync_err = db_err
                             logger.error(f"Failed to reset database state for wiped tape {b}: {db_err}")
                         
                         # Auto-unload after wipe per user request
@@ -809,9 +879,12 @@ def wipe_tape(barcode=None):
                         except Exception as unload_err:
                             logger.error(f"Failed to unload tape {b} after wipe: {unload_err}")
                             job_service.update_job_with_log(job_id, "running", f"Warning: Failed to auto-unload tape {b}")
+
+                        if db_sync_err is not None:
+                            raise RuntimeError(f"Tape {b} wiped, but database catalog reset failed: {db_sync_err}")
                             
                     finally:
-                        if erase_mode == 'secure':
+                        if erase_mode == 'secure' and is_wiping is not None:
                             is_wiping[0] = False
                         job_service.db.update_job_info(job_id, {"total_size": 100, "bytes_written": 100})
                 
@@ -819,6 +892,8 @@ def wipe_tape(barcode=None):
             except Exception as e:
                 job_service.update_job_with_log(job_id, "error", f"{mode_label} failed: {e}", "error")
             finally:
+                drive_reservations.release(drive, owner_id, library_id=lib_id)
+                db.release_connection()
                 job_service.cleanup_job_flag(job_id)
 
         threading.Thread(target=_do_wipe, daemon=True).start()

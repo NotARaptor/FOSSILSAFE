@@ -54,9 +54,8 @@ def validate_nfs_server(server: str) -> Tuple[bool, Optional[str]]:
     if any(c in server for c in [' ', '\n', '\r', '\t', ';', '&', '|', '`']):
         return False, "NFS server contains invalid characters"
     
-    # Basic hostname/IP validation
-    # Allow: alphanumeric, dots, hyphens, colons (for IPv6)
-    if not re.match(r'^[a-zA-Z0-9\.\-\:]+$', server):
+    # Basic hostname/IP validation: must start alphanumeric (no leading option hyphens)
+    if not re.match(r'^[a-zA-Z0-9][a-zA-Z0-9\.\-\:]{0,252}$', server):
         return False, "Invalid NFS server format"
     
     return True, None
@@ -210,17 +209,23 @@ def unmount_nfs(mount_point: str) -> Tuple[bool, str]:
     """
     if not mount_point or not mount_point.strip():
         return False, "Mount point is required"
-    
-    if not os.path.exists(mount_point):
+
+    from pathlib import Path
+    nfs_root = Path("/mnt/fossilsafe/nfs").resolve()
+    target = Path(mount_point).resolve()
+    if nfs_root not in target.parents:
+        return False, "NFS mount point must be under /mnt/fossilsafe/nfs/"
+
+    if not os.path.exists(str(target)):
         return True, "Mount point does not exist (already unmounted)"
-    
-    success, output = _run_command(['sudo', 'umount', mount_point], timeout=30)
-    
+
+    success, output = _run_command(['sudo', 'umount', str(target)], timeout=30)
+
     if success:
         return True, "NFS share unmounted successfully"
     else:
         # Try force unmount
-        success, output = _run_command(['sudo', 'umount', '-f', mount_point], timeout=30)
+        success, output = _run_command(['sudo', 'umount', '-f', str(target)], timeout=30)
         if success:
             return True, "NFS share force unmounted successfully"
         else:

@@ -6,9 +6,9 @@
 # We enforce the destination prefix and allow common mount options.
 # Note: Options are restricted in the backend, but we provide broad patterns here for flexibility 
 # with the recommendation to use nosuid,nodev in the backend calls.
-fossilsafe ALL=(root) NOPASSWD: /usr/bin/mount -t nfs -o *nosuid\,nodev* *\:* /mnt/fossilsafe/nfs/*
-fossilsafe ALL=(root) NOPASSWD: /usr/bin/mount -t nfs4 -o *nosuid\,nodev* *\:* /mnt/fossilsafe/nfs/*
-fossilsafe ALL=(root) NOPASSWD: /usr/bin/mount -t cifs -o *nosuid\,nodev* //* /mnt/fossilsafe/smb/*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/mount -t nfs -o *\,nosuid\,nodev *\:* /mnt/fossilsafe/nfs/*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/mount -t nfs4 -o *\,nosuid\,nodev *\:* /mnt/fossilsafe/nfs/*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/mount -t cifs -o *\,nosuid\,nodev //* /mnt/fossilsafe/smb/*
 
 # Unmount operations - restricted to FossilSafe managed mount points
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/umount /mnt/fossilsafe/nfs/*
@@ -23,12 +23,16 @@ fossilsafe ALL=(root) NOPASSWD: /usr/bin/umount /var/lib/fossilsafe/mnt/drive_*
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/umount -f /var/lib/fossilsafe/mnt/drive_*
 
 # Tape/LTFS operations
-fossilsafe ALL=(root) NOPASSWD: /usr/bin/ltfs -o devname=* /mnt/ltfs*
-fossilsafe ALL=(root) NOPASSWD: /usr/local/bin/ltfs -o devname=* /mnt/ltfs*
-fossilsafe ALL=(root) NOPASSWD: /usr/bin/mkltfs -d *
-fossilsafe ALL=(root) NOPASSWD: /usr/local/bin/mkltfs -d *
-fossilsafe ALL=(root) NOPASSWD: /usr/bin/ltfsck *
-fossilsafe ALL=(root) NOPASSWD: /usr/local/bin/ltfsck *
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/ltfs /var/lib/fossilsafe/mnt/drive_* -o devname=/dev/*
+fossilsafe ALL=(root) NOPASSWD: /usr/local/bin/ltfs /var/lib/fossilsafe/mnt/drive_* -o devname=/dev/*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/ltfs /mnt/ltfs* -o devname=/dev/*
+fossilsafe ALL=(root) NOPASSWD: /usr/local/bin/ltfs /mnt/ltfs* -o devname=/dev/*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/ltfs -o devname=/dev/* /mnt/ltfs*
+fossilsafe ALL=(root) NOPASSWD: /usr/local/bin/ltfs -o devname=/dev/* /mnt/ltfs*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/mkltfs -d /dev/*
+fossilsafe ALL=(root) NOPASSWD: /usr/local/bin/mkltfs -d /dev/*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/ltfsck /dev/*
+fossilsafe ALL=(root) NOPASSWD: /usr/local/bin/ltfsck /dev/*
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/sg_logs --page=0x38 /dev/*
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/sg_requests --progress /dev/*
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/sg_prevent --allow /dev/*
@@ -42,6 +46,6 @@ fossilsafe ALL=(root) NOPASSWD: /usr/bin/mt -f /dev/* load
 fossilsafe ALL=(root) NOPASSWD: /bin/mt -f /dev/* offline
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/mt -f /dev/* offline
 
-# External media - restricted to read-only or nosuid
-fossilsafe ALL=(root) NOPASSWD: /usr/bin/mount -o *nosuid\,nodev* /dev/sd[a-z][0-9] /mnt/fossilsafe/external/*
-fossilsafe ALL=(root) NOPASSWD: /usr/bin/mount -o *nosuid\,nodev* /dev/nvme[0-9]n[0-9]p[0-9] /mnt/fossilsafe/external/*
+# External media - restricted to strict nosuid,nodev
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/mount -o nosuid\,nodev /dev/sd[a-z][0-9] /mnt/fossilsafe/external/*
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/mount -o nosuid\,nodev /dev/nvme[0-9]n[0-9]p[0-9] /mnt/fossilsafe/external/*

@@ -25,10 +25,10 @@ class RestoreService:
             # Ensure path is absolute and canonicalized
             dest_path = Path(destination).resolve()
             
-            # Blacklist critical system directories
+            # Blacklist critical system and appliance directories
             blocked_prefixes = [
                 '/etc', '/bin', '/sbin', '/usr/bin', '/usr/sbin',
-                '/var/lib/fossilsafe', '/boot', '/proc', '/sys', '/dev', '/root',
+                '/var/lib/fossilsafe', '/opt/fossilsafe', '/boot', '/proc', '/sys', '/dev', '/root',
                 '/private/etc', '/private/var'
             ]
             

@@ -316,9 +316,22 @@ class DiagnosticService:
             
             # Config (redacted)
             try:
+                def _redact_cfg(obj):
+                    if isinstance(obj, dict):
+                        out = {}
+                        for k, v in obj.items():
+                            kl = str(k).lower()
+                            if any(tok in kl for tok in ('api_key', 'secret', 'password', 'token', 'private_key', 'passphrase')):
+                                out[k] = 'REDACTED'
+                            else:
+                                out[k] = _redact_cfg(v)
+                        return out
+                    if isinstance(obj, list):
+                        return [_redact_cfg(item) for item in obj]
+                    return obj
+
                 config = load_config()
-                if isinstance(config, dict) and config.get('api_key'):
-                    config['api_key'] = 'REDACTED'
+                config = _redact_cfg(config)
                 with open(os.path.join(bundle_dir, 'config_redacted.json'), 'w') as f:
                     json.dump(config, f, indent=2)
             except Exception:
@@ -430,8 +443,9 @@ class DiagnosticService:
                     
                     history = getattr(getattr(controller, 'command_runner', None), 'history', None)
                     if history:
+                        hist_entries = history.to_list_redacted() if hasattr(history, 'to_list_redacted') else history.to_list()
                         with open(os.path.join(bundle_dir, f'{prefix}command_history.json'), 'w') as f:
-                            json.dump(history.to_list(), f, indent=2)
+                            json.dump(hist_entries, f, indent=2)
                 except Exception:
                     pass
 

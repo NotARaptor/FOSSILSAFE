@@ -106,16 +106,21 @@ def update_sso_config():
     
     if not issuer or not client_id:
         return error_response("Issuer and Client ID are required")
-        
+
+    from backend.utils.validation import validate_webhook_url
+    valid_issuer, issuer_err = validate_webhook_url(issuer)
+    if not valid_issuer:
+        return error_response(issuer_err or "Invalid issuer URL", status_code=400)
+
     # If client_secret is masked, fetch existing to preserve it
     current_config = get_oidc_config(auth_mgr.db) or {}
     if client_secret == '********' and 'client_secret' in current_config:
         client_secret = current_config['client_secret']
-    
+
     # Auto-discovery
     try:
         discovery_url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
-        resp = requests.get(discovery_url, timeout=5)
+        resp = requests.get(discovery_url, timeout=5, allow_redirects=False)
         resp.raise_for_status()
         provider_config = resp.json()
     except Exception as e:

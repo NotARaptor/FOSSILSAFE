@@ -2,39 +2,47 @@
 
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Union
 
 
 class DriveReservationManager:
-    """Thread-safe reservation table keyed by integer drive index."""
+    """Thread-safe reservation table keyed by (library_id, drive_index)."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._reservations: Dict[int, Dict[str, object]] = {}
+        self._reservations: Dict[Tuple[str, int], Dict[str, object]] = {}
+
+    @staticmethod
+    def _key(drive: Union[int, Tuple[str, int]], library_id: Optional[str] = None) -> Tuple[str, int]:
+        if isinstance(drive, tuple) and len(drive) == 2:
+            return (str(drive[0] or "default"), int(drive[1]))
+        return (str(library_id or "default"), int(drive))
 
     def acquire(
         self,
-        drive: int,
+        drive: Union[int, Tuple[str, int]],
         owner_type: str,
-        owner_id: int,
+        owner_id: object,
         detail: str = "",
+        library_id: Optional[str] = None,
     ) -> Tuple[bool, Optional[str]]:
-        """Acquire a reservation for `drive`, returning (acquired, reason_if_busy)."""
+        """Acquire a reservation for `(library_id, drive)`, returning (acquired, reason_if_busy)."""
+        key = self._key(drive, library_id)
         with self._lock:
-            existing = self._reservations.get(drive)
+            existing = self._reservations.get(key)
             if existing is not None:
                 if existing.get("owner_type") == owner_type and existing.get("owner_id") == owner_id:
                     return True, None
                 elapsed = max(0, int(time.time() - float(existing.get("started_at", time.time()))))
                 holder = f"{existing.get('owner_type')} #{existing.get('owner_id')}"
                 extra = existing.get("detail")
-                msg = f"Drive {drive} is busy: {holder} (running for {elapsed}s"
+                msg = f"Drive {key[1]} (library {key[0]}) is busy: {holder} (running for {elapsed}s"
                 if extra:
                     msg += f", {extra}"
                 msg += ")"
                 return False, msg
 
-            self._reservations[drive] = {
+            self._reservations[key] = {
                 "owner_type": owner_type,
                 "owner_id": owner_id,
                 "detail": detail,
@@ -42,20 +50,31 @@ class DriveReservationManager:
             }
             return True, None
 
-    def release(self, drive: int, owner_id: Optional[int] = None) -> None:
-        """Release the reservation on `drive` if held (optionally matching `owner_id`)."""
+    def release(
+        self,
+        drive: Union[int, Tuple[str, int]],
+        owner_id: Optional[object] = None,
+        library_id: Optional[str] = None,
+    ) -> None:
+        """Release the reservation if held (optionally matching `owner_id`)."""
+        key = self._key(drive, library_id)
         with self._lock:
-            existing = self._reservations.get(drive)
+            existing = self._reservations.get(key)
             if existing is None:
                 return
             if owner_id is not None and existing.get("owner_id") != owner_id:
                 return
-            self._reservations.pop(drive, None)
+            self._reservations.pop(key, None)
 
-    def get_reservation(self, drive: int) -> Optional[Dict[str, object]]:
-        """Return a shallow copy of the current reservation for `drive`, if any."""
+    def get_reservation(
+        self,
+        drive: Union[int, Tuple[str, int]],
+        library_id: Optional[str] = None,
+    ) -> Optional[Dict[str, object]]:
+        """Return a shallow copy of the current reservation, if any."""
+        key = self._key(drive, library_id)
         with self._lock:
-            existing = self._reservations.get(drive)
+            existing = self._reservations.get(key)
             return dict(existing) if existing is not None else None
 
 

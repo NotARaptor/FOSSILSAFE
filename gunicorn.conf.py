@@ -5,6 +5,7 @@ worker_class = "gthread"
 threads = int(os.environ.get("FOSSILSAFE_GUNICORN_THREADS", "32"))
 workers = 1
 timeout = 120
+graceful_timeout = 270
 keepalive = 5
 accesslog = "-"
 errorlog = "-"
@@ -27,3 +28,11 @@ def post_fork(server, worker):
         if controllers:
             if 'scheduler' in controllers: controllers['scheduler'].start()
             if 'autopilot' in controllers: controllers['autopilot'].start()
+
+
+def worker_exit(server, worker):
+    try:
+        from backend.lto_backend_main import run_shutdown_cleanup
+        run_shutdown_cleanup()
+    except Exception as e:
+        server.log.warning(f"Worker {worker.pid} shutdown cleanup warning: {e}")

@@ -455,13 +455,19 @@ class AdvancedRestoreEngine:
                     continue
                 
                 # Full path on mounted tape
+                mount_real = os.path.realpath(mount_point)
                 source_path = os.path.join(mount_point, file_path_on_tape.lstrip('/'))
-                
+
                 # Destination path (safe)
                 dest_path = self._get_safe_destination(destination, file_path_on_tape)
-                
+
                 # Copy file
                 try:
+                    if os.path.islink(source_path):
+                        raise ValueError(f"Refusing to restore symlink from tape: {file_path_on_tape}")
+                    source_real = os.path.realpath(source_path)
+                    if source_real != mount_real and not source_real.startswith(mount_real + os.sep):
+                        raise ValueError(f"Path traversal or symlink escape on tape: {file_path_on_tape}")
                     dest_dir = os.path.dirname(dest_path)
                     os.makedirs(dest_dir, exist_ok=True)
                     if not simulation_mode and os.path.exists(dest_path) and not allow_overwrite:

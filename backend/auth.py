@@ -368,6 +368,8 @@ class AuthManager:
                 f"UPDATE users SET {', '.join(updates)} WHERE id = ?",
                 tuple(params)
             )
+            if role is not None or is_active is False:
+                self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             self.db.commit()
             return True
         except Exception:
@@ -386,6 +388,7 @@ class AuthManager:
                 "UPDATE users SET password_hash = ?, salt = ? WHERE id = ?",
                 (password_hash, '', user_id)
             )
+            self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             self.db.commit()
             return True
         except Exception:
@@ -525,30 +528,47 @@ class AuthManager:
     
 
     
-    def validate_session(self, token: str) -> Optional[Session]:
-        """Validate a session token."""
+    def validate_session(self, token: str, allow_pending_2fa: bool = False) -> Optional[Session]:
+        """Validate a session token against active user status, current role, and 2FA completion."""
         try:
             result = self.db.execute(
-                "SELECT * FROM sessions WHERE token = ?",
+                """
+                SELECT s.token, s.user_id, s.role AS session_role, s.has_2fa,
+                       s.created_at, s.expires_at,
+                       u.role AS user_role, u.is_active AS user_is_active,
+                       u.totp_secret AS user_totp_secret
+                FROM sessions s
+                JOIN users u ON s.user_id = u.id
+                WHERE s.token = ?
+                """,
                 (token,)
             ).fetchone()
-            
+
             if not result:
                 return None
-                
+
             row = dict(result)
             expires_at = datetime.fromisoformat(row['expires_at'])
-            
+
             if datetime.now() > expires_at:
                 self.db.execute("DELETE FROM sessions WHERE token = ?", (token,))
                 self.db.commit()
                 return None
-            
+
+            if not bool(row.get('user_is_active', 0)):
+                self.db.execute("DELETE FROM sessions WHERE token = ?", (token,))
+                self.db.commit()
+                return None
+
+            has_2fa = bool(row.get('has_2fa', 0))
+            if not allow_pending_2fa and row.get('user_totp_secret') and not has_2fa:
+                return None
+
             return Session(
                 token=row['token'],
                 user_id=row['user_id'],
-                role=row['role'],
-                has_2fa=bool(row.get('has_2fa', 0)),
+                role=row['user_role'],
+                has_2fa=has_2fa,
                 created_at=datetime.fromisoformat(row['created_at']),
                 expires_at=expires_at
             )
@@ -632,6 +652,18 @@ def require_auth(f):
     def decorated(*args, **kwargs):
         # Check if session was already set by before_request (e.g., via global API key)
         if hasattr(g, 'session') and g.session:
+            if getattr(g.session, 'token', None) == 'global_api_key' and getattr(g.session, 'user_id', None) == 0:
+                return f(*args, **kwargs)
+            if _auth_manager:
+                user = _auth_manager.get_user_by_id(g.session.user_id)
+                if user and not getattr(user, 'is_active', True):
+                    return jsonify({'success': False, 'error': 'Account disabled'}), 401
+                if user and user.totp_secret and not g.session.has_2fa:
+                    return jsonify({
+                        'success': False,
+                        'error': '2FA verification required',
+                        'require_2fa': True
+                    }), 401
             return f(*args, **kwargs)
 
         if not _auth_manager:

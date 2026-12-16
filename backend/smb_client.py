@@ -249,13 +249,12 @@ class SMBClient:
             options = [
                 f'credentials={creds_file}',
                 'rw',
-                'nosuid',
-                'nodev',
                 'file_mode=0755',
-                'dir_mode=0755'
+                'dir_mode=0755',
             ]
             if port is not None:
                 options.append(f'port={port}')
+            options.extend(['nosuid', 'nodev'])
             options_str = ','.join(options)
             
             # Mount the share (-o before source/target to match sudoers pattern)

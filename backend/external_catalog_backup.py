@@ -424,6 +424,7 @@ class ExternalCatalogBackup:
         restore_config: bool = True,
         restore_snapshots: bool = True,
         allow_untrusted: bool = False,
+        allow_external: bool = False,
     ) -> Tuple[bool, str, Optional[Dict]]:
         """
         Read, verify, and restore external DR backup (database, config, snapshot
@@ -449,8 +450,8 @@ class ExternalCatalogBackup:
                 catalog_data = json.load(f)
             
             from backend.catalog_security import verify_catalog, get_trust_level
-            is_valid, message = verify_catalog(catalog_data)
-            trust_level = get_trust_level(catalog_data)
+            is_valid, message = verify_catalog(catalog_data, allow_external=allow_external)
+            trust_level = get_trust_level(catalog_data, allow_external=allow_external)
 
             if trust_level == 'untrusted' and not allow_untrusted:
                 logger.error(f"Refusing DR restore from untrusted catalog on {tape_barcode}: {message}")

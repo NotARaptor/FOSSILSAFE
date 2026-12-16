@@ -62,14 +62,13 @@ class ConnectionPool:
             timeout=30.0
         )
         conn.row_factory = sqlite3.Row
-        # Enable WAL mode for better concurrency
         conn.execute('PRAGMA journal_mode=WAL')
         conn.execute('PRAGMA synchronous=NORMAL')
         conn.execute('PRAGMA busy_timeout=30000')
-        
-        # Track connection (no lock needed for append to list)
-        self._all_connections.append(conn)
-        
+
+        with self._lock:
+            self._all_connections.append(conn)
+
         return conn
     
     def get_connection(self) -> sqlite3.Connection:
@@ -112,8 +111,9 @@ class ConnectionPool:
         # Create new if needed and possible
         if conn is None:
             with self._lock:
-                if len(self._all_connections) < self.pool_size:
-                    conn = self._create_connection()
+                can_create = len(self._all_connections) < self.pool_size
+            if can_create:
+                conn = self._create_connection()
 
         # Reclaim connections leaked by dead background threads before blocking
         if conn is None:
@@ -143,6 +143,13 @@ class ConnectionPool:
                 try:
                     conn.execute('SELECT 1')
                 except sqlite3.Error:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    with self._lock:
+                        if conn in self._all_connections:
+                            self._all_connections.remove(conn)
                     conn = self._create_connection()
             except queue.Empty:
                 raise TimeoutError(f"Could not get database connection within {self.timeout}s")
@@ -180,6 +187,18 @@ class ConnectionPool:
         # Clear any stale thread-local reference
         if hasattr(self._local, 'conn') and self._local.conn is conn:
             self._local.conn = None
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            with self._lock:
+                if conn in self._all_connections:
+                    self._all_connections.remove(conn)
+            return
         # Return to the queue; if somehow full, close the excess connection
         try:
             self._pool.put(conn, block=False)
@@ -195,7 +214,7 @@ class ConnectionPool:
     def close_all(self):
         """Close all connections in the pool."""
         self._closed = True
-        
+
         with self._lock:
             for conn in self._all_connections:
                 try:
@@ -203,15 +222,33 @@ class ConnectionPool:
                 except Exception as e:
                     logger.warning(f"Error closing connection: {e}")
             self._all_connections.clear()
-        
+            self._checked_out.clear()
+
         # Clear thread-local reference for caller thread and queue
-        if hasattr(self._local, 'conn'):
-            self._local.conn = None
+        self._local = threading.local()
         while not self._pool.empty():
             try:
                 self._pool.get(block=False)
             except queue.Empty:
                 break
+
+    def reset_pool(self):
+        """Close all pooled connections and reopen a clean pool (e.g. after WAL reset)."""
+        with self._lock:
+            for conn in list(self._all_connections):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._all_connections.clear()
+            self._checked_out.clear()
+            while not self._pool.empty():
+                try:
+                    self._pool.get(block=False)
+                except queue.Empty:
+                    break
+            self._local = threading.local()
+            self._closed = False
         
         logger.info("Connection pool closed")
 
@@ -249,7 +286,19 @@ class Database:
     def execute(self, sql: str, parameters: tuple = ()):
         """Execute a SQL query and return the cursor."""
         conn = self._get_conn()
-        return conn.execute(sql, parameters)
+        try:
+            return conn.execute(sql, parameters)
+        except sqlite3.OperationalError as exc:
+            if 'disk i/o error' in str(exc).lower():
+                logger.warning("SQLite disk I/O error on execute; resetting connection pool")
+                self.pool.reset_pool()
+                conn = self._get_conn()
+                return conn.execute(sql, parameters)
+            raise
+
+    def reset_pool(self):
+        """Reset all connections in the pool."""
+        self.pool.reset_pool()
 
     def commit(self):
         """Commit the current transaction."""
@@ -1489,14 +1538,33 @@ class Database:
         
         return jobs
     
+    _ALLOWED_JOB_UPDATE_FIELDS = frozenset({
+        'name', 'job_type', 'smb_path', 'schedule_id', 'source_job_id',
+        'username', 'credential_name', 'tapes', 'tapes_needed', 'verify',
+        'duplicate', 'drive', 'compression', 'encryption', 'backup_mode',
+        'backup_set_id', 'backup_type', 'status', 'status_message',
+        'progress_state', 'progress_message', 'error', 'total_files',
+        'total_size', 'plan_total_files', 'plan_total_size',
+        'plan_skipped_files', 'plan_skipped_size', 'files_written',
+        'bytes_written', 'scheduled_time', 'started_at', 'completed_at',
+        'updated_at', 'archival_policy', 'source_id', 'pre_job_hook',
+        'post_job_hook',
+    })
+
     def update_job_info(self, job_id: int, info: Dict):
         """Update job information"""
+        if not info:
+            return
+        safe_items = [(k, v) for k, v in info.items() if k in self._ALLOWED_JOB_UPDATE_FIELDS]
+        if not safe_items:
+            return
+
         conn = self._get_conn()
         cursor = conn.cursor()
-        
-        fields = ', '.join(f"{k} = ?" for k in info.keys())
-        values = list(info.values()) + [job_id]
-        
+
+        fields = ', '.join(f"{k} = ?" for k, _ in safe_items)
+        values = [v for _, v in safe_items] + [job_id]
+
         cursor.execute(f'UPDATE jobs SET {fields} WHERE id = ?', values)
         conn.commit()
     
@@ -1804,11 +1872,16 @@ class Database:
         conn = self._get_conn()
         cursor = conn.cursor()
         
-        # Build update query
+        allowed_restore_fields = frozenset({
+            'files', 'file_ids', 'destination', 'status', 'error',
+            'metadata', 'files_restored', 'started_at', 'completed_at',
+        })
         fields = []
         values = []
-        
+
         for key, value in kwargs.items():
+            if key not in allowed_restore_fields:
+                continue
             if key == 'metadata' and isinstance(value, dict):
                 fields.append('metadata = ?')
                 values.append(json.dumps(value))
@@ -3389,8 +3462,16 @@ class Database:
                 generation, capacity = gen_map[suffix]
         
         cursor.execute('''
-            INSERT OR REPLACE INTO tapes (barcode, generation, slot, status, capacity_bytes, used_bytes, alias)
+            INSERT INTO tapes (barcode, generation, slot, status, capacity_bytes, used_bytes, alias)
             VALUES (?, ?, ?, 'available', ?, 0, ?)
+            ON CONFLICT(barcode) DO UPDATE SET
+                slot = COALESCE(excluded.slot, tapes.slot),
+                generation = CASE
+                    WHEN excluded.generation IS NOT NULL AND excluded.generation != 'Unknown'
+                    THEN excluded.generation
+                    ELSE tapes.generation
+                END,
+                alias = COALESCE(excluded.alias, tapes.alias)
         ''', (barcode, generation, slot, capacity, alias))
         conn.commit()
     
@@ -4459,11 +4540,21 @@ class Database:
         conn.commit()
         return cursor.rowcount > 0
 
+    _ALLOWED_WEBHOOK_UPDATE_FIELDS = frozenset({
+        'url', 'name', 'event_types', 'secret', 'is_active',
+    })
+
     def update_webhook(self, webhook_id: int, updates: Dict) -> bool:
         """Update an existing webhook."""
+        if not isinstance(updates, dict) or not updates:
+            return False
+        invalid_keys = [k for k in updates.keys() if k not in self._ALLOWED_WEBHOOK_UPDATE_FIELDS]
+        if invalid_keys:
+            raise ValueError(f"Unsupported webhook field(s): {', '.join(str(k) for k in invalid_keys)}")
+
         conn = self._get_conn()
         cursor = conn.cursor()
-        
+
         fields = []
         values = []
         for k, v in updates.items():
@@ -4471,10 +4562,10 @@ class Database:
                 v = ",".join(v)
             fields.append(f"{k} = ?")
             values.append(v)
-            
+
         if not fields:
             return False
-            
+
         values.append(webhook_id)
         cursor.execute(f"UPDATE webhooks SET {', '.join(fields)} WHERE id = ?", tuple(values))
         conn.commit()

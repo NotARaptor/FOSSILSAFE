@@ -53,13 +53,19 @@ def delete_webhook(webhook_id):
 @require_admin
 def update_webhook(webhook_id):
     """Update a webhook configuration."""
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict) or not data:
+        return error_response('Valid JSON payload is required', status_code=400)
     if 'url' in data:
         valid_url, url_err = validate_webhook_url(data.get('url'))
         if not valid_url:
             return error_response(url_err or 'Invalid URL', status_code=400)
     db = current_app.config.get('db')
-    if db.update_webhook(webhook_id, data):
+    try:
+        updated = db.update_webhook(webhook_id, data)
+    except ValueError as exc:
+        return error_response(str(exc), status_code=400)
+    if updated:
         return success_response(message='Webhook updated')
     return error_response('Webhook not found or no changes made', status_code=404)
 

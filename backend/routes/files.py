@@ -75,46 +75,69 @@ def get_tape_files(barcode):
     except Exception as e:
         return error_response(str(e))
 @files_bp.route('/api/files/estimate-size', methods=['POST'])
-@require_role('viewer')
+@require_role('operator')
 def estimate_path_size():
     """Estimate the size of a directory or file on disk."""
     import os
+    import time
+    from backend.utils.validation import validate_local_path
+    from backend import config_store
+
+    max_files = 50000
+    max_seconds = 15.0
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         path = data.get('path')
-        if not path:
+        if not path or not isinstance(path, str):
             return error_response("Path is required", status_code=400)
-            
+
         # Normalize browser paths
         if path.startswith('//browser/'):
             path = path.replace('//browser/', '/', 1)
-            
-        if not os.path.exists(path):
+
+        real_path = os.path.realpath(path)
+        staging_root = os.path.realpath(os.path.join(config_store.get_data_dir(), 'staging'))
+        in_staging = real_path == staging_root or real_path.startswith(staging_root + os.sep)
+        if not in_staging:
+            ok, err = validate_local_path(real_path)
+            if not ok:
+                return error_response(err or "Access to path is forbidden", status_code=403)
+
+        if not os.path.exists(real_path):
             return error_response("Path does not exist", status_code=404)
-            
+
         total_size = 0
         file_count = 0
-        
-        if os.path.isfile(path):
-            total_size = os.path.getsize(path)
+        truncated = False
+        deadline = time.monotonic() + max_seconds
+
+        if os.path.isfile(real_path):
+            total_size = os.path.getsize(real_path)
             file_count = 1
         else:
-            # For directories, we'll do a quick walk
-            # Note: For very large shares, this might be slow, but it's "real-time" enough for small/medium
-            # In a production app, we'd use a cached catalog or a faster recursive stat
-            for dirpath, dirnames, filenames in os.walk(path):
+            for dirpath, dirnames, filenames in os.walk(real_path):
                 for f in filenames:
+                    if file_count >= max_files or time.monotonic() > deadline:
+                        truncated = True
+                        break
                     fp = os.path.join(dirpath, f)
-                    # skip if it is a symbolic link
                     if not os.path.islink(fp):
-                        total_size += os.path.getsize(fp)
-                        file_count += 1
-                # Optimization: limit walk depth or time if needed
-                    
-        return success_response(data={
+                        try:
+                            total_size += os.path.getsize(fp)
+                            file_count += 1
+                        except OSError:
+                            pass
+                if truncated:
+                    dirnames.clear()
+                    break
+
+        payload = {
             'path': path,
             'total_size': total_size,
-            'file_count': file_count
-        })
+            'file_count': file_count,
+        }
+        if truncated:
+            payload['truncated'] = True
+        return success_response(data=payload)
     except Exception as e:
         return error_response(str(e))

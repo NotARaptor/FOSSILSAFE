@@ -703,15 +703,7 @@ class TapeLibraryController:
                 return {'barcode': mounted, 'drive_only': True, 'drive': drive}
             return None
 
-        status = self.get_drive_status()
-        if status.get('in_use'):
-            return {
-                'barcode': status.get('loaded_tape'),
-                'drive_only': False,
-                'drive': drive,
-                'has_barcode': bool(status.get('loaded_tape')),
-                'source_slot': status.get('source_slot'),
-            }
+        status = self.get_drive_status(drive=drive)
         return None
     
     def scan_barcodes(self) -> List[Dict]:
@@ -795,7 +787,18 @@ class TapeLibraryController:
         Attempt to read barcode from tape drive via tapeinfo and MAM (sg_read_attr).
         Returns None if not supported or not found.
         """
-        target_sg = self._get_device_sg(0) or device
+        target_sg = None
+        if device:
+            try:
+                from backend.tape.devices import _scsi_tape_sg_path
+                target_sg = _scsi_tape_sg_path(os.path.basename(os.path.realpath(device)))
+            except Exception:
+                target_sg = None
+        if not target_sg:
+            if not device or device == self.device:
+                target_sg = self._get_device_sg(0) or device
+            else:
+                target_sg = device
         try:
             result = self.command_runner.run(
                 ['sudo', '-n', 'tapeinfo', '-f', target_sg],
@@ -851,13 +854,7 @@ class TapeLibraryController:
     
     def poll_tape_alerts(self, drive: int = 0) -> List[Dict]:
         """Poll for TapeAlerts on a specific drive and persist to DB if found."""
-        target_sg = self.drive_sg
-        if drive != 0:
-            # Multi-drive support for SG is handled via discover_devices map
-            # but TapeLibraryController currently focuses on a primary drive.
-            # We'll stick to self.drive_sg for now or try to resolve it.
-            pass
-            
+        target_sg = self._get_device_sg(drive)
         if not target_sg:
             return []
 
@@ -948,7 +945,7 @@ class TapeLibraryController:
             self.poll_tape_alerts(drive)
             
             self._refresh_inventory_cache("pre-load")
-            status = self.get_drive_status()
+            status = self.get_drive_status(drive=drive)
             if status.get('in_use'):
                 loaded_barcode = status.get('loaded_tape')
                 if loaded_barcode == barcode:
@@ -989,6 +986,10 @@ class TapeLibraryController:
                         return True
                     error = "Load timed out; drive state unknown"
                     raise TapeLoadError("Load timed out and drive state could not be confirmed")
+                if result.returncode != 0:
+                    detail = (result.stderr or result.stdout or f"rc={result.returncode}").strip()
+                    error = f"mtx load failed: {detail}"
+                    raise TapeLoadError(error)
                 
                 self._set_mounted_tape(drive, barcode)
                 self._remember_home_slot(drive, slot, barcode)
@@ -1026,7 +1027,7 @@ class TapeLibraryController:
             drive_has_tape = bool(mounted)
             if not self.drive_only_mode and not drive_has_tape:
                 self._refresh_inventory_cache("pre-unload")
-                status = self.get_drive_status()
+                status = self.get_drive_status(drive=drive)
                 drive_has_tape = bool(status.get('in_use'))
                 if status.get('in_use') and mounted is None:
                     mounted = status.get('loaded_tape')
@@ -1124,6 +1125,10 @@ class TapeLibraryController:
                         return True
                     error = "Unload timed out; drive state unknown"
                     raise TapeUnloadError("Unload timed out and drive state could not be confirmed")
+                if result.returncode != 0:
+                    detail = (result.stderr or result.stdout or f"rc={result.returncode}").strip()
+                    error = f"mtx unload failed: {detail}"
+                    raise TapeUnloadError(error)
                 
                 self._set_mounted_tape(drive, None)
                 self._clear_home_slot(drive)
@@ -1241,12 +1246,18 @@ class TapeLibraryController:
                 result = self._run_mtx_command(command)
                 if result.timed_out:
                     raise TapeUnloadError("Unload timed out")
+                if result.returncode != 0:
+                    detail = (result.stderr or result.stdout or f"rc={result.returncode}").strip()
+                    raise TapeUnloadError(f"mtx unload failed: {detail}")
                 self._set_mounted_tape(source_value, None)
                 self._clear_home_slot(source_value)
             elif source_type == "slot" and dest_type == "slot":
                 result = self._run_mtx_command(["transfer", str(source_value), str(dest_value)])
                 if result.timed_out:
                     raise HardwareError("Transfer timed out")
+                if result.returncode != 0:
+                    detail = (result.stderr or result.stdout or f"rc={result.returncode}").strip()
+                    raise HardwareError(f"mtx transfer failed: {detail}")
             elif (source_type == "mailslot" or dest_type == "mailslot"):
                 # mtx uses 'transfer' for slot-to-slot including mailslots
                 # Some libraries might use 'import'/'export' commands but 'transfer' is more universal in mtx
@@ -1260,6 +1271,9 @@ class TapeLibraryController:
                 result = self._run_mtx_command(["transfer", src_val, dst_val])
                 if result.timed_out:
                     raise HardwareError("Mailslot transfer timed out")
+                if result.returncode != 0:
+                    detail = (result.stderr or result.stdout or f"rc={result.returncode}").strip()
+                    raise HardwareError(f"mtx mailslot transfer failed: {detail}")
             else:
                 raise HardwareError("Unsupported move combination")
             success = True
@@ -1381,14 +1395,15 @@ class TapeLibraryController:
 
             # Format with mkltfs
             device_path = self._get_device(drive)
-            if self.drive_sg and os.path.exists(self.drive_sg):
-                if self.changer and os.path.realpath(self.drive_sg) == os.path.realpath(self.changer):
+            target_sg = self._get_device_sg(drive)
+            if target_sg and os.path.exists(target_sg):
+                if self.changer and os.path.realpath(target_sg) == os.path.realpath(self.changer):
                     print(
-                        f"⚠ Drive sg device {self.drive_sg} resolves to changer {self.changer}; "
+                        f"⚠ Drive sg device {target_sg} resolves to changer {self.changer}; "
                         f"falling back to {device_path} for mkltfs."
                     )
                 else:
-                    device_path = self.drive_sg
+                    device_path = target_sg
                     
             cmd = ['mkltfs', '-d', device_path, '--tape-serial', tape_serial, '--volume-name', barcode]
             if force:
@@ -1540,8 +1555,8 @@ class TapeLibraryController:
             
             if mode == 'quick':
                 print(f"Quick erasing tape {barcode} (EOD marker at BOT)...")
-                self.run_mt_command(["rewind"], timeout_key="mt_status")
-                self.run_mt_command(["weof"], timeout_key="mt_status")
+                self.run_mt_command(["rewind"], timeout_key="mt_status", drive=drive)
+                self.run_mt_command(["weof"], timeout_key="mt_status", drive=drive)
                 self._log_event("info", f"Tape {barcode} quick-erased (EOD at BOT)", {"drive": drive, "barcode": barcode, "mode": "quick"})
                 
             elif mode == 'format':
@@ -1553,7 +1568,7 @@ class TapeLibraryController:
                 print(f"Secure erasing tape {barcode} (full physical overwrite)...")
                 # Execute erase command using the validated/parameterized runner
                 # We use the "mt_erase" timeout key which defaults to 7200s (2 hours)
-                result = self.run_mt_command(["erase"], timeout_key="mt_erase")
+                result = self.run_mt_command(["erase"], timeout_key="mt_erase", drive=drive)
                 if result.returncode != 0:
                      raise RuntimeError(f"Erase failed: {result.stderr or result.stdout}")
                 self._log_event("info", f"Tape {barcode} secure-erased (full overwrite)", {"drive": drive, "barcode": barcode, "mode": "secure"})
@@ -1590,35 +1605,49 @@ class TapeLibraryController:
         Emergency dump of tape content to a directory using tar.
         Does NOT use LTFS - raw read.
         """
+        loaded_by_us = False
         try:
             # Load tape if not already loaded
             if self._get_mounted_tape(drive) != barcode:
                 self.load_tape(barcode, drive)
-            
+                loaded_by_us = True
+
             # Rewind
-            self.run_mt_command(['rewind'])
+            self.run_mt_command(['rewind'], drive=drive)
 
             device_path = self._get_device(drive)
-            # Use non-rewinding device if possible, but tar usually handles it
-            
+
             if not os.path.exists(destination_path):
                 os.makedirs(destination_path, exist_ok=True)
 
             print(f"Dumping tape {barcode} to {destination_path}...")
-            
-            # Use tar to extract all content
+
             # -b 128 = 64KB blocking factor, typical for LTO
-            cmd = ['tar', '-xvf', device_path, '-C', destination_path, '-b', '128']
-            
-            # This is a blocking call that might take hours
-            # output will be captured in logs
-            self.command_runner.run(cmd, name=f"dump_{barcode}", timeout=86400) # 24h timeout
-            
+            cmd = [
+                'tar', '--no-same-owner', '--no-same-permissions',
+                '-xvf', device_path, '-C', destination_path, '-b', '128'
+            ]
+
+            result = self.command_runner.run(cmd, name=f"dump_{barcode}", timeout=86400)
+            if getattr(result, 'timed_out', False):
+                raise HardwareError(f"Emergency tar dump timed out for tape {barcode}")
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or f"rc={result.returncode}").strip()
+                raise HardwareError(f"tar extraction failed: {detail}")
+
             print(f"✓ Tape {barcode} dumped successfully")
             return True
-            
+
         except Exception as e:
+            if isinstance(e, HardwareError):
+                raise
             raise HardwareError(f"Failed to dump tape {barcode}: {e}")
+        finally:
+            if loaded_by_us or self._get_mounted_tape(drive) == barcode:
+                try:
+                    self.unload_tape(drive=drive)
+                except Exception as unload_err:
+                    logger.warning(f"Failed to unload tape {barcode} after emergency dump: {unload_err}")
             
     def _wait_for_ltfs_daemon_exit(
         self,
@@ -1718,10 +1747,11 @@ class TapeLibraryController:
             
             # Mount with ltfs
             device_path = self._get_device(drive)
-            # Use drive_sg for IBM LTFS if available
-            if self.drive_sg and os.path.exists(self.drive_sg):
-                if not (self.changer and os.path.realpath(self.drive_sg) == os.path.realpath(self.changer)):
-                    device_path = self.drive_sg
+            # Use drive sg device for IBM LTFS if available
+            target_sg = self._get_device_sg(drive)
+            if target_sg and os.path.exists(target_sg):
+                if not (self.changer and os.path.realpath(target_sg) == os.path.realpath(self.changer)):
+                    device_path = target_sg
 
             cmd = [
                 'ltfs',
@@ -2034,15 +2064,16 @@ class TapeLibraryController:
 
     def _get_ltfsck_device(self, drive: int = 0) -> Tuple[str, Optional[str]]:
         device_path = self._get_device(drive)
-        if not self.drive_sg or not os.path.exists(self.drive_sg):
+        target_sg = self._get_device_sg(drive)
+        if not target_sg or not os.path.exists(target_sg):
             return device_path, None
-        if self.changer and os.path.realpath(self.drive_sg) == os.path.realpath(self.changer):
+        if self.changer and os.path.realpath(target_sg) == os.path.realpath(self.changer):
             warning = (
-                f"Drive sg device {self.drive_sg} resolves to changer {self.changer}; "
+                f"Drive sg device {target_sg} resolves to changer {self.changer}; "
                 f"falling back to {device_path} for ltfsck."
             )
             return device_path, warning
-        return self.drive_sg, None
+        return target_sg, None
     
     def verify_tape(self, barcode: str = None, drive: int = 0) -> bool:
         """
@@ -2146,12 +2177,14 @@ class TapeLibraryController:
             return self._mtx_status_cache
 
         result = self.command_runner.run(cmd, name=timeout_key, allow_retry=allow_retry, lock=self._changer_lock)
-        
-        if op == "status" and result.returncode == 0:
+
+        if op in ("load", "unload", "transfer", "inventory"):
+            self._mtx_status_cache = None
+            self._last_mtx_status_at = 0
+        elif op == "status" and result.returncode == 0:
             self._mtx_status_cache = result
             self._last_mtx_status_at = now
-            
-        return result
+
         if result.timed_out:
             self.library_error = f"mtx {op} timed out after {self.command_runner.timeouts.get(timeout_key)}s"
             self._set_base_state(LIBRARY_DEGRADED, error=self.library_error)
@@ -2172,11 +2205,11 @@ class TapeLibraryController:
                     f"{message}. This usually means you pointed mtx at a tape drive "
                     f"sg device (e.g. /dev/sg1) instead of the medium changer (e.g. /dev/sg2)."
                 )
-            
+
             # Record error in service state
             self.library_error = message
             self._set_base_state(LIBRARY_DEGRADED, error=message)
-        
+
         return result
     def _run_mt_command(self, op: str, drive: int = 0) -> CommandResult:
         """Run mt command for drive operations"""
@@ -2224,6 +2257,10 @@ class TapeLibraryController:
             if result.timed_out:
                 self._record_probe_failure(f"mtx status timed out after {result.duration:.1f}s")
                 return self.library_online
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or f"rc={result.returncode}").strip()
+                self._record_probe_failure(f"mtx status failed: {detail}")
+                return self.library_online
             self._record_probe_success()
             return True
         except Exception:
@@ -2237,10 +2274,11 @@ class TapeLibraryController:
             return mtx_path
         raise FileNotFoundError("mtx not found; install package 'mtx' (binary at /usr/sbin/mtx).")
 
-    def run_mt_command(self, command: List[str], timeout_key: str = "mt_status"):
+    def run_mt_command(self, command: List[str], timeout_key: str = "mt_status", drive: int = 0):
         """Run mt command for tape drive operations."""
         mt_path = shutil.which("mt") or "/bin/mt"
-        cmd = [mt_path, "-f", self.device] + [str(part) for part in command]
+        device_path = self._get_device(drive)
+        cmd = [mt_path, "-f", device_path] + [str(part) for part in command]
         allow_retry = timeout_key == "mt_status"
         result = self.command_runner.run(cmd, name=timeout_key, allow_retry=allow_retry, lock=self._changer_lock)
         if result.timed_out:
@@ -2262,10 +2300,12 @@ class TapeLibraryController:
         timeout_key: str = "mt_status",
         cancel_check=None,
         poll_interval: float = 1.0,
+        drive: int = 0,
     ) -> CommandResult:
         """Run mt command with cancellation support."""
         mt_path = shutil.which("mt") or "/bin/mt"
-        cmd = [mt_path, "-f", self.device] + [str(part) for part in command]
+        device_path = self._get_device(drive)
+        cmd = [mt_path, "-f", device_path] + [str(part) for part in command]
         timeout_value = self.command_runner.timeouts.get(timeout_key)
         start = time.time()
         start_iso = datetime.utcfromtimestamp(start).isoformat() + "Z"
@@ -2414,14 +2454,14 @@ class TapeLibraryController:
 
     def _confirm_drive_loaded(self, barcode: str, drive: int) -> bool:
         try:
-            status = self.get_drive_status()
+            status = self.get_drive_status(drive=drive)
             return status.get('loaded_tape') == barcode
         except Exception:
             return False
 
     def _confirm_drive_unloaded(self, drive: int) -> bool:
         try:
-            status = self.get_drive_status()
+            status = self.get_drive_status(drive=drive)
             return not status.get('loaded_tape')
         except Exception:
             return False

@@ -152,41 +152,51 @@ def sign_catalog(catalog_data: Dict, passphrase: Optional[str] = None) -> Dict:
     return catalog_data
 
 
-def verify_catalog(catalog_data: Dict) -> Tuple[bool, str]:
+def verify_catalog(catalog_data: Dict, allow_external: bool = False) -> Tuple[bool, str]:
     """
-    Verify catalog signature and integrity.
-    
+    Verify catalog signature and integrity against the pinned appliance public key.
+
     Returns:
         (is_valid, message)
     """
     if 'security' not in catalog_data:
         return False, "No security metadata found (legacy tape)"
-    
+
     security = catalog_data['security']
-    
+
     # Extract security fields
     stored_hash = security.get('catalog_hash', '')
     signature_b64 = security.get('signature', '')
     public_pem = security.get('public_key', '')
-    
+
     if not all([stored_hash, signature_b64, public_pem]):
         return False, "Incomplete security metadata"
-    
+
+    # Pin signature verification to this appliance's trusted public key unless external keys allowed
+    _, _, pub_path = _resolve_key_paths()
+    if not allow_external:
+        if not pub_path.exists():
+            return False, "No local appliance public key available to verify trust"
+        local_pub_pem = pub_path.read_text().strip()
+        if public_pem.strip() != local_pub_pem:
+            return False, "Untrusted signing key (not signed by this appliance)"
+
     # Remove security field for hash calculation
     catalog_copy = dict(catalog_data)
     del catalog_copy['security']
-    
+
     # Recalculate hash
     catalog_json = json.dumps(catalog_copy, sort_keys=True, separators=(',', ':'))
     calculated_hash = hashlib.sha256(catalog_json.encode()).hexdigest()
-    
+
     # Verify hash matches
     if stored_hash != f'sha256:{calculated_hash}':
         return False, "Catalog hash mismatch (tampered)"
-    
+
     # Verify signature
     try:
-        public_key = serialization.load_pem_public_key(public_pem.encode())
+        key_pem = pub_path.read_text() if (not allow_external and pub_path.exists()) else public_pem
+        public_key = serialization.load_pem_public_key(key_pem.encode())
         signature = base64.b64decode(signature_b64)
         public_key.verify(signature, calculated_hash.encode())
         return True, "Catalog verified successfully"
@@ -196,12 +206,12 @@ def verify_catalog(catalog_data: Dict) -> Tuple[bool, str]:
         return False, f"Verification error: {e}"
 
 
-def get_trust_level(catalog_data: Dict) -> str:
+def get_trust_level(catalog_data: Dict, allow_external: bool = False) -> str:
     """
     Determine trust level of catalog.
     Returns: 'trusted', 'partial', or 'untrusted'
     """
-    is_valid, message = verify_catalog(catalog_data)
+    is_valid, message = verify_catalog(catalog_data, allow_external=allow_external)
     
     if is_valid:
         return 'trusted'

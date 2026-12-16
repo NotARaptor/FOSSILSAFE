@@ -16,6 +16,10 @@ recovery_bp = Blueprint('recovery', __name__)
 @require_role('admin')
 def scan_tape():
     """Scan a single tape for catalog."""
+    import time
+    from backend.drive_reservations import drive_reservations
+    owner_id = f"recovery_scan:{int(time.time() * 1000)}"
+    reserved = False
     try:
         data = request.get_json() or {}
         tape_barcode = data.get('tape_barcode')
@@ -28,6 +32,10 @@ def scan_tape():
         
         if not db or not tape_controller:
             return error_response("Services unavailable", status_code=503)
+
+        reserved, busy_reason = drive_reservations.acquire(0, "recovery_scan", owner_id, detail=tape_barcode)
+        if not reserved:
+            return error_response(busy_reason or "Drive 0 is busy", status_code=409)
         
         rebuild_engine = CatalogRebuildEngine(db, tape_controller)
         current_app.rebuild_engine = rebuild_engine
@@ -55,12 +63,19 @@ def scan_tape():
     except Exception as e:
         logger.exception("Tape scan failed")
         return error_response(str(e))
+    finally:
+        if reserved:
+            drive_reservations.release(0, owner_id)
 
 
 @recovery_bp.route('/api/recovery/rebuild', methods=['POST'])
 @require_role('admin')
 def start_rebuild():
     """Start full catalog rebuild from multiple tapes."""
+    import time
+    from backend.drive_reservations import drive_reservations
+    owner_id = f"recovery_rebuild:{int(time.time() * 1000)}"
+    reserved = False
     try:
         data = request.get_json() or {}
         tape_barcodes = data.get('tape_barcodes', [])
@@ -71,6 +86,10 @@ def start_rebuild():
         
         if not db or not tape_controller:
             return error_response("Services unavailable", status_code=503)
+
+        reserved, busy_reason = drive_reservations.acquire(0, "recovery_rebuild", owner_id)
+        if not reserved:
+            return error_response(busy_reason or "Drive 0 is busy", status_code=409)
         
         # If scan_all, get all tapes from library
         if scan_all:
@@ -89,6 +108,9 @@ def start_rebuild():
     except Exception as e:
         logger.exception("Catalog rebuild failed")
         return error_response(str(e))
+    finally:
+        if reserved:
+            drive_reservations.release(0, owner_id)
 
 
 @recovery_bp.route('/api/recovery/import', methods=['POST'])
@@ -140,7 +162,7 @@ def emergency_dump():
             dest_str = str(Path(destination).resolve())
             blocked_prefixes = (
                 '/etc', '/bin', '/sbin', '/usr/bin', '/usr/sbin',
-                '/var/lib/fossilsafe', '/boot', '/proc', '/sys', '/dev', '/root',
+                '/var/lib/fossilsafe', '/opt/fossilsafe', '/boot', '/proc', '/sys', '/dev', '/root',
                 '/private/etc', '/private/var'
             )
             internal_restore_root = '/var/lib/fossilsafe/restore'
@@ -160,15 +182,25 @@ def emergency_dump():
         except Exception as exc:
             return error_response(f"Invalid destination path: {exc}", status_code=400)
 
-        job_id = job_service.create_internal_job(
-            f"Emergency Dump {barcode}", 
-            "tape_restore", 
-            [barcode], 
-            drive=drive
-        )
+        import time
+        from backend.drive_reservations import drive_reservations
+        owner_id = f"emergency_dump:{drive}:{int(time.time() * 1000)}"
+        acquired, busy_reason = drive_reservations.acquire(drive, "emergency_dump", owner_id, detail=barcode)
+        if not acquired:
+            return error_response(busy_reason or f"Drive {drive} is busy", status_code=409)
+
+        try:
+            job_id = job_service.create_internal_job(
+                f"Emergency Dump {barcode}", 
+                "tape_restore", 
+                [barcode], 
+                drive=drive
+            )
+        except Exception:
+            drive_reservations.release(drive, owner_id)
+            raise
         
         def _do_dump():
-            import threading
             try:
                 job_service.update_job_with_log(job_id, "running", f"Dumping {barcode} to {destination}")
                 tape_controller.dump_tape(barcode, destination_path=destination, drive=drive)
@@ -176,6 +208,7 @@ def emergency_dump():
             except Exception as e:
                 job_service.update_job_with_log(job_id, "error", f"Dump failed: {e}", "error")
             finally:
+                drive_reservations.release(drive, owner_id)
                 job_service.cleanup_job_flag(job_id)
 
         import threading

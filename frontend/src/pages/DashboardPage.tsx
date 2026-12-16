@@ -907,7 +907,7 @@ export default function DashboardPage() {
                                         variant: 'warning',
                                         onConfirm: async () => {
                                             try {
-                                                const res = await api.post('/api/library/bulk-format', { barcodes: selectedBarcodes })
+                                                const res = await api.post('/api/library/bulk-format', { barcodes: selectedBarcodes, confirmation: 'BULK_FORMAT' })
                                                 if (res.success) {
                                                     setSelectedBarcodes([])
                                                     alert("Bulk format started.")

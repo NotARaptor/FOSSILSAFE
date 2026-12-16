@@ -9,6 +9,15 @@ from typing import Dict, Any, Tuple, Optional
 from backend.notifications.base import NotificationProvider
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects during webhook delivery to preserve SSRF validation."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            newurl, code, "Webhook redirects are disabled for security", headers, fp
+        )
+
+
 class WebhookNotifier(NotificationProvider):
     """Webhook notification provider."""
     
@@ -45,7 +54,8 @@ class WebhookNotifier(NotificationProvider):
                 method='POST'
             )
             
-            with urllib.request.urlopen(req, timeout=10) as response:
+            opener = urllib.request.build_opener(_NoRedirectHandler())
+            with opener.open(req, timeout=10) as response:
                 if response.status in [200, 204]:
                     return True, None
                 else:

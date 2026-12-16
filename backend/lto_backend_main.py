@@ -1625,15 +1625,18 @@ def _require_api_key():
         '/api/auth/setup',
         '/api/auth/login',
         '/api/auth/logout',
-        '/api/auth/sso/config',
         '/api/auth/sso/login',
         '/api/auth/sso/callback',
-    ):
+    ) or (request.path == '/api/auth/sso/config' and request.method == 'GET'):
         return None
         
     # Check for session token (cookie or header; never URL query params)
     from backend.auth import get_auth_manager
     auth_manager = get_auth_manager()
+
+    if request.path in ('/api/setup/tape-status', '/api/setup/tape-init/status'):
+        if auth_manager and not auth_manager.list_users():
+            return None
     
     token = None
     auth_header = request.headers.get('Authorization', '')
@@ -1656,9 +1659,16 @@ def _require_api_key():
         
     configured_key = _get_api_key()
     if not configured_key:
-        # If no global API key is configured, allow the request to proceed to blueprints
-        # which have their own session-based or role-based authentication.
-        return None
+        log_info(
+            "Auth rejected: unauthenticated request with no API key configured",
+            "auth",
+            json.dumps({"path": request.path, "request_id": g.request_id}),
+        )
+        return _make_error_response(
+            "auth_missing_or_invalid",
+            "Authentication required",
+            401,
+        )
 
     # If we are here, we need either a Global API Key OR a valid User Session (handled above)
     provided_key = _extract_api_key_from_request(request)
@@ -1793,7 +1803,13 @@ def index(path):
 
 @app.route('/api/healthz')
 def healthz():
-    return jsonify({'success': True, 'status': 'healthy'})
+    if db is None:
+        return jsonify({'success': False, 'status': 'unhealthy', 'error': 'Database unavailable'}), 503
+    try:
+        db.execute('SELECT 1').fetchone()
+        return jsonify({'success': True, 'status': 'healthy'})
+    except Exception as exc:
+        return jsonify({'success': False, 'status': 'unhealthy', 'error': str(exc)}), 503
 
 
 
@@ -1805,6 +1821,7 @@ def healthz():
 
 
 @app.route('/api/schedules', methods=['GET'])
+@require_role('viewer')
 def get_schedules():
     schedules = db.get_schedules()
     return success_response(data={'schedules': schedules})
@@ -1965,13 +1982,32 @@ def update_schedule_route(schedule_id):
 
 
 
+def _redact_sensitive_dict(obj):
+    if isinstance(obj, dict):
+        redacted = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if any(tok in kl for tok in ('password', 'secret', 'token', 'api_key', 'private_key', 'passphrase')):
+                redacted[k] = '********'
+            else:
+                redacted[k] = _redact_sensitive_dict(v)
+        return redacted
+    if isinstance(obj, list):
+        return [_redact_sensitive_dict(item) for item in obj]
+    if isinstance(obj, str) and obj.lstrip().startswith('{'):
+        try:
+            parsed = json.loads(obj)
+            if isinstance(parsed, dict):
+                return json.dumps(_redact_sensitive_dict(parsed))
+        except Exception:
+            pass
+    return obj
+
+
 @app.route('/api/settings', methods=['GET'])
 @require_role('viewer')
 def get_settings():
-    settings = db.get_settings()
-    for key in list(settings.keys()):
-        if 'password' in key.lower() or 'secret' in key.lower():
-            settings[key] = '********'
+    settings = _redact_sensitive_dict(db.get_settings())
     return success_response(data={'settings': settings})
 
 
@@ -2009,6 +2045,7 @@ def update_settings():
 
 
 @app.route('/api/database/info')
+@require_role('viewer')
 def get_database_info():
     try:
         config = load_config()
@@ -2086,6 +2123,7 @@ class ResourceLock:
             return active
 
 @app.route('/api/locks')
+@require_role('viewer')
 def get_locks():
     """Get current resource locks"""
     return success_response(data={'locks': ResourceLock.get_status()})
@@ -2095,6 +2133,7 @@ def get_locks():
 # =============================================================================
 
 @app.route('/api/maintenance/windows', methods=['GET'])
+@require_role('viewer')
 def get_maintenance_windows():
     """Get configured maintenance windows"""
     try:
@@ -2122,6 +2161,7 @@ def add_maintenance_window():
         return error_response(message=str(e))
 
 @app.route('/api/maintenance/active')
+@require_role('viewer')
 def is_maintenance_active():
     """Check if currently in a maintenance window"""
     try:
@@ -2277,47 +2317,56 @@ def rescan_tape_catalog():
         if not valid:
             return error_response(message=error, code="invalid_barcode", status_code=400)
 
+        from backend.drive_reservations import drive_reservations
+        owner_id = f"rescan:{int(time.time() * 1000)}"
+        acquired, busy_reason = drive_reservations.acquire(0, "catalog_rescan", owner_id, detail=barcode)
+        if not acquired:
+            return error_response(message=busy_reason or "Drive 0 is busy", code="drive_busy", status_code=409)
+
         added = 0
-        tape_controller.load_tape(barcode)
-        mount_point = tape_controller.mount_ltfs(barcode)
         try:
-            db.delete_archived_files_for_tape(barcode)
+            tape_controller.load_tape(barcode)
+            mount_point = tape_controller.mount_ltfs(barcode)
+            try:
+                db.delete_archived_files_for_tape(barcode)
 
-            for root, _, files in os.walk(mount_point):
-                for filename in files:
-                    file_path = os.path.join(root, filename)
-                    relative_path = os.path.relpath(file_path, mount_point)
-                    try:
-                        stat = os.stat(file_path)
-                    except Exception:
-                        continue
+                for root, _, files in os.walk(mount_point):
+                    for filename in files:
+                        file_path = os.path.join(root, filename)
+                        relative_path = os.path.relpath(file_path, mount_point)
+                        try:
+                            stat = os.stat(file_path)
+                        except Exception:
+                            continue
 
-                    tape_position = None
-                    try:
-                        result = subprocess.run(
-                            ['getfattr', '-n', 'user.ltfs.startblock', '--only-values', file_path],
-                            capture_output=True,
-                            text=True,
-                            timeout=5
-                        )
-                        if result.returncode == 0 and result.stdout.strip():
-                            tape_position = int(result.stdout.strip())
-                    except Exception:
                         tape_position = None
+                        try:
+                            result = subprocess.run(
+                                ['getfattr', '-n', 'user.ltfs.startblock', '--only-values', file_path],
+                                capture_output=True,
+                                text=True,
+                                timeout=5
+                            )
+                            if result.returncode == 0 and result.stdout.strip():
+                                tape_position = int(result.stdout.strip())
+                        except Exception:
+                            tape_position = None
 
-                    db.add_archived_file(
-                        job_id=None,
-                        tape_barcode=barcode,
-                        file_path=relative_path,
-                        file_path_on_tape=relative_path,
-                        file_size=stat.st_size,
-                        checksum=None,
-                        tape_position=tape_position
-                    )
-                    added += 1
+                        db.add_archived_file(
+                            job_id=None,
+                            tape_barcode=barcode,
+                            file_path=relative_path,
+                            file_path_on_tape=relative_path,
+                            file_size=stat.st_size,
+                            checksum=None,
+                            tape_position=tape_position
+                        )
+                        added += 1
+            finally:
+                tape_controller.unmount_ltfs()
+                tape_controller.unload_tape()
         finally:
-            tape_controller.unmount_ltfs()
-            tape_controller.unload_tape()
+            drive_reservations.release(0, owner_id)
 
         db.rebuild_archived_files_fts()
         log_info(f"Catalog rescan complete for {barcode}: {added} files", 'system')
@@ -2434,6 +2483,7 @@ def get_status_banner():
 # =============================================================================
 
 @app.route('/api/jobs/<int:job_id>/timeline')
+@require_role('viewer')
 def get_job_timeline(job_id):
     """Get detailed timeline for a job"""
     try:
@@ -3050,6 +3100,7 @@ def _ensure_autopilot_available():
 
 
 @app.route('/api/autopilot/status')
+@require_role('viewer')
 def get_autopilot_status():
     """Get complete autopilot status"""
     try:
@@ -3061,6 +3112,7 @@ def get_autopilot_status():
         return error_response(message=str(e))
 
 @app.route('/api/autopilot/next-action')
+@require_role('viewer')
 def get_next_action_api():
     """Get the next required operator action"""
     try:
@@ -3072,6 +3124,7 @@ def get_next_action_api():
         return error_response(message=str(e))
 
 @app.route('/api/autopilot/settings', methods=['GET'])
+@require_role('viewer')
 def get_autopilot_settings():
     """Get autopilot settings"""
     try:
@@ -3114,6 +3167,7 @@ def update_autopilot_settings():
         return error_response(message=str(e))
 
 @app.route('/api/autopilot/alerts')
+@require_role('viewer')
 def get_autopilot_alerts():
     """Get autopilot alerts"""
     try:
@@ -3137,6 +3191,7 @@ def acknowledge_alert(alert_id):
         return error_response(message=str(e))
 
 @app.route('/api/autopilot/actions')
+@require_role('viewer')
 def get_autopilot_actions():
     """Get recent autopilot actions"""
     try:
@@ -3335,6 +3390,7 @@ def browse_source():
 # =============================================================================
 
 @app.route('/api/external-media')
+@require_role('viewer')
 def list_external_media():
     """List all detected external/removable drives."""
     try:
@@ -3346,6 +3402,7 @@ def list_external_media():
         return _make_error_response("external_media_error", str(e), 500)
 
 @app.route('/api/external-media/<path:device>/info')
+@require_role('viewer')
 def get_external_media_info(device):
     """Get detailed information about a specific external drive."""
     try:
@@ -3417,6 +3474,7 @@ def unmount_external_media(device):
 # =============================================================================
 
 @app.route('/api/ssh/public_key', methods=['GET'])
+@require_role('viewer')
 def get_appliance_public_key():
     """Retrieve the appliance SSH public key for remote setup."""
     try:
@@ -3445,6 +3503,7 @@ def test_ssh_connection():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/rclone/remotes', methods=['GET'])
+@require_role('viewer')
 def list_rclone_remotes():
     """List configured rclone remotes."""
     try:
@@ -3469,6 +3528,7 @@ def test_rclone_remote():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/nfs/exports')
+@require_role('operator')
 def list_nfs_exports():
     """List available NFS exports from a server."""
     try:
@@ -3494,6 +3554,7 @@ def list_nfs_exports():
 # =============================================================================
 
 @app.route('/api/drive/health')
+@require_role('viewer')
 def get_drive_health():
     """Get drive health status including cleaning requirements."""
     try:
@@ -3589,17 +3650,26 @@ def trigger_drive_cleaning():
         drive = int(payload.get('drive', 0))
         force = payload.get('force', False)
         
+        from backend.drive_reservations import drive_reservations
+        owner_id = f"clean:{drive}:{int(time.time() * 1000)}"
+        acquired, busy_reason = drive_reservations.acquire(drive, "drive_clean", owner_id)
+        if not acquired:
+            return _make_error_response("drive_busy", busy_reason or f"Drive {drive} is busy", 409)
+
         from backend.drive_maintenance import DriveMaintenanceManager
         settings = db.get_settings()
         maintenance_config = settings.get('maintenance', {})
-        
+
         manager = DriveMaintenanceManager(
             tape_controller,
             config=maintenance_config,
             log_callback=lambda msg, lvl: log_info(msg, lvl)
         )
-        
-        success, message = manager.run_cleaning(drive, force=force)
+
+        try:
+            success, message = manager.run_cleaning(drive, force=force)
+        finally:
+            drive_reservations.release(drive, owner_id)
         
         if success:
             log_info(f"Drive {drive} cleaning completed", 'system')
@@ -3611,6 +3681,7 @@ def trigger_drive_cleaning():
         return _make_error_response("drive_error", str(e), 500)
 
 @app.route('/api/drive/cleaning-tapes')
+@require_role('viewer')
 def get_cleaning_tapes():
     """Get list of cleaning tapes and their usage."""
     try:
@@ -3749,6 +3820,7 @@ from backend.tape_spanning import TapeSpanningManager
 spanning_manager = TapeSpanningManager(tape_controller, socketio=socketio)
 
 @app.route('/api/spanning/<int:job_id>/status')
+@require_role('viewer')
 def get_spanning_status(job_id):
     """Get spanning session status for a job."""
     try:
@@ -3808,6 +3880,7 @@ def provide_next_tape(job_id):
 # =============================================================================
 
 @app.route('/api/jobs/interrupted')
+@require_role('viewer')
 def get_interrupted_jobs():
     """Get jobs that can be resumed"""
     try:
@@ -4652,10 +4725,12 @@ def initialize_app(config=None):
 
         csrf = _ApiKeyAwareCSRF(app)
         
-        # Exempt specific endpoints from CSRF
-        csrf.exempt('backend.routes.system.get_healthz')
+        # Exempt specific public/unauthenticated endpoints from CSRF
         csrf.exempt('backend.routes.auth.get_csrf_token')
-        csrf.exempt(auth_bp)        # Auth endpoints use Bearer tokens, not CSRF cookies
+        csrf.exempt('backend.routes.auth.login')
+        csrf.exempt('backend.routes.auth.sso_login')
+        csrf.exempt('backend.routes.auth.sso_callback')
+        csrf.exempt('backend.routes.setup.complete_setup')
         csrf.exempt(get_spanning_status)
         csrf.exempt(request_tape_change)
         csrf.exempt(provide_next_tape)
@@ -5144,37 +5219,52 @@ def initialize_controllers():
 _shutdown_in_progress = False
 
 
-def _register_shutdown_handlers():
-    def shutdown_services(signum: int = None, frame=None):
-        global _shutdown_in_progress
-        if _shutdown_in_progress:
-            return
-        _shutdown_in_progress = True
-        skip_unload = os.environ.get("FOSSILSAFE_SKIP_SHUTDOWN_UNLOAD", "0") == "1"
-        try:
-            if scheduler and scheduler.is_running():
-                scheduler.stop()
-        except Exception:
-            pass
-        try:
-            if autopilot and autopilot.running:
-                autopilot.stop()
-        except Exception:
-            pass
-        try:
-            if tape_controller and not skip_unload:
-                log_warning("Shutdown: attempting safe tape unload", 'tape')
-                results = tape_controller.safe_shutdown_cleanup()
-                if results.get("errors"):
-                    log_warning(f"Shutdown cleanup issues: {results['errors']}", 'tape')
-            elif tape_controller and skip_unload:
-                log_warning("Shutdown: skipping tape unload (FOSSILSAFE_SKIP_SHUTDOWN_UNLOAD=1)", 'tape')
-        except Exception:
-            pass
+def run_shutdown_cleanup():
+    """Execute thread-safe shutdown cleanup for scheduler, autopilot, and mounted tapes."""
+    global _shutdown_in_progress
+    if _shutdown_in_progress:
+        return
+    _shutdown_in_progress = True
+    skip_unload = os.environ.get("FOSSILSAFE_SKIP_SHUTDOWN_UNLOAD", "0") == "1"
+    try:
+        if scheduler and scheduler.is_running():
+            scheduler.stop()
+    except Exception:
+        pass
+    try:
+        if autopilot and autopilot.running:
+            autopilot.stop()
+    except Exception:
+        pass
+    try:
+        if tape_controller and not skip_unload:
+            log_warning("Shutdown: attempting safe tape unload", 'tape')
+            results = tape_controller.safe_shutdown_cleanup()
+            if results.get("errors"):
+                log_warning(f"Shutdown cleanup issues: {results['errors']}", 'tape')
+        elif tape_controller and skip_unload:
+            log_warning("Shutdown: skipping tape unload (FOSSILSAFE_SKIP_SHUTDOWN_UNLOAD=1)", 'tape')
+    except Exception:
+        pass
 
-    atexit.register(shutdown_services)
-    signal.signal(signal.SIGTERM, shutdown_services)
-    signal.signal(signal.SIGINT, shutdown_services)
+
+def _register_shutdown_handlers():
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigint = signal.getsignal(signal.SIGINT)
+
+    def _handle_sigterm(signum, frame):
+        run_shutdown_cleanup()
+        if callable(prev_sigterm) and prev_sigterm is not _handle_sigterm:
+            prev_sigterm(signum, frame)
+
+    def _handle_sigint(signum, frame):
+        run_shutdown_cleanup()
+        if callable(prev_sigint) and prev_sigint is not _handle_sigint:
+            prev_sigint(signum, frame)
+
+    atexit.register(run_shutdown_cleanup)
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    signal.signal(signal.SIGINT, _handle_sigint)
 
 
 # =============================================================================
@@ -5186,6 +5276,7 @@ def _register_shutdown_handlers():
 # =============================================================================
 
 @app.route('/api/search')
+@require_role('viewer')
 def api_search_files():
     """Global file search."""
     query = request.args.get('q', '').strip()
@@ -5203,6 +5294,7 @@ def api_search_files():
 
 
 @app.route('/api/stats/dashboard')
+@require_role('viewer')
 def api_get_dashboard_stats():
     """Get aggregated dashboard statistics."""
     try:

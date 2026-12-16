@@ -66,26 +66,25 @@ def validate_local_path(path_str: str) -> Tuple[bool, Optional[str]]:
         return False, "Path is required"
     
     try:
-        path = os.path.abspath(os.path.normpath(path_str))
-        
+        path = os.path.realpath(path_str)
+
         # Deny root
         if path == '/':
             return False, "Root directory backup is not allowed"
-            
-        # Deny sensitive system directories
-        # We check if the path starts with these prefixes
+
+        from backend import config_store
+        data_dir = os.path.realpath(config_store.get_data_dir())
+        install_dir = os.path.realpath('/opt/fossilsafe')
+
         restricted_prefixes = [
-            '/proc', '/sys', '/dev', '/run', '/var/run', '/boot', '/etc', '/bin', '/sbin', '/usr/bin', '/usr/sbin'
+            '/proc', '/sys', '/dev', '/run', '/var/run', '/boot', '/etc', '/bin', '/sbin', '/usr/bin', '/usr/sbin',
+            '/private/etc', '/private/var/db', data_dir, install_dir,
         ]
-        
+
         for prefix in restricted_prefixes:
             if path == prefix or path.startswith(prefix + os.sep):
                 return False, f"Access to restricted system path '{prefix}' is not allowed"
-        
-        # Check existence (optional, but good for source validation)
-        # Note: We might want separate 'exists' check vs 'safe path' check
-        # For this validator, we just check safety syntax/location.
-        
+
         return True, None
         
     except Exception as e:

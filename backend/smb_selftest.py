@@ -286,9 +286,11 @@ def _run_smbclient_remote_check(
 
 
 def create_smb_selftest_blueprint(deps: SmbSelfTestDependencies) -> Blueprint:
+    from backend.auth import require_role
     blueprint = Blueprint("smb_selftest", __name__)
 
     @blueprint.route("/api/selftest/smb", methods=["POST"])
+    @require_role("operator")
     def selftest_smb():
         """Test SMB connectivity to a given path."""
         try:
@@ -322,6 +324,7 @@ def create_smb_selftest_blueprint(deps: SmbSelfTestDependencies) -> Blueprint:
             return jsonify({"success": False, "error": str(exc)}), 500
 
     @blueprint.route("/api/diagnostics/smb_selftest", methods=["POST"])
+    @require_role("admin")
     def diagnostics_smb_selftest():
         """Run a local SMB stack self-test without external dependencies."""
         start_time = time.monotonic()

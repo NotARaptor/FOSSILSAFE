@@ -476,7 +476,7 @@ export class ApiClient {
     async formatTape(barcode: string, drive = 0) {
         return this.request<{ job_id: number }>(`/api/tapes/${barcode}/format`, {
             method: 'POST',
-            body: JSON.stringify({ drive })
+            body: JSON.stringify({ drive, confirmation: barcode })
         })
     }
 

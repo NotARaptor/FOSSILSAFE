@@ -94,9 +94,31 @@ def complete_setup():
     except Exception as e:
         return error_response(str(e))
 
+def _require_setup_or_admin():
+    from backend.auth import get_auth_manager, _auth_manager
+    from flask import g, request
+    mgr = get_auth_manager() or _auth_manager
+    if mgr is None or not mgr.list_users():
+        return None
+    sess = getattr(g, 'session', None)
+    if sess is None:
+        hdr = request.headers.get('Authorization', '')
+        tok = hdr[7:] if hdr.startswith('Bearer ') else request.cookies.get('session_token')
+        if tok:
+            sess = mgr.validate_session(tok)
+            if sess:
+                g.session = sess
+    if sess and getattr(sess, 'role', None) == 'admin':
+        return None
+    return error_response("Admin authentication required", status_code=401 if not sess else 403)
+
+
 @setup_bp.route('/api/setup/tape-status', methods=['GET'])
 def get_setup_tape_status():
     """Get library and tape status for initialization step."""
+    auth_err = _require_setup_or_admin()
+    if auth_err is not None:
+        return auth_err
     try:
         ctrl = getattr(current_app, 'tape_controller', None)
         if not ctrl:
@@ -167,6 +189,9 @@ def start_tape_init():
 @setup_bp.route('/api/setup/tape-init/status', methods=['GET'])
 def get_tape_init_status():
     """Poll progress of tape initialization."""
+    auth_err = _require_setup_or_admin()
+    if auth_err is not None:
+        return auth_err
     return success_response(data=_init_status)
 
 def _run_bulk_init(app, tapes):
