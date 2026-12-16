@@ -1,5 +1,6 @@
 from flask import Blueprint, jsonify
 from backend.auth import require_role
+from backend.utils.validation import is_cleaning_barcode
 import os
 import time
 
@@ -165,13 +166,20 @@ def get_system_stats():
             # We can get slots from controller or DB
             # Use DB inventory if available as it's faster
             if db:
-                tapes = db.get_tape_inventory()
-                tapes_online = len([t for t in tapes if t.get('status') != 'offline'])
-                total_slots = len(tapes) # Approximation if library info not available
-                
-                # Calculate capacity from tapes
-                total_capacity = sum(t.get('capacity_bytes', 0) for t in tapes)
-                used_capacity = sum(t.get('used_bytes', 0) for t in tapes)
+                raw_tapes = db.get_tape_inventory()
+                non_placeholder_tapes = [
+                    t for t in raw_tapes
+                    if not t.get('is_placeholder') and str(t.get('barcode') or '').strip()
+                ]
+                tapes_online = len([t for t in non_placeholder_tapes if t.get('status') not in ('offline', 'empty')])
+                total_slots = len(non_placeholder_tapes)
+
+                data_tapes = [
+                    t for t in non_placeholder_tapes
+                    if not t.get('is_cleaning_tape') and not is_cleaning_barcode(t.get('barcode'))
+                ]
+                total_capacity = sum(t.get('capacity_bytes', 0) for t in data_tapes)
+                used_capacity = sum(t.get('used_bytes', 0) for t in data_tapes)
                 
                 # Check for active hardware-locking jobs (wipe/format)
                 active_jobs = db.get_active_jobs()
@@ -324,13 +332,25 @@ def get_drives_health():
         if hardware_locked:
             return jsonify({'success': True, 'data': {}})
             
-        # Get all configured drive device paths
-        drive_paths = list(tape_controller.drive_devices.values())
-        health_data = health_service.get_all_drives_health(drive_paths)
-        
+        # Map configured drives by index ('0', '1', ...) while preserving device_path and 30d window
+        raw_devices = getattr(tape_controller, 'drive_devices', {})
+        if isinstance(raw_devices, dict):
+            drive_items = list(raw_devices.items())
+        else:
+            drive_items = [(str(i), p) for i, p in enumerate(raw_devices or [])]
+        drive_paths = [path for _, path in drive_items]
+        health_list = health_service.get_all_drives_health(drive_paths)
+        mapped_health = {}
+        for idx, ((dev_key, dev_path), entry) in enumerate(zip(drive_items, health_list)):
+            normalized = dict(entry)
+            normalized['drive_id'] = str(idx)
+            normalized['device_path'] = dev_path
+            mapped_health[str(idx)] = normalized
+
         return jsonify({
             'success': True,
-            'data': health_data
+            'data': mapped_health,
+            'drives': list(mapped_health.values()),
         })
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})

@@ -347,8 +347,18 @@ export class ApiClient {
 
 
     // Jobs
-    async getJobs(limit = 100, offset = 0) {
-        return this.request<{ jobs: Job[]; total: number }>(`/api/jobs?limit=${limit}&offset=${offset}`)
+    async getJobs(limit = 100, offset = 0, status?: 'active' | 'history' | 'all') {
+        const params = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+        if (status && status !== 'all') {
+            params.set('status', status)
+        }
+        return this.request<{
+            jobs: Job[]
+            total: number
+            counts?: { active: number; history: number; all: number }
+            limit?: number
+            offset?: number
+        }>(`/api/jobs?${params.toString()}`)
     }
 
     async getSystemMounts() {
@@ -642,9 +652,12 @@ export class ApiClient {
         return this.request<{
             data: Record<string, {
                 drive_id: string;
+                device_path?: string;
                 score: number;
                 status: 'healthy' | 'degraded' | 'critical' | 'unknown';
-                alert_stats: { critical: number; warning: number; info: number; total: number };
+                alert_stats?: { critical: number; warning: number; info: number; total: number };
+                period_days?: number;
+                updated_at?: string;
             }>
         }>('/api/system/health/drives')
     }

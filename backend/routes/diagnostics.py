@@ -19,6 +19,10 @@ def run_diagnostics():
         # Create an internal job to track diagnostics
         job_id = job_service.create_internal_job("Manual Diagnostics Run", "diagnostics_run", [])
         
+        # Capture app-bound collaborators before detaching background thread
+        db = current_app.db
+        socketio = getattr(current_app, 'socketio', None)
+
         import threading
         def _do_run():
             try:
@@ -28,12 +32,16 @@ def run_diagnostics():
                 results = diagnostic_service.run_full_self_test(save_to_db=True)
                 
                 # Store results in job info
-                current_app.db.update_job_info(job_id, {"diagnostic_results": results})
+                db.update_job_info(job_id, {"diagnostic_results": results})
                 
                 summary = f"Self-test completed: {results.get('overall', 'unknown')}"
                 job_service.update_job_with_log(job_id, "completed", summary, "success")
+                if socketio:
+                    socketio.emit('job_update', {'job_id': job_id, 'job_type': 'diagnostics_run', 'type': 'diagnostics_run', 'status': 'completed', 'overall': results.get('overall')})
             except Exception as e:
                 job_service.update_job_with_log(job_id, "error", f"Self-test failed: {e}", "error")
+                if socketio:
+                    socketio.emit('job_update', {'job_id': job_id, 'job_type': 'diagnostics_run', 'type': 'diagnostics_run', 'status': 'error', 'error': str(e)})
             finally:
                 job_service.cleanup_job_flag(job_id)
                 

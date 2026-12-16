@@ -1,6 +1,9 @@
 import { useState, useEffect } from "react"
+import { useSearchParams } from "react-router-dom"
 import { useDemoMode } from "@/lib/demoMode"
 import { api } from "@/lib/api"
+import { formatStorageBytes } from "@/lib/format"
+import { isCleaningTape, isPlaceholderTape } from "@/lib/media"
 import { ErrorState } from "@/components/ui/ErrorState"
 import { EmptyState } from "@/components/ui/EmptyState"
 import { ContextPanel } from "@/components/ContextPanel"
@@ -37,10 +40,14 @@ const MOCK_TAPES = [
 
 
 export default function TapesPage() {
+    const [searchParams, setSearchParams] = useSearchParams();
     const { isDemoMode } = useDemoMode();
     const { showToast } = useToast();
     const [tapes, setTapes] = useState<any[]>(isDemoMode ? MOCK_TAPES : []);
-    const [selectedBarcode, setSelectedBarcode] = useState<string | null>(isDemoMode ? 'A00124L8' : null);
+    const [selectedBarcode, setSelectedBarcode] = useState<string | null>(() => {
+        const param = searchParams.get('barcode');
+        return param || (isDemoMode ? 'A00124L8' : null);
+    });
     const [loading, setLoading] = useState(!isDemoMode);
     const [error, setError] = useState<string | null>(null);
     const [scanning, setScanning] = useState(false);
@@ -61,11 +68,17 @@ export default function TapesPage() {
 
     const selectedTape = tapes.find(t => t.barcode === selectedBarcode);
 
+    useEffect(() => {
+        const paramBarcode = searchParams.get('barcode');
+        if (paramBarcode) {
+            setSelectedBarcode(paramBarcode);
+        }
+    }, [searchParams]);
+
     // Filter and paginate tapes
     const formatCapacity = (bytes: number) => {
-        if (!bytes) return '0.0TB';
-        const tb = bytes / (1000 ** 4);
-        return `${tb.toFixed(1)}TB`;
+        if (!bytes) return formatStorageBytes(0);
+        return formatStorageBytes(bytes);
     };
 
     const inferTapeType = (t: any) => {
@@ -97,7 +110,49 @@ export default function TapesPage() {
     });
     const totalPages = Math.ceil(filteredTapes.length / pageSize);
     const paginatedTapes = filteredTapes.slice((currentPage - 1) * pageSize, currentPage * pageSize);
-    const totalCapacity = tapes.reduce((sum, t) => sum + parseFloat(t.total?.replace('TB', '') || '0'), 0);
+    const totalCapacityBytes = tapes
+        .filter((t) => !isCleaningTape(t))
+        .reduce((sum, t) => sum + (Number(t.capacity_bytes) || 0), 0);
+
+    const mapInventoryTapes = (rawList: any[]) =>
+        rawList
+            .filter((t) => !isPlaceholderTape(t))
+            .map((t) => {
+                const cleaning = isCleaningTape(t);
+                const driveId = t.drive_id ?? t.drive_source_slot ?? 0;
+                return {
+                    ...t,
+                    barcode: t.barcode,
+                    alias: t.alias || t.barcode,
+                    location: t.location_type === 'drive'
+                        ? `Drive ${driveId}`
+                        : `Slot ${String(t.slot_number || t.slot || 0).padStart(3, '0')}`,
+                    location_type: t.location_type,
+                    drive_id: driveId,
+                    status: t.location_type === 'drive'
+                        ? `Drive ${driveId}`
+                        : t.status === 'available'
+                          ? 'Online'
+                          : t.status === 'in_use'
+                            ? 'Busy'
+                            : t.status === 'error'
+                              ? 'Error'
+                              : 'Offline',
+                    capacity: !cleaning && (t.capacity_bytes ?? 0) > 0
+                        ? Math.round(((t.used_bytes || 0) / (t.capacity_bytes ?? 1)) * 100)
+                        : 0,
+                    used: cleaning ? 'N/A' : formatCapacity(t.used_bytes || 0),
+                    total: cleaning ? 'N/A' : formatCapacity(t.capacity_bytes || 0),
+                    type: inferTapeType(t),
+                    date: t.last_accessed || t.updated_at ? String(t.last_accessed || t.updated_at).slice(0, 10) : '--',
+                    mount_count: t.mount_count || 0,
+                    error_count: t.error_count || 0,
+                    trust: t.trust_status || 'unknown',
+                    is_cleaning: cleaning,
+                    is_cleaning_tape: cleaning,
+                    cleaning_lives: t.cleaning_remaining_uses,
+                };
+            });
 
     const handleScanLibrary = async () => {
         if (isDemoMode) return;
@@ -106,28 +161,8 @@ export default function TapesPage() {
         try {
             const res = await api.scanLibrary('fast');
             if (res.success && res.data) {
-                const mapped = res.data.tapes.map(t => ({
-                    ...t,
-                    barcode: t.barcode,
-                    alias: t.alias || t.barcode,
-                    location: t.location_type === 'drive' ? `Drive ${t.drive_id ?? 0}` : `Slot ${String(t.slot_number || 0).padStart(3, '0')}`,
-                    location_type: t.location_type,
-                    drive_id: t.drive_id,
-                    status: t.location_type === 'drive' ? `Drive ${t.drive_id ?? 0}` : t.status === 'available' ? 'Online' : t.status === 'in_use' ? 'Busy' : t.status === 'error' ? 'Error' : 'Offline',
-                    capacity: (t.capacity_bytes ?? 0) > 0 ? Math.round((t.used_bytes || 0) / (t.capacity_bytes ?? 1) * 100) : 0,
-                    used: (t.used_bytes ?? 0) > 0 ? formatCapacity(t.used_bytes!) : '0.0TB',
-                    total: (t.capacity_bytes ?? 0) > 0 ? formatCapacity(t.capacity_bytes!) : '0.0TB',
-                    type: inferTapeType(t),
-                    date: '--',
-                    mount_count: t.mount_count || 0,
-                    error_count: t.error_count || 0,
-                    trust: t.trust_status || 'unknown',
-                    is_cleaning: t.is_cleaning_tape || t.barcode?.startsWith('CLN'),
-                    is_cleaning_tape: t.is_cleaning_tape || t.barcode?.startsWith('CLN'),
-                    cleaning_lives: t.cleaning_remaining_uses
-                }));
+                const mapped = mapInventoryTapes(res.data.tapes || []);
                 setTapes(mapped);
-                if (mapped.length > 0 && !selectedBarcode) setSelectedBarcode(mapped[0].barcode);
                 showToast('Library scan complete', 'success');
             } else {
                 showToast('Library scan failed', 'error');
@@ -294,31 +329,9 @@ export default function TapesPage() {
             setLoading(true);
             const res = await api.getTapes();
             if (res.success && res.data) {
-                const mapped = res.data.tapes.map(t => ({
-                    ...t,
-                    barcode: t.barcode,
-                    alias: t.alias || t.barcode,
-                    location: t.location_type === 'drive'
-                        ? `Drive ${(t as any).drive_id ?? (t as any).drive_source_slot ?? 0}`
-                        : `Slot ${String(t.slot_number || (t as any).slot || 0).padStart(3, '0')}`,
-                    location_type: t.location_type,
-                    drive_id: (t as any).drive_id ?? (t as any).drive_source_slot ?? 0,
-                    status: t.location_type === 'drive' ? `Drive ${(t as any).drive_id ?? (t as any).drive_source_slot ?? 0}` : t.status === 'available' ? 'Online' : t.status === 'in_use' ? 'Busy' : t.status === 'error' ? 'Error' : 'Offline',
-                    capacity: (t.capacity_bytes ?? 0) > 0 ? Math.round((t.used_bytes || 0) / (t.capacity_bytes ?? 1) * 100) : 0,
-                    used: (t.used_bytes ?? 0) > 0 ? formatCapacity(t.used_bytes!) : '0.0TB',
-                    total: (t.capacity_bytes ?? 0) > 0 ? formatCapacity(t.capacity_bytes!) : '0.0TB',
-                    type: inferTapeType(t),
-                    date: '--',
-                    mount_count: t.mount_count || 0,
-                    error_count: t.error_count || 0,
-                    trust: t.trust_status || 'unknown',
-                    is_cleaning: t.is_cleaning_tape || t.barcode?.startsWith('CLN'),
-                    is_cleaning_tape: t.is_cleaning_tape || t.barcode?.startsWith('CLN'),
-                    cleaning_lives: t.cleaning_remaining_uses
-                }));
+                const mapped = mapInventoryTapes(res.data.tapes || []);
                 setTapes(mapped);
                 setError(null);
-                if (mapped.length > 0) setSelectedBarcode(mapped[0].barcode);
             } else {
                 setError(res.error || 'Failed to communicate with library controller.');
             }
@@ -340,28 +353,7 @@ export default function TapesPage() {
         try {
             const res = await api.getTapes();
             if (res.success && res.data) {
-                const mapped = res.data.tapes.map(t => ({
-                    ...t,
-                    barcode: t.barcode,
-                    alias: t.alias || t.barcode,
-                    location: t.location_type === 'drive'
-                        ? `Drive ${(t as any).drive_id ?? (t as any).drive_source_slot ?? 0}`
-                        : `Slot ${String(t.slot_number || (t as any).slot || 0).padStart(3, '0')}`,
-                    location_type: t.location_type,
-                    drive_id: (t as any).drive_id ?? (t as any).drive_source_slot ?? 0,
-                    status: t.location_type === 'drive' ? `Drive ${(t as any).drive_id ?? (t as any).drive_source_slot ?? 0}` : t.status === 'available' ? 'Online' : t.status === 'in_use' ? 'Busy' : t.status === 'error' ? 'Error' : 'Offline',
-                    capacity: (t.capacity_bytes ?? 0) > 0 ? Math.round((t.used_bytes || 0) / (t.capacity_bytes ?? 1) * 100) : 0,
-                    used: (t.used_bytes ?? 0) > 0 ? formatCapacity(t.used_bytes!) : '0.0TB',
-                    total: (t.capacity_bytes ?? 0) > 0 ? formatCapacity(t.capacity_bytes!) : '0.0TB',
-                    type: inferTapeType(t),
-                    date: '--',
-                    mount_count: t.mount_count || 0,
-                    error_count: t.error_count || 0,
-                    trust: t.trust_status || 'unknown',
-                    is_cleaning: t.is_cleaning_tape || t.barcode?.startsWith('CLN'),
-                    is_cleaning_tape: t.is_cleaning_tape || t.barcode?.startsWith('CLN'),
-                    cleaning_lives: t.cleaning_remaining_uses
-                }));
+                const mapped = mapInventoryTapes(res.data.tapes || []);
                 setTapes(mapped);
                 showToast('Inventory refreshed', 'success');
             }
@@ -523,10 +515,10 @@ export default function TapesPage() {
                             Refresh
                         </button>
                     </div>
-                    <div className="flex items-center gap-2 text-[10px] text-[#71717a] font-mono uppercase tracking-widest">
+                    <div className="flex items-center gap-2 text-[10px] text-[#a1a1aa] font-mono uppercase tracking-widest">
                         <span>TOTAL: {filteredTapes.length.toLocaleString()}</span>
                         <span className="text-[#27272a]">|</span>
-                        <span>CAPACITY: {totalCapacity.toFixed(0)} TB</span>
+                        <span>DATA CAPACITY: {formatStorageBytes(totalCapacityBytes)}</span>
                     </div>
                 </div>
 
@@ -696,7 +688,14 @@ export default function TapesPage() {
             <ContextPanel
                 tape={selectedTape}
                 isOpen={!!selectedTape}
-                onClose={() => setSelectedBarcode(null)}
+                onClose={() => {
+                    setSelectedBarcode(null);
+                    if (searchParams.get('barcode')) {
+                        const next = new URLSearchParams(searchParams);
+                        next.delete('barcode');
+                        setSearchParams(next, { replace: true });
+                    }
+                }}
                 onRestore={() => setShowRestoreWizard(true)}
                 onUnload={handleUnloadTape}
                 onExport={handleExportTape}

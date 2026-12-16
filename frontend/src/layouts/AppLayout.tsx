@@ -5,6 +5,10 @@ import { api } from "@/lib/api"
 import HelpSystem from "@/components/HelpSystem"
 import { useDemoMode } from "@/lib/demoMode"
 import { useAuth } from "@/contexts/AuthContext"
+import { useSocket } from "@/contexts/SocketProvider"
+import { useToast } from "@/contexts/ToastContext"
+import { formatStorageBytes, isActiveJobStatus } from "@/lib/format"
+import { isCleaningTape, isPlaceholderTape } from "@/lib/media"
 
 const NavLink = ({ to, icon, label }: { to: string; icon: string; label: string }) => {
     const location = useLocation();
@@ -80,10 +84,27 @@ const SystemTicker = React.memo(({ stats }: { stats: any[] }) => {
 export default function AppLayout() {
     const navigate = useNavigate();
     const { isDemoMode } = useDemoMode();
+    const { socket } = useSocket();
+    const { showToast } = useToast();
+    const { logout, user } = useAuth();
     const [systemStatus, setSystemStatus] = useState<SystemStatus>('offline');
     const [showUserMenu, setShowUserMenu] = useState(false);
     const [showHelp, setShowHelp] = useState(false);
-    const [stats, setStats] = useState<any[]>(Array(8).fill({ label: 'LOADING', value: '---', icon: 'refresh' }));
+    const [tapeChangeAlert, setTapeChangeAlert] = useState<{ barcode?: string; message?: string } | null>(null);
+    const [stats, setStats] = useState<any[]>(Array(7).fill({ label: 'LOADING', value: '---', icon: 'refresh' }));
+
+    useEffect(() => {
+        if (!socket) return;
+        const handleTapeChange = (data: any) => {
+            const msg = data?.message || `Media change required${data?.barcode ? `: insert ${data.barcode}` : ''}`;
+            setTapeChangeAlert({ barcode: data?.barcode, message: msg });
+            showToast(msg, 'warning');
+        };
+        socket.on('tape_change_required', handleTapeChange);
+        return () => {
+            socket.off('tape_change_required', handleTapeChange);
+        };
+    }, [socket, showToast]);
 
     // Check system stats
     useEffect(() => {
@@ -133,22 +154,33 @@ export default function AppLayout() {
                     return `${busy}/${driveRes.data.drives.length} BUSY`;
                 };
 
+                const nonPlaceholderTapes = tapeRes.success && Array.isArray(tapeRes.data?.tapes)
+                    ? tapeRes.data.tapes.filter((t: any) => !isPlaceholderTape(t))
+                    : null;
+
                 const getStorage = () => {
-                    if (!tapeRes.success || !tapeRes.data?.tapes) return "---";
-                    const used = tapeRes.data.tapes.reduce((acc: number, t: any) => acc + (t.used_bytes || 0), 0);
-                    const tb = (used / (1024 ** 4)).toFixed(1);
-                    return `${tb} TB`;
+                    if (!nonPlaceholderTapes) return "---";
+                    const used = nonPlaceholderTapes
+                        .filter((t: any) => !isCleaningTape(t))
+                        .reduce((acc: number, t: any) => acc + (t.used_bytes || 0), 0);
+                    return formatStorageBytes(used);
                 };
 
                 const isCleaningNeeded = driveRes.success && driveRes.data?.drives?.some((d: any) => d.cleaning_needed);
+
+                const activeJobsCount = jobRes.success && jobRes.data?.counts
+                    ? jobRes.data.counts.active
+                    : (jobRes.success && Array.isArray(jobRes.data?.jobs)
+                        ? jobRes.data.jobs.filter((j: any) => isActiveJobStatus(j.status)).length
+                        : "---");
 
                 const newStats = [
                     { label: 'UPTIME', value: getUptime(), icon: 'timer' },
                     { label: 'LOAD', value: getLoad(), icon: 'analytics' },
                     { label: 'DRIVES', value: getDrives(), icon: 'settings_input_hdmi' },
-                    { label: 'TAPES', value: tapeRes.success ? tapeRes.data?.tapes?.length || 0 : "---", icon: 'hard_drive' },
+                    { label: 'TAPES', value: nonPlaceholderTapes ? nonPlaceholderTapes.length : "---", icon: 'hard_drive' },
                     { label: 'STORAGE', value: getStorage(), icon: 'database' },
-                    { label: 'ACTIVE JOBS', value: jobRes.success ? jobRes.data?.jobs?.filter((j: any) => j.status === 'running').length || 0 : "---", icon: 'sync' },
+                    { label: 'ACTIVE JOBS', value: activeJobsCount, icon: 'sync' },
                     {
                         label: 'MAINTENANCE',
                         value: isCleaningNeeded ? 'CLEANING REQ' : 'OPTIMAL',
@@ -195,8 +227,6 @@ export default function AppLayout() {
         }, 15000);
         return () => clearInterval(interval);
     }, [isDemoMode]);
-
-    const { logout } = useAuth();
 
     const handleLogout = async () => {
         await logout();
@@ -256,7 +286,7 @@ export default function AppLayout() {
                             <div className="absolute bottom-12 left-0 w-40 bg-[#121214] border border-[#27272a] rounded-md shadow-xl z-50 overflow-hidden">
                                 <div className="px-3 py-2 border-b border-[#27272a] bg-[#18181b]/50">
                                     <span className="text-[10px] text-muted-foreground font-mono uppercase tracking-wider">Logged in as</span>
-                                    <p className="text-xs font-bold text-white">admin</p>
+                                    <p className="text-xs font-bold text-white">{user?.username || 'admin'}</p>
                                 </div>
                                 <Link
                                     to="/settings?tab=Users"
@@ -300,6 +330,27 @@ export default function AppLayout() {
 
                 {/* Dashboard/Page Content */}
                 <div className="flex-1 overflow-y-auto p-6 scroll-smooth custom-scrollbar">
+                    {tapeChangeAlert && (
+                        <div role="alert" className="mb-4 p-3 rounded border border-amber-500/40 bg-amber-500/10 flex items-center justify-between gap-4">
+                            <span className="text-xs text-amber-200 font-medium">{tapeChangeAlert.message}</span>
+                            <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                    type="button"
+                                    onClick={() => { setTapeChangeAlert(null); navigate('/restore'); }}
+                                    className="px-2.5 py-1 rounded bg-amber-500/20 text-amber-200 text-[10px] font-bold uppercase tracking-wider hover:bg-amber-500/30"
+                                >
+                                    Inspect Restore
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setTapeChangeAlert(null)}
+                                    className="px-2 py-1 text-amber-200/80 hover:text-white text-[10px] font-bold uppercase"
+                                >
+                                    Dismiss
+                                </button>
+                            </div>
+                        </div>
+                    )}
                     <Outlet />
                 </div>
 

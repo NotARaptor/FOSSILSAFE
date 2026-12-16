@@ -1477,25 +1477,67 @@ class Database:
             return job
         return None
     
-    def get_all_jobs(self, limit: int = 100) -> List[Dict]:
-        """Get all jobs"""
+    ACTIVE_JOB_STATUSES = (
+        'pending', 'running', 'queued', 'paused',
+        'waiting_for_drive', 'queued_waiting_media',
+        'cancelling', 'initializing', 'verifying',
+    )
+
+    def get_all_jobs(self, limit: int = 100, offset: int = 0, status_group: Optional[str] = None) -> List[Dict]:
+        """Get jobs with optional offset pagination and status group filter ('active', 'history', 'all')."""
         conn = self._get_conn()
         cursor = conn.cursor()
-        
-        cursor.execute('''
-            SELECT * FROM jobs 
-            ORDER BY created_at DESC 
-            LIMIT ?
-        ''', (limit,))
+
+        where_clause = ''
+        if status_group == 'active':
+            placeholders = ', '.join('?' for _ in self.ACTIVE_JOB_STATUSES)
+            where_clause = f'WHERE LOWER(status) IN ({placeholders})'
+            params: Tuple = (*self.ACTIVE_JOB_STATUSES, limit, max(0, int(offset)))
+        elif status_group == 'history':
+            placeholders = ', '.join('?' for _ in self.ACTIVE_JOB_STATUSES)
+            where_clause = f'WHERE LOWER(status) NOT IN ({placeholders})'
+            params = (*self.ACTIVE_JOB_STATUSES, limit, max(0, int(offset)))
+        else:
+            params = (limit, max(0, int(offset)))
+
+        cursor.execute(f'''
+            SELECT * FROM jobs
+            {where_clause}
+            ORDER BY created_at DESC, id DESC
+            LIMIT ? OFFSET ?
+        ''', params)
         rows = cursor.fetchall()
-        
+
         jobs = []
         for row in rows:
             job = dict(row)
             job['tapes'] = _safe_json_loads(job['tapes'])
             jobs.append(job)
-        
+
         return jobs
+
+    def get_job_counts(self) -> Dict[str, int]:
+        """Return total job counts split into active, history, and all."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        placeholders = ', '.join('?' for _ in self.ACTIVE_JOB_STATUSES)
+        cursor.execute(
+            f'''
+            SELECT
+                COUNT(*) AS total_all,
+                COALESCE(SUM(CASE WHEN LOWER(status) IN ({placeholders}) THEN 1 ELSE 0 END), 0) AS total_active
+            FROM jobs
+            ''',
+            self.ACTIVE_JOB_STATUSES,
+        )
+        row = cursor.fetchone()
+        total_all = int(row['total_all']) if row else 0
+        total_active = int(row['total_active']) if row else 0
+        return {
+            'active': total_active,
+            'history': max(0, total_all - total_active),
+            'all': total_all,
+        }
     
     def get_jobs_by_name(self, name: str, limit: int = 10) -> List[Dict]:
         """Get jobs by name (e.g., to check for first-run)"""

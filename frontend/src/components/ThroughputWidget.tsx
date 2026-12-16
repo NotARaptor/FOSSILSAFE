@@ -1,4 +1,5 @@
 import { Job } from "@/lib/api";
+import { formatJobTypeLabel, isActiveJobStatus } from "@/lib/format";
 
 
 interface ThroughputWidgetProps {
@@ -6,7 +7,8 @@ interface ThroughputWidgetProps {
 }
 
 export function ThroughputWidget({ job }: ThroughputWidgetProps) {
-    const isRunning = job && (job.status === 'running' || job.status === 'pending');
+    const isRunning = job ? isActiveJobStatus(job.status) : false;
+    const jobTypeLabel = formatJobTypeLabel(job?.job_type || job?.type);
 
     if (!job || !isRunning) {
         return (
@@ -63,7 +65,7 @@ export function ThroughputWidget({ job }: ThroughputWidgetProps) {
             <div className="flex flex-col gap-1 z-10 w-full">
                 <div className="flex justify-between items-baseline mb-1">
                     <span className="text-sm font-bold text-white truncate max-w-[140px]" title={job.name}>{job.name}</span>
-                    <span className="text-[10px] text-primary font-mono uppercase tracking-wider">{job.type} {job.progress}%</span>
+                    <span className="text-[10px] text-primary font-mono uppercase tracking-wider">{jobTypeLabel} {job.progress}%</span>
                 </div>
 
                 <div className="w-full bg-gray-800 rounded-full h-1 overflow-hidden mb-3">

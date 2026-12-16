@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom"
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
 import { useDemoMode } from "@/lib/demoMode"
+import { useToast } from "@/contexts/ToastContext"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import { ErrorState } from "@/components/ui/ErrorState"
 import { EmptyState } from "@/components/ui/EmptyState"
@@ -25,6 +26,7 @@ const MOCK_EQUIPMENT = {
 export default function EquipmentPage() {
     const navigate = useNavigate();
     const { isDemoMode } = useDemoMode();
+    const { showToast } = useToast();
     const [drives, setDrives] = useState<any[]>(isDemoMode ? MOCK_EQUIPMENT.drives : []);
     const [libraries, setLibraries] = useState<any[]>(isDemoMode ? MOCK_EQUIPMENT.libraries : []);
     const [loading, setLoading] = useState(!isDemoMode);
@@ -61,22 +63,36 @@ export default function EquipmentPage() {
                 setLoading(true);
                 isInitial = false;
             }
-            const [driveRes, statsRes] = await Promise.all([
+            const [driveRes, statsRes, predRes] = await Promise.all([
                 api.getDriveHealth(),
                 api.getSystemStats(),
+                api.getPredictiveDriveHealth(),
             ]);
+
+            const predMap: Record<string, any> = predRes.success ? ((predRes.data as any)?.data ?? predRes.data ?? {}) : {};
 
             if (driveRes.success && driveRes.data) {
                 const rawDrives = Array.isArray(driveRes.data.drives) ? driveRes.data.drives : [];
-                setDrives(rawDrives.map(d => ({
-                    id: d.id,
-                    type: d.type || 'LTO-8 SAS',
-                    status: d.status === 'idle' ? 'Online' : d.status === 'busy' ? 'Online' : d.status === 'error' ? 'Error' : 'Offline',
-                    activity: d.status === 'busy' ? 'Working' : 'Idle',
-                    speed: d.status === 'busy' ? '--- MB/s' : '0 MB/s',
-                    tape: d.current_tape || 'None',
-                    health: d.cleaning_needed ? 90 : 100
-                })));
+                setDrives(rawDrives.map((d, idx) => {
+                    const pred = predMap[String(d.id ?? idx)] || predMap[String(idx)];
+                    const score = typeof pred?.score === 'number' ? pred.score : null;
+                    const alertTotal = pred?.alert_stats?.total ?? 0;
+                    const predStatus = pred?.status || 'unknown';
+                    return {
+                        id: String(d.id ?? idx),
+                        driveIndex: idx,
+                        type: d.type || 'LTO-8 SAS',
+                        status: d.status === 'idle' ? 'Online' : d.status === 'busy' ? 'Online' : d.status === 'error' ? 'Error' : 'Offline',
+                        readiness: d.status || 'idle',
+                        activity: d.status === 'busy' ? 'Working' : 'Idle',
+                        speed: d.status === 'busy' ? 'Active I/O' : '0 MB/s',
+                        tape: d.current_tape || 'None',
+                        cleaningNeeded: Boolean(d.cleaning_needed),
+                        health: score,
+                        predStatus,
+                        alertTotal,
+                    };
+                }));
                 setError(null);
             } else {
                 setError(driveRes.error || 'Failed to sync with hardware controller');
@@ -121,19 +137,19 @@ export default function EquipmentPage() {
                 if (updated.success && updated.data) setSelectedTape(updated.data.tape);
             }
         } else {
-            alert('Failed to lock tape: ' + res.error);
+            showToast('Failed to lock tape: ' + res.error, 'error');
         }
     };
 
-    const handleUnmount = async (driveId: string) => {
-        // Find drive index
-        const idx = drives.findIndex(d => d.id === driveId);
-        if (idx === -1) return;
+    const handleUnmount = async (driveId: string | number) => {
+        const idx = drives.findIndex(d => String(d.id) === String(driveId));
+        const driveNum = idx !== -1 ? (drives[idx].driveIndex ?? idx) : Number(driveId);
+        if (Number.isNaN(driveNum)) return;
 
-        const res = await api.unloadTape(idx);
+        const res = await api.unloadTape(driveNum);
         if (res.success) {
-            // Update local state for immediate feedback
-            setDrives(prev => prev.map(d => d.id === driveId ? { ...d, tape: 'None', activity: 'Idle', status: 'Online' } : d));
+            setDrives(prev => prev.map((d, i) => (String(d.id) === String(driveId) || i === driveNum) ? { ...d, tape: 'None', activity: 'Idle', status: 'Online' } : d));
+            showToast(`Tape unloaded from Drive ${driveNum}`, 'success');
         } else {
             setError(res.error || 'Failed to unmount tape from drive');
         }
@@ -172,22 +188,16 @@ export default function EquipmentPage() {
                     <LibrarySelector />
                     <div className="flex gap-3">
                         <button
+                            type="button"
                             onClick={handleRescan}
                             disabled={scanning}
-                            className="flex items-center gap-2 bg-[#121214] border border-[#27272a] hover:border-[#3f3f46] text-[#71717a] hover:text-white px-4 py-2 rounded text-[10px] font-bold transition-all uppercase tracking-widest disabled:opacity-50"
+                            className="flex items-center gap-2 bg-primary hover:bg-green-400 text-black px-4 py-2 rounded text-[10px] font-bold transition-all shadow-[0_4px_12px_rgba(25,230,100,0.2)] uppercase tracking-widest disabled:opacity-50"
                         >
                             <span className={cn("material-symbols-outlined text-[18px]", scanning && "animate-spin")}>refresh</span>
                             {scanning ? 'Scanning...' : 'Re-Scan Bus'}
                         </button>
                         <button
-                            onClick={handleRescan}
-                            disabled={scanning}
-                            className="flex items-center gap-2 bg-primary hover:bg-green-400 text-black px-4 py-2 rounded text-[10px] font-bold transition-all shadow-[0_4px_12px_rgba(25,230,100,0.2)] uppercase tracking-widest disabled:opacity-50"
-                        >
-                            <span className="material-symbols-outlined text-[18px]">add</span>
-                            Connect Device
-                        </button>
-                        <button
+                            type="button"
                             onClick={() => setCalibrationOpen(true)}
                             className="flex items-center gap-2 bg-[#18181b] border border-[#27272a] hover:border-primary/50 text-[#a1a1aa] hover:text-white px-4 py-2 rounded text-[10px] font-bold transition-all uppercase tracking-widest"
                         >
@@ -240,24 +250,42 @@ export default function EquipmentPage() {
                                                     <h3 className="text-sm font-bold text-white uppercase tracking-tight font-mono">{drive.id}</h3>
                                                     <span className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest bg-black/40 px-1.5 py-0.5 rounded border border-[#27272a]">{drive.type}</span>
                                                 </div>
-                                                <div className="flex items-center gap-3 mt-2">
+                                                <div className="flex items-center gap-3 mt-2 flex-wrap">
                                                     <span className={cn(
-                                                        "text-[9px] font-bold uppercase tracking-widest flex items-center gap-1.5",
-                                                        drive.status === 'Online' ? "text-primary" : "text-[#71717a]"
+                                                        "text-[10px] font-bold uppercase tracking-widest flex items-center gap-1.5",
+                                                        drive.status === 'Online' ? "text-primary" : "text-[#a1a1aa]"
                                                     )}>
                                                         <div className={cn("size-1.5 rounded-full", drive.status === 'Online' ? "bg-primary animate-pulse" : "bg-destructive")}></div>
-                                                        {drive.status}
+                                                        {drive.status} ({drive.readiness || 'ready'})
                                                     </span>
                                                     <div className="size-1 rounded-full bg-[#27272a]"></div>
-                                                    <button
-                                                        onClick={() => drive.tape !== 'None' && handleInspectHealth(drive.tape)}
-                                                        className={cn(
-                                                            "text-[9px] font-bold uppercase tracking-widest hover:underline",
-                                                            drive.tape !== 'None' ? "text-primary cursor-pointer" : "text-[#71717a] cursor-default"
-                                                        )}
-                                                    >
-                                                        Health: {drive.health}%
-                                                    </button>
+                                                    {drive.tape !== 'None' ? (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleInspectHealth(drive.tape)}
+                                                            className="text-[10px] font-bold uppercase tracking-widest hover:underline text-primary cursor-pointer"
+                                                        >
+                                                            {drive.health !== null
+                                                                ? `30d Health: ${drive.health}% ${drive.predStatus || ''}${drive.alertTotal ? ` · ${drive.alertTotal} alerts` : ''}`
+                                                                : 'Inspect Mounted Tape'}
+                                                        </button>
+                                                    ) : (
+                                                        <span className={cn(
+                                                            "text-[10px] font-bold uppercase tracking-widest",
+                                                            drive.health === null ? "text-[#a1a1aa]" :
+                                                                drive.predStatus === 'healthy' ? "text-primary" :
+                                                                    drive.predStatus === 'degraded' ? "text-amber-300" : "text-destructive-text"
+                                                        )}>
+                                                            {drive.health !== null
+                                                                ? `30d Health: ${drive.health}% ${drive.predStatus || ''}${drive.alertTotal ? ` · ${drive.alertTotal} alerts` : ''}`
+                                                                : 'No Telemetry'}
+                                                        </span>
+                                                    )}
+                                                    {drive.cleaningNeeded && (
+                                                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9px] font-mono uppercase">
+                                                            Cleaning Req
+                                                        </span>
+                                                    )}
                                                 </div>
                                             </div>
                                         </div>
@@ -395,7 +423,7 @@ export default function EquipmentPage() {
                 onClose={() => setPanelOpen(false)}
                 onUnload={() => {
                     if (selectedTape?.drive_id !== undefined) {
-                        handleUnmount(`DRV-${String(selectedTape.drive_id).padStart(2, '0')}`);
+                        void handleUnmount(String(selectedTape.drive_id));
                     }
                 }}
                 onLock={(barcode) => setConfirmModal({ isOpen: true, driveId: null, tape: barcode, type: 'lock' })}

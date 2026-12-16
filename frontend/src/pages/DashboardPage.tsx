@@ -22,14 +22,18 @@ import { useDemoMode } from "@/lib/demoMode"
 import { ThroughputWidget } from "@/components/ThroughputWidget"
 import { ContextPanel } from "@/components/ContextPanel"
 import { useSocket } from "@/contexts/SocketProvider"
+import { useToast } from "@/contexts/ToastContext"
 import { StagingHealthWidget } from "@/components/StagingHealthWidget"
+import { formatJobTypeLabel, formatLocalTimestamp, formatStorageBytes, getDisplayTimeZone, isActiveJobStatus } from "@/lib/format"
+import { isCleaningTape, isPlaceholderTape } from "@/lib/media"
 
 
 interface DriveInfo {
-    id: string;
+    id: string | number;
     type: string;
     status: 'idle' | 'busy' | 'error' | 'offline' | 'reading' | 'writing';
     current_tape?: string;
+    cleaning_needed?: boolean;
 }
 
 interface SystemStats {
@@ -63,6 +67,7 @@ const getResourceIconColor = (percent: number, isLive = true): string => {
 
 export default function DashboardPage() {
     const navigate = useNavigate();
+    const { showToast } = useToast();
 
     const { isDemoMode, mockStats, mockDrives, mockJobs, mockTapes } = useDemoMode();
 
@@ -180,9 +185,9 @@ export default function DashboardPage() {
                     if (res.success) {
                         // Refresh dashboard data
                         const fetchRes = await api.getTapes();
-                        if (fetchRes.success && fetchRes.data) setTapes(fetchRes.data.tapes);
+                        if (fetchRes.success && fetchRes.data) setTapes((fetchRes.data.tapes || []).filter((t) => !isPlaceholderTape(t)));
                     } else {
-                        alert(`Move failed: ${res.error}`);
+                        showToast(`Move failed: ${res.error}`, 'error');
                     }
                 } catch (e) {
                     console.error('Failed to move tape:', e);
@@ -191,20 +196,22 @@ export default function DashboardPage() {
         });
     };
 
-    const fetchDashboardData = async () => {
+    const fetchDashboardData = async (silent = false) => {
         // In demo mode, use mock data and skip API calls
         if (isDemoMode) {
             setStats(mockStats as any);
             setDrives(mockDrives as any);
             setJobs(mockJobs);
             setTapes(mockTapes);
-            setActiveJob(mockJobs.find((j: Job) => j.status === 'running') || null);
+            setActiveJob(mockJobs.find((j: Job) => isActiveJobStatus(j.status)) || null);
             setLoading(false);
             setIsLive(true);
             return;
         }
 
-        setLoading(true);
+        if (!silent) {
+            setLoading(true);
+        }
         const newErrors: string[] = [];
         let telemetrySuccess = false;
         let currentTapes: Tape[] = [];
@@ -214,16 +221,16 @@ export default function DashboardPage() {
         const jobsRes = await api.getJobs(10);
         if (jobsRes.success && jobsRes.data) {
             setJobs(jobsRes.data.jobs);
-            setActiveJob(jobsRes.data.jobs.find(j => j.status === 'running') || null);
+            setActiveJob(jobsRes.data.jobs.find(j => isActiveJobStatus(j.status)) || null);
             telemetrySuccess = true;
         } else {
             newErrors.push('Failed to load jobs');
         }
 
-        // Fetch tapes
+        // Fetch tapes (exclude empty drive placeholders)
         const tapesRes = await api.getTapes();
         if (tapesRes.success && tapesRes.data) {
-            currentTapes = tapesRes.data.tapes;
+            currentTapes = (tapesRes.data.tapes || []).filter((t) => !isPlaceholderTape(t));
             setTapes(currentTapes);
             telemetrySuccess = true;
         } else {
@@ -237,14 +244,15 @@ export default function DashboardPage() {
                 id: d.id,
                 type: d.type,
                 status: d.status as any,
-                current_tape: d.current_tape
+                current_tape: d.current_tape,
+                cleaning_needed: Boolean(d.cleaning_needed),
             })));
             telemetrySuccess = true;
         } else {
             newErrors.push('Failed to load drive status');
         }
 
-        // Fetch predictive drive health (FS-02)
+        // Fetch predictive drive health (30-day TapeAlerts telemetry)
         const healthRes = await api.getPredictiveDriveHealth();
         if (healthRes.success && healthRes.data) {
             const rawHealth = (healthRes.data as any).data || healthRes.data || {};
@@ -254,7 +262,6 @@ export default function DashboardPage() {
         // Fetch system stats
         const statsRes = await api.getSystemStats();
         if (statsRes.success && statsRes.data) {
-            // Map API response to our UI structure
             const apiData = statsRes.data as any;
             const totalCap = apiData.total_capacity_bytes ?? 0;
             hasCapacity = totalCap > 0;
@@ -270,25 +277,22 @@ export default function DashboardPage() {
                 mailslot_enabled: apiData.mailslot_enabled ?? false
             });
 
-            // STRICT: Telemetry is only "Live" if we have reported capacity OR library inventory
             if (!hasCapacity && currentTapes.length === 0) {
                 telemetrySuccess = false;
             } else {
                 telemetrySuccess = true;
             }
         } else {
-            // Calculate basic stats from tapes if available
             if (tapesRes.success && tapesRes.data?.tapes) {
-                const tapesList = tapesRes.data.tapes;
-                const onlineTapes = tapesList.filter((t: any) => t.status !== 'offline').length;
+                const onlineTapes = currentTapes.filter((t: any) => t.status !== 'offline').length;
                 setStats({
                     cache_disk_percent: 0,
                     cpu_percent: 0,
                     ram_percent: 0,
-                    total_capacity_bytes: 0,
-                    used_capacity_bytes: 0,
+                    total_capacity_bytes: currentTapes.filter((t) => !isCleaningTape(t)).reduce((acc, t) => acc + (t.capacity_bytes || 0), 0),
+                    used_capacity_bytes: currentTapes.filter((t) => !isCleaningTape(t)).reduce((acc, t) => acc + (t.used_bytes || 0), 0),
                     tapes_online: onlineTapes,
-                    total_slots: tapesList.length,
+                    total_slots: currentTapes.length,
                     mailslot_enabled: isDemoMode
                 });
                 telemetrySuccess = onlineTapes > 0;
@@ -307,39 +311,28 @@ export default function DashboardPage() {
     const { socket } = useSocket();
 
     useEffect(() => {
-        fetchDashboardData();
-        // INTERVAL REMOVED: Polling replaced by WebSockets
+        void fetchDashboardData(false);
     }, [isDemoMode]);
 
     useEffect(() => {
         if (!socket) return;
 
         const handleUpdate = () => {
-            fetchDashboardData();
+            void fetchDashboardData(true);
         };
 
         socket.on('state_update', handleUpdate);
-        socket.on('job_status_change', handleUpdate);
         socket.on('job_update', handleUpdate);
         socket.on('job_progress', handleUpdate);
-        socket.on('tape_move_complete', handleUpdate);
 
         return () => {
             socket.off('state_update', handleUpdate);
-            socket.off('job_status_change', handleUpdate);
             socket.off('job_update', handleUpdate);
             socket.off('job_progress', handleUpdate);
-            socket.off('tape_move_complete', handleUpdate);
         };
     }, [socket]);
 
-    // Format byte values
-    const formatBytes = (bytes: number) => {
-        if (!bytes || bytes === 0) return "0 GB";
-        if (bytes >= 1024 * 1024 * 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024 * 1024 * 1024)).toFixed(1)} PB`;
-        if (bytes >= 1024 * 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(0)} TB`;
-        return `${(bytes / (1024 * 1024 * 1024)).toFixed(0)} GB`;
-    };
+    const formatBytes = (bytes: number) => formatStorageBytes(bytes);
 
     const getTapeAtSlot = (slotNum: number) => {
         return tapes.find(t => t.location_type !== 'drive' && t.slot_number === slotNum);
@@ -678,25 +671,38 @@ export default function DashboardPage() {
                                         </span>
                                     </div>
 
-                                    {/* Drive Health Score (FS-02) */}
+                                    {/* Predictive Drive Health & Readiness */}
                                     {(() => {
-                                        const healthEntry = driveHealth[drive.id] || driveHealth[String(drive.id)] || driveHealth[String(i)] || Object.values(driveHealth)[i];
-                                        if (!healthEntry) return null;
+                                        const healthEntry = driveHealth[String(drive.id)] || driveHealth[String(i)] || Object.values(driveHealth)[i];
+                                        const alertTotal = healthEntry?.alert_stats?.total ?? 0;
                                         return (
-                                            <div className="mb-3 px-2 py-1 bg-black/20 rounded flex items-center justify-between">
-                                                <div className="flex items-center gap-1.5">
-                                                    <span className={cn(
-                                                        "size-1.5 rounded-full",
-                                                        healthEntry.status === 'healthy' ? "bg-primary" :
-                                                            healthEntry.status === 'degraded' ? "bg-warning" : "bg-destructive"
-                                                    )}></span>
-                                                    <span className="text-[9px] font-bold text-white uppercase tracking-tighter">Health Score</span>
+                                            <div className="mb-3 px-2 py-1.5 bg-black/25 rounded flex flex-col gap-1">
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <div className="flex items-center gap-1.5">
+                                                        <span className={cn(
+                                                            "size-1.5 rounded-full",
+                                                            !healthEntry ? "bg-[#71717a]" :
+                                                                healthEntry.status === 'healthy' ? "bg-primary" :
+                                                                    healthEntry.status === 'degraded' ? "bg-amber-400" : "bg-destructive"
+                                                        )}></span>
+                                                        <span className="text-[9px] font-bold text-[#e4e4e7] uppercase tracking-tighter">30d Drive Health</span>
+                                                    </div>
+                                                    {healthEntry ? (
+                                                        <span className={cn(
+                                                            "font-mono text-[10px] font-bold",
+                                                            healthEntry.status === 'healthy' ? "text-primary" :
+                                                                healthEntry.status === 'degraded' ? "text-amber-300" : "text-destructive-text"
+                                                        )}>
+                                                            {healthEntry.score}% {healthEntry.status}
+                                                            {alertTotal > 0 ? ` · ${alertTotal} alerts` : ''}
+                                                        </span>
+                                                    ) : (
+                                                        <span className="font-mono text-[9px] text-[#a1a1aa]">No Telemetry</span>
+                                                    )}
                                                 </div>
-                                                <span className={cn(
-                                                    "font-mono text-[10px] font-black",
-                                                    healthEntry.status === 'healthy' ? "text-primary" :
-                                                        healthEntry.status === 'degraded' ? "text-warning" : "text-destructive"
-                                                )}>{healthEntry.score}%</span>
+                                                {drive.cleaning_needed && (
+                                                    <div className="text-[9px] font-mono text-amber-300 uppercase">Cleaning Requested</div>
+                                                )}
                                             </div>
                                         );
                                     })()}
@@ -712,34 +718,36 @@ export default function DashboardPage() {
                                         drive.status === 'busy' ? "bg-warning" : "bg-primary"
                                     )}></div>
 
-                                    {/* Manual Controls Overlay (visible on group hover) */}
-                                    <div className="absolute inset-x-0 bottom-0 bg-[#09090b]/95 border-t border-[#27272a] translate-y-full group-hover:translate-y-0 transition-transform flex items-center justify-around p-2 gap-2">
+                                    {/* Drive Manual Controls (accessible without hover requirement) */}
+                                    <div className="mt-2 pt-2 border-t border-[#27272a] flex items-center justify-around gap-2">
                                         <button
+                                            type="button"
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 setConfirmModal({
                                                     isOpen: true,
                                                     title: 'Unload Tape',
-                                                    message: `Unload tape from ${drive.id}? The tape will be moved back to its library slot.`,
+                                                    message: `Unload tape from Drive ${drive.id}? The tape will be moved back to its library slot.`,
                                                     variant: 'info',
                                                     onConfirm: async () => {
                                                         const res = await api.unloadTape(i);
                                                         if (!res.success) {
-                                                            alert(res.error || 'Failed to unload tape');
+                                                            showToast(res.error || 'Failed to unload tape', 'error');
                                                         } else {
-                                                            await fetchDashboardData();
+                                                            await fetchDashboardData(true);
                                                         }
                                                     }
                                                 });
                                             }}
                                             disabled={drive.status === 'busy' || !drive.current_tape}
-                                            className="flex-1 py-1.5 bg-[#27272a] hover:bg-[#3f3f46] text-[#71717a] hover:text-white rounded text-[8px] font-bold uppercase tracking-wider flex items-center justify-center gap-1 disabled:opacity-30 disabled:cursor-not-allowed"
+                                            className="flex-1 py-1.5 bg-[#27272a] hover:bg-[#3f3f46] text-[#d4d4d8] hover:text-white rounded text-[9px] font-bold uppercase tracking-wider flex items-center justify-center gap-1 disabled:opacity-30 disabled:cursor-not-allowed"
                                             title="Unload Tape to Slot"
                                         >
                                             <span className="material-symbols-outlined text-[14px]">eject</span>
                                             Unload
                                         </button>
                                         <button
+                                            type="button"
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 setEraseModal({
@@ -752,7 +760,7 @@ export default function DashboardPage() {
                                                 });
                                             }}
                                             disabled={drive.status === 'busy' || !drive.current_tape}
-                                            className="flex-1 py-1.5 bg-destructive/10 hover:bg-destructive border border-destructive/20 text-destructive hover:text-white rounded text-[8px] font-bold uppercase tracking-wider flex items-center justify-center gap-1 disabled:opacity-30 disabled:cursor-not-allowed"
+                                            className="flex-1 py-1.5 bg-destructive/15 hover:bg-destructive border border-destructive/30 text-destructive-text hover:text-white rounded text-[9px] font-bold uppercase tracking-wider flex items-center justify-center gap-1 disabled:opacity-30 disabled:cursor-not-allowed"
                                             title="Erase/Format Tape"
                                         >
                                             <span className="material-symbols-outlined text-[14px]">format_underlined</span>
@@ -805,19 +813,22 @@ export default function DashboardPage() {
                                     <th className="px-4 py-3 border-b border-[#27272a]">Type</th>
                                     <th className="px-4 py-3 border-b border-[#27272a]">Status</th>
                                     <th className="px-4 py-3 border-b border-[#27272a]">Progress</th>
-                                    <th className="px-4 py-3 border-b border-[#27272a] text-right">Time</th>
+                                    <th className="px-4 py-3 border-b border-[#27272a] text-right">Time ({getDisplayTimeZone()})</th>
                                 </tr>
                             </thead>
                             <tbody className="text-[11px] divide-y divide-[#27272a] font-medium tracking-wide">
-                                {jobs.slice(0, 5).map((job) => (
+                                {jobs.slice(0, 5).map((job) => {
+                                    const typeLabel = formatJobTypeLabel(job.job_type || job.type);
+                                    const normType = String(job.job_type || job.type || '').toLowerCase();
+                                    return (
                                     <tr key={job.id} className="group hover:bg-white/5 transition-colors">
                                         <td className="px-4 py-3 font-mono text-white group-hover:text-primary transition-colors">JOB-{job.id}</td>
                                         <td className="px-4 py-3">
                                             <div className="flex items-center gap-2">
                                                 <span className="material-symbols-outlined text-muted-foreground text-[14px]">
-                                                    {job.type === 'backup' ? 'cloud_upload' : job.type === 'verify' ? 'verified' : 'restore'}
+                                                    {normType === 'backup' || normType === 'archive' ? 'cloud_upload' : normType === 'verify' || normType === 'verification' ? 'verified' : 'restore'}
                                                 </span>
-                                                <span className="uppercase text-[10px] font-bold tracking-wider">{job.type}</span>
+                                                <span className="uppercase text-[10px] font-bold tracking-wider">{typeLabel}</span>
                                             </div>
                                         </td>
                                         <td className="px-4 py-3">
@@ -825,8 +836,8 @@ export default function DashboardPage() {
                                                 "inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider border relative overflow-hidden transition-all",
                                                 job.status === 'completed' ? "bg-primary/10 text-primary border-primary/20" :
                                                     job.status === 'running' ? "bg-primary/5 text-primary border-primary/50 shadow-[0_0_10px_rgba(25,230,100,0.2)] animate-pulse" :
-                                                        job.status === 'failed' ? "bg-destructive/10 text-destructive border-destructive/20" :
-                                                            job.status === 'queued_waiting_media' || job.status === 'waiting_for_drive' ? "bg-warning/10 text-warning border-warning/30" :
+                                                        (job.status === 'failed' || job.status === 'error') ? "bg-destructive/15 text-destructive-text border-destructive/30" :
+                                                            job.status === 'warning' || job.status === 'queued_waiting_media' || job.status === 'waiting_for_drive' ? "bg-amber-500/15 text-amber-300 border-amber-500/30" :
                                                                 job.status === 'queued' ? "bg-primary/5 text-primary/70 border-primary/20" :
                                                                     "bg-muted/10 text-muted-foreground border-muted/20"
                                             )}>
@@ -838,8 +849,8 @@ export default function DashboardPage() {
                                                         backgroundColor:
                                                             job.status === 'completed' ? 'var(--color-primary)' :
                                                                 job.status === 'running' ? 'var(--color-primary)' :
-                                                                    job.status === 'failed' ? 'var(--color-destructive)' :
-                                                                        job.status === 'queued_waiting_media' || job.status === 'waiting_for_drive' ? 'var(--color-warning)' :
+                                                                    (job.status === 'failed' || job.status === 'error') ? 'var(--color-destructive)' :
+                                                                        job.status === 'warning' || job.status === 'queued_waiting_media' || job.status === 'waiting_for_drive' ? 'var(--color-warning)' :
                                                                             'var(--color-muted-foreground)'
                                                     }}
                                                 ></span>
@@ -848,10 +859,11 @@ export default function DashboardPage() {
                                         </td>
                                         <td className="px-4 py-3 font-mono text-muted-foreground">{job.progress}%</td>
                                         <td className="px-4 py-3 text-right text-muted-foreground font-mono">
-                                            {new Date(job.created_at).toLocaleTimeString()}
+                                            {formatLocalTimestamp(job.created_at)}
                                         </td>
                                     </tr>
-                                ))}
+                                    );
+                                })}
                             </tbody>
                         </table>
                     )}

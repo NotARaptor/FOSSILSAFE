@@ -106,8 +106,16 @@ class JobService:
                 
         return jobs
 
-    def get_jobs(self, limit: int = 100, offset: int = 0) -> List[Dict]:
-        return self._enrich_jobs(self.db.get_all_jobs(limit=limit))
+    def get_jobs(self, limit: int = 100, offset: int = 0, status_group: Optional[str] = None) -> List[Dict]:
+        return self._enrich_jobs(self.db.get_all_jobs(limit=limit, offset=offset, status_group=status_group))
+
+    def get_job_counts(self) -> Dict[str, int]:
+        if hasattr(self.db, 'get_job_counts'):
+            return self.db.get_job_counts()
+        all_jobs = self.db.get_all_jobs(limit=10000)
+        active_set = {'pending', 'running', 'queued', 'paused', 'waiting_for_drive', 'queued_waiting_media', 'cancelling', 'initializing', 'verifying'}
+        active = sum(1 for j in all_jobs if str(j.get('status') or '').lower() in active_set)
+        return {'active': active, 'history': len(all_jobs) - active, 'all': len(all_jobs)}
 
     def get_job(self, job_id: int) -> Optional[Dict]:
         job = self.db.get_job(job_id)

@@ -3578,7 +3578,18 @@ def get_drive_health():
         active_jobs = db.get_active_jobs() if db else []
         hardware_locked = any(j.get('job_type') in ('tape_wipe', 'tape_format') for j in active_jobs)
         if hardware_locked:
-            return jsonify({'success': True, 'health': {'status': 'busy', 'message': 'Operation in progress'}})
+            if drive_id is not None:
+                return jsonify({'success': True, 'health': {'status': 'busy', 'message': 'Operation in progress'}})
+            drive_count = len(getattr(tape_controller, 'drive_devices', [0])) if tape_controller else 1
+            busy_drives = [{
+                'id': i,
+                'type': 'LTO',
+                'status': 'busy',
+                'current_tape': None,
+                'cleaning_needed': False,
+                'health': {'status': 'busy', 'message': 'Operation in progress'},
+            } for i in range(drive_count)]
+            return jsonify({'success': True, 'data': {'drives': busy_drives}, 'drives': busy_drives})
         
         from backend.drive_maintenance import DriveMaintenanceManager
         settings = db.get_settings()
@@ -3661,7 +3672,8 @@ def trigger_drive_cleaning():
     """Trigger drive cleaning operation."""
     try:
         payload = request.get_json(silent=True) or {}
-        drive = int(payload.get('drive', 0))
+        raw_drive = payload.get('drive_id') if payload.get('drive_id') is not None else payload.get('drive', 0)
+        drive = int(raw_drive)
         force = payload.get('force', False)
         
         from backend.drive_reservations import drive_reservations

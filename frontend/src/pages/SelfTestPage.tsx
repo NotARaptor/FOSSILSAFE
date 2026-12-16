@@ -19,6 +19,8 @@ import {
     HardDrive
 } from "lucide-react"
 import { cn } from "@/lib/utils"
+import HealthChecksList from "@/components/diagnostics/HealthChecksList"
+import { useToast } from "@/contexts/ToastContext"
 
 import { useSocket } from "@/contexts/SocketProvider"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
@@ -36,6 +38,7 @@ interface DiagnosticReport {
 
 export default function SelfTestPage() {
     const { socket } = useSocket();
+    const { showToast } = useToast();
     const [reports, setReports] = useState<DiagnosticReport[]>([]);
     const [lastResult, setLastResult] = useState<any>(null);
     const [loading, setLoading] = useState(true);
@@ -102,10 +105,11 @@ export default function SelfTestPage() {
             const res = await api.runDiagnostics();
             if (!res.success) {
                 setRunning(false);
-                alert("Failed to start self-test: " + res.error);
+                showToast("Failed to start self-test: " + (res.error || 'Unknown error'), 'error');
             }
         } catch (err) {
             setRunning(false);
+            showToast("Failed to run self-test", 'error');
             console.error("Failed to run self-test", err);
         }
     };
@@ -196,23 +200,8 @@ export default function SelfTestPage() {
                                 </span>
                             )}
                         </div>
-                        <div className="p-4 flex flex-col gap-3">
-                            {lastResult?.checks?.map((check: any, idx: number) => (
-                                <div key={idx} className="flex items-center justify-between p-2 rounded bg-black/40 border border-[#27272a] group hover:border-white/10 transition-colors">
-                                    <div className="flex items-center gap-2">
-                                        {getStatusIcon(check.status)}
-                                        <div className="flex flex-col">
-                                            <span className="text-[10px] font-bold text-white uppercase tracking-wider">{check.name}</span>
-                                            <span className="text-[9px] text-[#71717a] font-medium">{check.message}</span>
-                                        </div>
-                                    </div>
-                                    {check.status === 'warning' && <AlertTriangle className="size-3 text-warning" />}
-                                </div>
-                            )) || (
-                                    <div className="text-center py-6">
-                                        <span className="text-[10px] text-muted-foreground uppercase font-bold tracking-widest">No recent health data</span>
-                                    </div>
-                                )}
+                        <div className="p-4">
+                            <HealthChecksList healthData={lastResult} emptyMessage="No recent health data" />
                         </div>
                     </div>
 

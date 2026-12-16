@@ -1,6 +1,8 @@
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { Tape, api } from "@/lib/api";
+import { formatLocalTimestamp, formatStorageBytes } from "@/lib/format";
+import { isCleaningTape } from "@/lib/media";
 import { cn } from "@/lib/utils";
 import { useDemoMode } from "@/lib/demoMode";
 
@@ -49,13 +51,9 @@ export function ContextPanel({
     const [eraseConfirm, setEraseConfirm] = useState('');
     const [erasing, setErasing] = useState(false);
 
-    // Format byte values
     const formatBytes = (bytes: number | undefined) => {
         if (bytes === undefined || bytes === null) return "Unknown";
-        if (bytes === 0) return "0 GB";
-        if (bytes >= 1024 * 1024 * 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024 * 1024 * 1024)).toFixed(1)} PB`;
-        if (bytes >= 1024 * 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(1)} TB`;
-        return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+        return formatStorageBytes(bytes);
     };
 
     // Fetch manifest when tape changes
@@ -191,9 +189,9 @@ export function ContextPanel({
                     </div>
                     <div className="flex justify-between items-end mb-4 relative z-10">
                         <div className="text-[10px] text-[#e4e4e7] font-bold uppercase tracking-wider">
-                            {(tape as any).is_cleaning_tape || (tape as any).is_cleaning || tape.barcode?.startsWith('CLN') ? 'Cleaning Medium' : (tape.alias || 'No Alias')}
+                            {isCleaningTape(tape) ? 'Cleaning Medium' : (tape.alias || 'No Alias')}
                         </div>
-                        {tape.worm_lock && (
+                        {Boolean(tape.worm_lock) && (
                             <div className="flex items-center gap-1.5 px-2 py-0.5 bg-primary/10 border border-primary/20 rounded text-primary text-[8px] font-bold uppercase tracking-widest animate-pulse">
                                 <span className="material-symbols-outlined text-[10px]">lock</span>
                                 WORM LOCKED
@@ -259,18 +257,49 @@ export function ContextPanel({
 
                 {/* Metadata Grid */}
                 <div className="grid grid-cols-2 gap-3 mb-6">
-                    {[
+                    {isCleaningTape(tape) ? [
+                        {
+                            label: 'Media Class',
+                            value: 'CLEANING',
+                            sub: 'Drive Maintenance',
+                            color: 'text-amber-300'
+                        },
+                        {
+                            label: 'Remaining Uses',
+                            value: `${(tape as any).cleaning_remaining_uses ?? (tape as any).cleaning_lives ?? '--'}`,
+                            sub: 'Cycles Remaining',
+                            color: 'text-primary'
+                        },
+                        {
+                            label: 'Load History',
+                            value: (tape.mount_count || 0) + ' Cycles',
+                            sub: 'Lifetime',
+                            color: 'text-white'
+                        },
+                        {
+                            label: 'Data Capacity',
+                            value: 'N/A',
+                            sub: 'Non-Data Cartridge',
+                            color: 'text-[#a1a1aa]'
+                        },
+                    ].map((m, i) => (
+                        <div key={i} className="rounded border border-[#27272a] bg-[#18181b]/50 p-3">
+                            <div className="text-[9px] text-[#a1a1aa] uppercase font-mono font-bold tracking-widest mb-1">{m.label}</div>
+                            <div className={cn("text-lg font-bold font-mono tracking-tighter", m.color)}>{m.value}</div>
+                            <div className="text-[9px] text-[#a1a1aa] font-bold uppercase tracking-wider mt-1">{m.sub}</div>
+                        </div>
+                    )) : [
                         {
                             label: 'Trust Status',
-                            value: (tape as any).is_cleaning_tape || (tape as any).is_cleaning || tape.barcode?.startsWith('CLN') ? 'N/A' : (tape.trust_status || (tape as any).trust || 'Unknown').toUpperCase(),
+                            value: (tape.trust_status || (tape as any).trust || 'Unknown').toUpperCase(),
                             sub: 'Verification Level',
-                            color: ((tape as any).is_cleaning_tape || (tape as any).is_cleaning || tape.barcode?.startsWith('CLN')) ? 'text-[#71717a]' : (((tape as any).trust_status || (tape as any).trust) === 'trusted' ? 'text-primary' : ((tape as any).trust_status || (tape as any).trust) === 'untrusted' ? 'text-destructive' : 'text-white')
+                            color: ((tape as any).trust_status || (tape as any).trust) === 'trusted' ? 'text-primary' : ((tape as any).trust_status || (tape as any).trust) === 'untrusted' ? 'text-destructive-text' : 'text-white'
                         },
                         {
                             label: 'Total Capacity',
-                            value: (tape as any).is_cleaning_tape || (tape as any).is_cleaning || tape.barcode?.startsWith('CLN') ? 'N/A' : formatBytes(tape.capacity_bytes),
+                            value: formatBytes(tape.capacity_bytes),
                             sub: 'Tape Capacity',
-                            color: (tape as any).is_cleaning_tape || (tape as any).is_cleaning || tape.barcode?.startsWith('CLN') ? 'text-[#71717a]' : 'text-white'
+                            color: 'text-white'
                         },
                         {
                             label: 'Load History',
@@ -280,15 +309,15 @@ export function ContextPanel({
                         },
                         {
                             label: 'Used Data',
-                            value: (tape as any).is_cleaning_tape || (tape as any).is_cleaning || tape.barcode?.startsWith('CLN') ? 'N/A' : formatBytes(tape.used_bytes),
+                            value: formatBytes(tape.used_bytes),
                             sub: 'Occupied Stream',
-                            color: (tape as any).is_cleaning_tape || (tape as any).is_cleaning || tape.barcode?.startsWith('CLN') ? 'text-[#71717a]' : 'text-primary'
+                            color: 'text-primary'
                         },
                     ].map((m, i) => (
                         <div key={i} className="rounded border border-[#27272a] bg-[#18181b]/50 p-3">
-                            <div className="text-[9px] text-[#71717a] uppercase font-mono font-bold tracking-widest mb-1">{m.label}</div>
+                            <div className="text-[9px] text-[#a1a1aa] uppercase font-mono font-bold tracking-widest mb-1">{m.label}</div>
                             <div className={cn("text-lg font-bold font-mono tracking-tighter", m.color)}>{m.value}</div>
-                            <div className="text-[9px] text-[#71717a] font-bold uppercase tracking-wider mt-1">{m.sub}</div>
+                            <div className="text-[9px] text-[#a1a1aa] font-bold uppercase tracking-wider mt-1">{m.sub}</div>
                         </div>
                     ))}
                 </div>
@@ -401,8 +430,8 @@ export function ContextPanel({
                                                 <div className="flex-1">
                                                     <div className="flex justify-between items-start">
                                                         <div className="text-[10px] font-bold text-white uppercase tracking-tight">{alert.alert_name}</div>
-                                                        <div className="text-[8px] font-mono text-[#71717a]">
-                                                            {new Date(alert.created_at).toLocaleDateString([], { month: 'short', day: 'numeric' })}
+                                                        <div className="text-[9px] font-mono text-[#a1a1aa]">
+                                                            {formatLocalTimestamp(alert.created_at)}
                                                         </div>
                                                     </div>
                                                     <div className="text-[9px] text-[#71717a] leading-relaxed mt-1">{alert.message}</div>
@@ -420,7 +449,8 @@ export function ContextPanel({
                 <div className="mt-8 flex flex-col gap-3">
                     {showViewAction && (
                         <button
-                            onClick={() => navigate('/tapes')}
+                            type="button"
+                            onClick={() => navigate(`/tapes?barcode=${encodeURIComponent(tape.barcode)}`)}
                             className="w-full py-3 bg-[#27272a] hover:bg-[#3f3f46] text-white text-[10px] font-bold uppercase tracking-wider rounded transition-all flex items-center justify-center gap-2"
                         >
                             <span className="material-symbols-outlined text-sm">visibility</span>

@@ -2,6 +2,7 @@
 import logging
 from typing import Dict, List
 from backend.database import Database
+from backend.utils.datetime import now_utc_iso
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,8 @@ class HealthService:
                 'score': round(final_score, 1),
                 'status': status,
                 'alert_stats': stats,
-                'period_days': days
+                'period_days': days,
+                'updated_at': now_utc_iso(),
             }
             
         except Exception as e:
@@ -63,7 +65,9 @@ class HealthService:
                 'drive_id': drive_id,
                 'score': 0,
                 'status': 'unknown',
-                'error': str(e)
+                'period_days': days,
+                'updated_at': now_utc_iso(),
+                'error': str(e),
             }
 
     def get_all_drives_health(self, drive_ids: List[str]) -> List[Dict]:

@@ -9,6 +9,7 @@ import CatalogExportModal from "@/components/maintenance/CatalogExportModal"
 import AddSourceModal from "@/components/AddSourceModal"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import DiagnosticsHistory from "@/components/DiagnosticsHistory"
+import HealthChecksList from "@/components/diagnostics/HealthChecksList"
 import { Loader2 } from "lucide-react"
 import WebhooksPanel from "@/components/WebhooksPanel"
 
@@ -1388,33 +1389,15 @@ export default function SettingsPage() {
                                 </div>
 
                                 {diagLoading && !diagnosticsHealth ? (
-                                    <div className="py-12 flex flex-col items-center justify-center text-[#3f3f46]">
+                                    <div className="py-12 flex flex-col items-center justify-center text-[#a1a1aa]">
                                         <div className="w-8 h-8 border-2 border-primary/20 border-t-primary rounded-full animate-spin mb-4"></div>
                                         <span className="text-[10px] font-bold uppercase tracking-widest">Polling Health Data...</span>
                                     </div>
                                 ) : (
-                                    <div className="space-y-4">
-                                        {diagnosticsHealth?.checks ? (
-                                            Object.entries(diagnosticsHealth.checks).map(([key, check]: [string, any]) => (
-                                                <div key={key} className="flex items-center justify-between p-3 bg-[#18181b] border border-[#27272a] rounded">
-                                                    <div className="flex items-center gap-3">
-                                                        <div className={cn(
-                                                            "size-2 rounded-full",
-                                                            check.status === 'ok' || check.status === 'healthy' ? "bg-primary shadow-[0_0_8px_rgba(25,230,100,0.5)]" :
-                                                                check.status === 'warning' ? "bg-warning shadow-[0_0_8px_rgba(234,179,8,0.5)]" :
-                                                                    "bg-destructive shadow-[0_0_8px_rgba(239,68,68,0.5)]"
-                                                        )}></div>
-                                                        <span className="text-[10px] font-bold text-white uppercase tracking-wider">{key.replace(/_/g, ' ')}</span>
-                                                    </div>
-                                                    <span className="text-[9px] font-mono text-[#71717a]">{check.message || check.status}</span>
-                                                </div>
-                                            ))
-                                        ) : (
-                                            <div className="py-8 text-center text-[#3f3f46] text-[10px] items-center italic">
-                                                No health check data available. Run diagnostics to populate.
-                                            </div>
-                                        )}
-                                    </div>
+                                    <HealthChecksList
+                                        healthData={diagnosticsHealth}
+                                        emptyMessage="No health check data available. Run diagnostics to populate."
+                                    />
                                 )}
                             </div>
 
