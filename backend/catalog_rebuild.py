@@ -42,7 +42,7 @@ class CatalogRebuildEngine:
         owner_id = f"catalog_scan:{tape_barcode}"
         existing_res = drive_reservations.get_reservation(0)
         acquired_here = False
-        if not (existing_res and existing_res.get('owner_type') == 'recovery_rebuild'):
+        if not (existing_res and existing_res.get('owner_type') in ('recovery_rebuild', 'recovery_scan')):
             acquired_here, busy_reason = drive_reservations.acquire(0, "catalog_scan", owner_id, detail=tape_barcode)
             if not acquired_here:
                 logger.warning(f"Skipping catalog scan for {tape_barcode}: {busy_reason}")

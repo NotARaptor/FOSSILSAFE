@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react"
 import { cn } from "@/lib/utils"
 import { api, BackupSet, Snapshot, GraphData } from "@/lib/api"
+import { formatLocalTimestamp, formatStorageBytes } from "@/lib/format"
 import { ErrorState } from "@/components/ui/ErrorState"
 import { EmptyState } from "@/components/ui/EmptyState"
 import { Database, Clock, ChevronRight, Share2, Info } from "lucide-react"
@@ -103,16 +104,16 @@ export default function BackupSetsPage() {
                                             : "bg-[#121214] border-[#27272a] text-[#71717a] hover:border-[#3f3f46] hover:text-white"
                                     )}
                                 >
-                                    <div className="flex flex-col gap-1">
-                                        <div className="flex items-center gap-2">
-                                            <Database className="size-3.5" />
-                                            <span className="text-xs font-bold uppercase tracking-tight">{set.id}</span>
+                                    <div className="flex flex-col gap-1 min-w-0 flex-1">
+                                        <div className="flex items-center gap-2 min-w-0">
+                                            <Database className="size-3.5 shrink-0" />
+                                            <span className="text-xs font-bold uppercase tracking-tight truncate">{set.id}</span>
                                         </div>
-                                        <span className="text-[9px] font-mono opacity-60">
-                                            {set.sources.length} Sources
+                                        <span className="text-[10px] font-mono text-[#a1a1aa]">
+                                            {set.sources.length} Source{set.sources.length === 1 ? '' : 's'}
                                         </span>
                                     </div>
-                                    <ChevronRight className={cn("size-4 opacity-0 group-hover:opacity-100 transition-opacity", selectedSet?.id === set.id && "opacity-100")} />
+                                    <ChevronRight className={cn("size-4 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity", selectedSet?.id === set.id && "opacity-100")} />
                                 </button>
                             ))}
                         </div>
@@ -124,22 +125,22 @@ export default function BackupSetsPage() {
                             <div className="bg-[#121214] border border-[#27272a] rounded overflow-hidden flex flex-col flex-1">
                                 {/* Header / Tabs */}
                                 <div className="p-6 border-b border-[#27272a] bg-black/20 flex flex-col md:flex-row md:items-center justify-between gap-4">
-                                    <div>
-                                        <h2 className="text-lg font-bold text-white uppercase tracking-tight">{selectedSet.id}</h2>
-                                        <div className="flex items-center gap-4 mt-2">
-                                            <div className="flex items-center gap-1.5 text-[10px] text-[#71717a] font-mono uppercase">
+                                    <div className="min-w-0 flex-1">
+                                        <h2 className="text-lg font-bold text-white uppercase tracking-tight truncate" title={selectedSet.id}>{selectedSet.id}</h2>
+                                        <div className="flex items-center gap-4 mt-2 flex-wrap">
+                                            <div className="flex items-center gap-1.5 text-[10px] text-[#a1a1aa] font-mono uppercase">
                                                 <Share2 className="size-3" />
                                                 <span>Topology Graph</span>
                                             </div>
                                             <div className="size-1 rounded-full bg-[#27272a]"></div>
-                                            <div className="flex items-center gap-1.5 text-[10px] text-[#71717a] font-mono uppercase">
+                                            <div className="flex items-center gap-1.5 text-[10px] text-[#a1a1aa] font-mono uppercase">
                                                 <Clock className="size-3" />
-                                                <span>{snapshots.length} Snapshots</span>
+                                                <span>{snapshots.length} Snapshot{snapshots.length === 1 ? '' : 's'}</span>
                                             </div>
                                         </div>
                                     </div>
 
-                                    <div className="flex bg-black/60 p-1 rounded-lg border border-[#27272a]">
+                                    <div className="flex bg-black/60 p-1 rounded-lg border border-[#27272a] shrink-0">
                                         <button
                                             onClick={() => setActiveTab('topology')}
                                             className={cn(
@@ -177,21 +178,26 @@ export default function BackupSetsPage() {
                                         )
                                     ) : (
                                         <div className="p-6 space-y-4 max-h-full overflow-y-auto custom-scrollbar">
-                                            {snapshots.map(snap => (
-                                                <div key={snap.id} className="bg-black/40 border border-[#27272a] rounded p-4 flex items-center justify-between group hover:border-primary/20 transition-all">
-                                                    <div className="flex items-center gap-6">
+                                            {snapshots.length === 0 ? (
+                                                <EmptyState
+                                                    title="No Snapshots Recorded"
+                                                    message="This logical backup set does not have any completed snapshots yet."
+                                                />
+                                            ) : snapshots.map(snap => (
+                                                <div key={snap.id} className="bg-black/40 border border-[#27272a] rounded p-4 flex items-center justify-between gap-4 flex-wrap group hover:border-primary/20 transition-all">
+                                                    <div className="flex items-center gap-6 flex-wrap">
                                                         <div className="flex flex-col">
-                                                            <span className="text-[10px] font-bold text-white uppercase tracking-tight">Snapshot_{snap.id}</span>
-                                                            <span className="text-[10px] font-mono text-[#71717a]">{snap.created_at}</span>
+                                                            <span className="text-xs font-bold text-white uppercase tracking-tight">Snapshot #{snap.id}</span>
+                                                            <span className="text-[10px] font-mono text-[#a1a1aa]">{formatLocalTimestamp(snap.created_at)}</span>
                                                         </div>
                                                         <div className="h-8 w-px bg-[#27272a]"></div>
                                                         <div className="flex flex-col">
-                                                            <span className="text-[10px] font-bold text-[#71717a] uppercase tracking-widest">Size</span>
-                                                            <span className="text-xs font-mono text-white">{(snap.total_bytes / (1024 ** 3)).toFixed(2)} GB</span>
+                                                            <span className="text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">Size</span>
+                                                            <span className="text-xs font-mono text-white">{formatStorageBytes(snap.total_bytes)}</span>
                                                         </div>
                                                         <div className="flex flex-col">
-                                                            <span className="text-[10px] font-bold text-[#71717a] uppercase tracking-widest">Files</span>
-                                                            <span className="text-xs font-mono text-white">{snap.total_files.toLocaleString()}</span>
+                                                            <span className="text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">Files</span>
+                                                            <span className="text-xs font-mono text-white">{(snap.total_files ?? 0).toLocaleString()}</span>
                                                         </div>
                                                     </div>
                                                     <div className="flex items-center gap-3">

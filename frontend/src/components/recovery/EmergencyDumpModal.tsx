@@ -1,190 +1,263 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { api } from "@/lib/api"
 import { useDemoMode } from "@/lib/demoMode"
+import { isEligibleDataTape } from "@/lib/media"
 
 interface EmergencyDumpModalProps {
     isOpen: boolean
     onClose: () => void
-    tapes: Array<{ barcode: string; status: string }>
+    tapes: Array<{ barcode: string; alias?: string; status: string; is_cleaning_tape?: boolean; is_placeholder?: boolean }>
 }
 
 export default function EmergencyDumpModal({ isOpen, onClose, tapes }: EmergencyDumpModalProps) {
     const { isDemoMode } = useDemoMode()
-    const [step, setStep] = useState<'select' | 'confirm' | 'progress' | 'complete'>('select')
+    const [step, setStep] = useState<'select' | 'confirm' | 'progress' | 'complete' | 'error'>('select')
     const [selectedBarcode, setSelectedBarcode] = useState('')
-    const [destinationPath, setDestinationPath] = useState('/tmp/recovery_dump')
+    const [destinationPath, setDestinationPath] = useState('/var/lib/fossilsafe/restore/emergency_dump')
     const [progress, setProgress] = useState(0)
     const [logs, setLogs] = useState<string[]>([])
-    const [loading, setLoading] = useState(false); // Assuming setLoading and setError are needed for handleDump
-    const [error, setError] = useState<string | null>(null); // Assuming setLoading and setError are needed for handleDump
+    const [loading, setLoading] = useState(false)
+    const [error, setError] = useState<string | null>(null)
+    const [jobId, setJobId] = useState<number | null>(null)
+    const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
-    // Reset state on open
+    const eligibleTapes = tapes.filter((t) => isEligibleDataTape(t, 'write'))
+
+    const stopPolling = () => {
+        if (pollTimerRef.current) {
+            clearInterval(pollTimerRef.current)
+            pollTimerRef.current = null
+        }
+    }
+
     useEffect(() => {
         if (isOpen) {
+            stopPolling()
             setStep('select')
             setProgress(0)
             setLogs([])
             setSelectedBarcode('')
+            setError(null)
+            setJobId(null)
+            setLoading(false)
+        } else {
+            stopPolling()
         }
+        return () => stopPolling()
     }, [isOpen])
 
+    const handleClose = () => {
+        if (loading || step === 'progress') return
+        stopPolling()
+        onClose()
+    }
+
     const handleDump = () => {
-        if (!selectedBarcode || !destinationPath) return;
-        setError(null);
-        setStep('confirm');
-    };
+        if (!selectedBarcode || !destinationPath.trim()) return
+        setError(null)
+        setStep('confirm')
+    }
+
+    const startJobPolling = (id: number) => {
+        stopPolling()
+        const pollOnce = async () => {
+            try {
+                const jobRes = await api.getJob(id)
+                const logLines = jobRes.data?.logs
+                if (Array.isArray(logLines) && logLines.length > 0) {
+                    setLogs(logLines)
+                }
+                const job = jobRes.data?.job
+                if (jobRes.success && job) {
+                    const status = (job.status || '').toLowerCase()
+                    if (typeof job.progress === 'number') {
+                        setProgress(job.progress)
+                    }
+                    if (status === 'completed' || status === 'success' || status === 'warning') {
+                        stopPolling()
+                        setProgress(100)
+                        setLoading(false)
+                        setStep('complete')
+                    } else if (status === 'failed' || status === 'error' || status === 'cancelled' || status === 'aborted') {
+                        stopPolling()
+                        setLoading(false)
+                        setError(job.error_message || job.error || `Emergency dump job ${id} ended with status '${status}'`)
+                        setStep('error')
+                    }
+                }
+            } catch (err) {
+                stopPolling()
+                setLoading(false)
+                setError(err instanceof Error ? err.message : 'Lost connection while monitoring dump job')
+                setStep('error')
+            }
+        }
+
+        void pollOnce()
+        pollTimerRef.current = setInterval(() => {
+            void pollOnce()
+        }, 1000)
+    }
 
     const handleStartDump = async () => {
         setLoading(true)
+        setError(null)
         setStep('progress')
-        setLogs(prev => [...prev, `[INIT] Starting emergency dump for tape ${selectedBarcode}...`])
+        setProgress(5)
+        setLogs([`[INIT] Submitting emergency dump for tape ${selectedBarcode} -> ${destinationPath.trim()}...`])
 
         if (isDemoMode) {
-            try {
-                // Simulation
-                const steps = [
-                    "Mounting tape drive...",
-                    "Rewinding tape...",
-                    "Bypassing LTFS catalog...",
-                    "Block read started (raw mode)...",
-                    "Extracting file: /contracts/2023/may_final.pdf",
-                    "Extracting file: /videos/render_v2.mov",
-                    "Extracting file: /db_dumps/april.sql",
-                    "Verifying block checksums...",
-                    "Dump complete."
-                ]
-
-                for (let i = 0; i < steps.length; i++) {
-                    await new Promise(r => setTimeout(r, 800))
-                    setLogs(prev => [...prev, `[INFO] ${steps[i]}`])
-                    setProgress(((i + 1) / steps.length) * 100)
-                }
-
-                await new Promise(r => setTimeout(r, 500))
-                setStep('complete')
-            } finally {
-                setLoading(false)
+            const steps = [
+                'Mounting tape drive...',
+                'Rewinding tape...',
+                'Reading sequential blocks...',
+                'Dump complete.',
+            ]
+            for (let i = 0; i < steps.length; i++) {
+                await new Promise((r) => setTimeout(r, 400))
+                setLogs((prev) => [...prev, `[INFO] ${steps[i]}`])
+                setProgress(((i + 1) / steps.length) * 100)
             }
-        } else {
-            // Real API Call
-            try {
-                const res = await api.startEmergencyDump(selectedBarcode, destinationPath)
-                if (res.success) {
-                    setLogs(prev => [...prev, `[SUCCESS] Dump job initiated. Job ID: ${res.data?.job_id}`]);
-                    setLogs(prev => [...prev, `[INFO] ${res.data?.message}`]);
-                    setStep('complete'); // Or create a polling mechanism if we want to track it live here
-                } else {
-                    throw new Error(res.error || 'Failed to start dump');
-                }
-            } catch (e) {
-                setLogs(prev => [...prev, `[ERROR] Failed to start dump: ${e instanceof Error ? e.message : String(e)}`])
-                // Stay on progress step but show error
-            } finally {
-                setLoading(false)
+            setLoading(false)
+            setStep('complete')
+            return
+        }
+
+        try {
+            const res = await api.startEmergencyDump(selectedBarcode, destinationPath.trim())
+            if (!res.success || !res.data?.job_id) {
+                throw new Error(res.error || 'Failed to start dump')
             }
+            const id = res.data.job_id
+            setJobId(id)
+            setLogs((prev) => [...prev, `[INFO] Emergency dump job #${id} queued. Tracking progress...`])
+            startJobPolling(id)
+        } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e)
+            setLogs((prev) => [...prev, `[ERROR] ${msg}`])
+            setError(msg)
+            setLoading(false)
+            setStep('error')
         }
     }
 
     if (!isOpen) return null
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
-            <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={onClose} />
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="emergency-dump-title">
+            <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={handleClose} />
             <div className="relative w-full max-w-lg bg-[#121214] border border-destructive/50 rounded-lg shadow-2xl overflow-hidden">
-
-                {/* Header */}
                 <div className="flex items-center justify-between px-6 py-4 border-b border-[#27272a] bg-destructive/10">
                     <div className="flex items-center gap-3">
-                        <span className="material-symbols-outlined text-destructive">sos</span>
+                        <span className="material-symbols-outlined text-destructive-text">sos</span>
                         <div>
-                            <h2 className="text-sm font-bold text-white uppercase tracking-wider">Emergency Tape Dump</h2>
+                            <h2 id="emergency-dump-title" className="text-sm font-bold text-white uppercase tracking-wider">Emergency Tape Dump</h2>
+                            {jobId !== null && (
+                                <p className="text-[10px] font-mono text-[#a1a1aa]">JOB #{jobId}</p>
+                            )}
                         </div>
                     </div>
+                    {step !== 'progress' && (
+                        <button type="button" onClick={handleClose} aria-label="Close emergency dump dialog" className="text-[#a1a1aa] hover:text-white transition-colors">
+                            <span className="material-symbols-outlined">close</span>
+                        </button>
+                    )}
                 </div>
 
                 <div className="p-6">
                     {step === 'select' && (
                         <div className="space-y-4">
-                            <div className="p-3 rounded bg-destructive/10 border border-destructive/20 text-destructive text-xs leading-relaxed">
-                                <strong className="uppercase">Warning:</strong> This tool performs a raw sequential read of the tape, ignoring the file catalog. File metadata (permissions, creation dates) may be lost. Use only if "Rebuild Catalog" fails.
+                            <div className="p-3 rounded bg-destructive/10 border border-destructive/30 text-destructive-text text-xs leading-relaxed">
+                                <strong className="uppercase">Warning:</strong> This performs a raw sequential read from tape without catalog filtering. Use only if catalog rebuild fails.
                             </div>
 
                             <div className="space-y-2">
-                                <label className="text-[10px] font-bold text-[#71717a] uppercase tracking-widest">Select Source Tape</label>
+                                <label htmlFor="dump-source-tape" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">
+                                    Select Source Tape
+                                </label>
                                 <select
+                                    id="dump-source-tape"
                                     className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-sm text-white focus:border-destructive/50 outline-none"
                                     value={selectedBarcode}
-                                    onChange={e => setSelectedBarcode(e.target.value)}
+                                    onChange={(e) => setSelectedBarcode(e.target.value)}
                                 >
-                                    <option value="">-- Select Tape --</option>
-                                    {tapes.length > 0 ? tapes.map(t => (
-                                        <option key={t.barcode} value={t.barcode}>{t.barcode} ({t.status})</option>
-                                    )) : isDemoMode ? (
-                                        <option value="DEMO-TAPE-01">DEMO-TAPE-01 (Offline)</option>
+                                    <option value="">-- Select Data Tape --</option>
+                                    {eligibleTapes.length > 0 ? (
+                                        eligibleTapes.map((t) => (
+                                            <option key={t.barcode} value={t.barcode}>
+                                                {t.barcode} ({t.status})
+                                            </option>
+                                        ))
                                     ) : (
-                                        <option value="" disabled>No tapes available</option>
+                                        <option value="" disabled>
+                                            No eligible data tapes available
+                                        </option>
                                     )}
                                 </select>
                             </div>
 
                             <div className="space-y-2">
-                                <label className="text-[10px] font-bold text-[#71717a] uppercase tracking-widest">Destination Path</label>
+                                <label htmlFor="dump-destination-path" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest">
+                                    Destination Path
+                                </label>
                                 <input
+                                    id="dump-destination-path"
                                     type="text"
                                     className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-sm text-white focus:border-destructive/50 outline-none font-mono"
                                     value={destinationPath}
-                                    onChange={e => setDestinationPath(e.target.value)}
+                                    onChange={(e) => setDestinationPath(e.target.value)}
                                 />
                             </div>
 
+                            {error && (
+                                <div role="alert" className="p-3 rounded bg-destructive/10 border border-destructive/30 text-destructive-text text-xs font-mono">
+                                    {error}
+                                </div>
+                            )}
+
                             <div className="flex justify-end gap-3 mt-6">
                                 <button
-                                    onClick={onClose}
+                                    type="button"
+                                    onClick={handleClose}
                                     className="px-4 py-2 rounded text-[#a1a1aa] hover:text-white hover:bg-[#27272a] transition-colors text-xs font-bold uppercase tracking-wider"
-                                    disabled={loading}
                                 >
                                     Cancel
                                 </button>
                                 <button
+                                    type="button"
                                     onClick={handleDump}
-                                    disabled={!selectedBarcode || !destinationPath || loading}
-                                    className="px-4 py-2 rounded bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors text-xs font-bold uppercase tracking-wider flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                                    disabled={!selectedBarcode || !destinationPath.trim()}
+                                    className="px-4 py-2 rounded bg-destructive text-white hover:bg-red-600 transition-colors text-xs font-bold uppercase tracking-wider flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                                 >
-                                    {loading ? (
-                                        <>
-                                            <span className="material-symbols-outlined text-sm animate-spin">refresh</span>
-                                            Starting...
-                                        </>
-                                    ) : (
-                                        <>
-                                            <span className="material-symbols-outlined text-sm">warning</span>
-                                            Start Emergency Dump
-                                        </>
-                                    )}
+                                    <span className="material-symbols-outlined text-sm">warning</span>
+                                    Review Dump
                                 </button>
                             </div>
-                            {error && (
-                                <div className="mt-4 p-3 rounded bg-destructive/10 border border-destructive/20 text-destructive text-xs font-mono">
-                                    {error}
-                                </div>
-                            )}    </div>
+                        </div>
                     )}
 
                     {step === 'confirm' && (
                         <div className="space-y-6 text-center">
-                            <span className="material-symbols-outlined text-4xl text-destructive animate-pulse">warning</span>
+                            <span className="material-symbols-outlined text-4xl text-destructive-text">warning</span>
                             <div className="space-y-2">
                                 <h3 className="text-white font-bold uppercase tracking-wider">Confirm Emergency Dump</h3>
-                                <p className="text-xs text-[#71717a]">
-                                    You are about to dump contents of <strong>{selectedBarcode}</strong> to <strong>{destinationPath}</strong>.
-                                    <br />This operation cannot be paused.
+                                <p className="text-xs text-[#a1a1aa]">
+                                    Dump raw contents of <strong className="text-white font-mono">{selectedBarcode}</strong> to{' '}
+                                    <strong className="text-white font-mono">{destinationPath.trim()}</strong>.
                                 </p>
                             </div>
-                            <div className="pt-4 flex justify-center gap-2">
-                                <button onClick={() => setStep('select')} className="px-4 py-2 text-xs font-bold text-[#71717a] hover:text-white uppercase tracking-wider">Back</button>
+                            <div className="pt-4 flex justify-center gap-3">
                                 <button
-                                    onClick={handleStartDump}
-                                    className="px-4 py-2 bg-destructive hover:bg-red-600 text-white text-xs font-bold uppercase tracking-wider rounded shadow-[0_0_15px_rgba(239,68,68,0.4)]"
+                                    type="button"
+                                    onClick={() => setStep('select')}
+                                    className="px-4 py-2 text-xs font-bold text-[#a1a1aa] hover:text-white uppercase tracking-wider"
+                                >
+                                    Back
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => void handleStartDump()}
+                                    className="px-4 py-2 bg-destructive hover:bg-red-600 text-white text-xs font-bold uppercase tracking-wider rounded"
                                 >
                                     Start Dump
                                 </button>
@@ -192,25 +265,49 @@ export default function EmergencyDumpModal({ isOpen, onClose, tapes }: Emergency
                         </div>
                     )}
 
-                    {(step === 'progress' || step === 'complete') && (
+                    {(step === 'progress' || step === 'complete' || step === 'error') && (
                         <div className="space-y-4">
+                            <div className="flex items-center justify-between text-xs font-mono">
+                                <span className="text-[#a1a1aa] uppercase">
+                                    {step === 'progress' ? 'Dump Running...' : step === 'complete' ? 'Dump Completed' : 'Dump Failed'}
+                                </span>
+                                <span className="text-white">{Math.round(progress)}%</span>
+                            </div>
                             <div className="h-1.5 w-full bg-[#27272a] rounded-full overflow-hidden">
-                                <div className="h-full bg-destructive transition-all duration-300" style={{ width: `${progress}%` }}></div>
+                                <div
+                                    className={step === 'complete' ? 'h-full bg-primary transition-all duration-300' : 'h-full bg-destructive transition-all duration-300'}
+                                    style={{ width: `${Math.min(100, Math.max(5, progress))}%` }}
+                                />
                             </div>
 
-                            <div className="h-48 bg-black rounded border border-[#27272a] p-3 font-mono text-[10px] overflow-y-auto custom-scrollbar">
+                            {error && (
+                                <div role="alert" className="p-3 rounded bg-destructive/10 border border-destructive/30 text-destructive-text text-xs font-mono">
+                                    {error}
+                                </div>
+                            )}
+
+                            <div className="h-48 bg-black rounded border border-[#27272a] p-3 font-mono text-[11px] overflow-y-auto custom-scrollbar">
                                 {logs.map((log, i) => (
-                                    <div key={i} className="text-white/80 border-b border-white/5 pb-0.5 mb-0.5">{log}</div>
+                                    <div key={i} className="text-white/85 border-b border-white/5 pb-0.5 mb-0.5 break-all">
+                                        {log}
+                                    </div>
                                 ))}
-                                {step === 'progress' && (
-                                    <div className="animate-pulse text-destructive">_</div>
-                                )}
                             </div>
 
-                            {step === 'complete' && (
-                                <div className="flex justify-center">
+                            {step !== 'progress' && (
+                                <div className="flex justify-end gap-3">
+                                    {step === 'error' && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setStep('select')}
+                                            className="px-4 py-2 border border-[#27272a] hover:bg-white/5 text-white text-xs font-bold uppercase tracking-wider rounded"
+                                        >
+                                            Back
+                                        </button>
+                                    )}
                                     <button
-                                        onClick={onClose}
+                                        type="button"
+                                        onClick={handleClose}
                                         className="px-6 py-2 bg-[#27272a] hover:bg-white/10 text-white text-xs font-bold uppercase tracking-wider rounded"
                                     >
                                         Close

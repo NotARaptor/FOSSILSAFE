@@ -1,14 +1,17 @@
 import { useState, useEffect } from 'react'
 import { api } from '@/lib/api'
+import { formatLocalTimestamp } from '@/lib/format'
+import { isEligibleDataTape, isPlaceholderTape } from '@/lib/media'
 import { cn } from '@/lib/utils'
 
 interface ChecklistStep {
     id: string
     title: string
     description: string
-    status: 'pending' | 'running' | 'success' | 'error'
+    status: 'pending' | 'running' | 'success' | 'warning' | 'error'
+    detail?: string
+    checkedAt?: string
     error?: string
-    action?: () => Promise<void>
     autoRun?: boolean
 }
 
@@ -20,128 +23,214 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
     const [steps, setSteps] = useState<ChecklistStep[]>([
         {
             id: 'inventory',
-            title: 'Library Inventory Scan',
-            description: 'Verify tape library is online and scan for available tapes',
+            title: 'Library Inventory Check',
+            description: 'Inspect cataloged data cartridges and cleaning media state',
             status: 'pending',
-            autoRun: true
+            autoRun: true,
         },
         {
             id: 'database',
-            title: 'Database Integrity Check',
-            description: 'Verify catalog database is accessible and not corrupted',
+            title: 'Diagnostics Health Check',
+            description: 'Run live backend diagnostics for catalog DB, library, load, and disk',
             status: 'pending',
-            autoRun: true
+            autoRun: true,
         },
         {
             id: 'drive',
-            title: 'Drive Status Verification',
-            description: 'Check tape drive availability and readiness',
+            title: 'Drive Readiness & Health Telemetry',
+            description: 'Check drive operational status, cleaning requests, and 30-day alert score',
             status: 'pending',
-            autoRun: true
+            autoRun: true,
         },
         {
             id: 'hardware',
-            title: 'Hardware Communication Test',
-            description: 'Test SCSI/SAS communication with tape library',
+            title: 'Physical Library Bus Scan',
+            description: 'Manual fast SCSI/changer scan to confirm physical cartridge visibility',
             status: 'pending',
-            autoRun: false
-        }
+            autoRun: false,
+        },
     ])
 
-    const [allComplete, setAllComplete] = useState(false)
+    const [checkedSummary, setCheckedSummary] = useState<'none' | 'ready' | 'caution'>('none')
+
+    const evaluateOverall = (updatedSteps: ChecklistStep[]) => {
+        const allRan = updatedSteps.every((s) => s.status !== 'pending' && s.status !== 'running')
+        if (!allRan) {
+            setCheckedSummary('none')
+            return
+        }
+        const hasIssue = updatedSteps.some((s) => s.status === 'error' || s.status === 'warning')
+        if (hasIssue) {
+            setCheckedSummary('caution')
+            return
+        }
+        setCheckedSummary('ready')
+        onComplete?.()
+    }
 
     useEffect(() => {
-        // Auto-run first step
-        if (steps[0].status === 'pending' && steps[0].autoRun) {
-            runStep(0)
-        }
+        void runStep(0)
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [])
 
     const runStep = async (index: number) => {
-        const step = steps[index]
+        const stepId = steps[index]?.id
+        if (!stepId) return
 
-        // Update status to running
-        setSteps(prev => prev.map((s, i) =>
-            i === index ? { ...s, status: 'running' as const, error: undefined } : s
-        ))
+        setSteps((prev) =>
+            prev.map((s, i) => (i === index ? { ...s, status: 'running' as const, error: undefined } : s))
+        )
 
         try {
-            let success = false
+            let status: ChecklistStep['status'] = 'success'
+            let detail = ''
+            let checkedAt = new Date().toISOString()
 
-            switch (step.id) {
-                case 'inventory':
+            switch (stepId) {
+                case 'inventory': {
                     const tapeRes = await api.getTapes()
-                    success = tapeRes.success
-                    if (!success) throw new Error(tapeRes.error || 'Failed to scan library')
+                    if (!tapeRes.success || !tapeRes.data) {
+                        throw new Error(tapeRes.error || 'Failed to read tape inventory')
+                    }
+                    const dataTapes = (tapeRes.data.tapes || []).filter((t) => isEligibleDataTape(t, 'write'))
+                    detail = `${dataTapes.length} eligible data cartridge${dataTapes.length === 1 ? '' : 's'} indexed`
+                    if (dataTapes.length === 0) {
+                        status = 'warning'
+                        detail = 'No eligible data cartridges available in inventory'
+                    }
                     break
-
-                case 'database':
-                    // Use getSystemInfo which includes database health
-                    const dbRes = await api.getSystemInfo()
-                    success = dbRes.success
-                    if (!success) throw new Error('Database health check failed')
-                    break
-
-                case 'drive':
-                    // Check drive by attempting to get tapes (requires drive communication)
-                    const driveRes = await api.getTapes()
-                    success = driveRes.success
-                    if (!success) throw new Error('Drive communication failed')
-                    break
-
-                case 'hardware':
-                    // Hardware test - use a simple tape scan as proxy
-                    const hwRes = await api.scanLibrary('fast')
-                    success = hwRes.success
-                    if (!success) throw new Error(hwRes.error || 'Hardware test failed')
-                    break
-            }
-
-            // Update to success
-            setSteps(prev => prev.map((s, i) =>
-                i === index ? { ...s, status: 'success' as const } : s
-            ))
-
-            // Auto-advance to next step if it should auto-run
-            if (index < steps.length - 1) {
-                const nextStep = steps[index + 1]
-                if (nextStep.autoRun) {
-                    setTimeout(() => runStep(index + 1), 500)
                 }
-            } else {
-                // All steps complete
-                setAllComplete(true)
-                onComplete?.()
+
+                case 'database': {
+                    const diagRes = await api.getDiagnosticsHealth()
+                    if (!diagRes.success || !diagRes.data) {
+                        throw new Error(diagRes.error || 'Diagnostics health check unavailable')
+                    }
+                    const checks: Array<{ name: string; status: string; message?: string }> = diagRes.data.checks || []
+                    if (diagRes.data.timestamp) {
+                        checkedAt = diagRes.data.timestamp
+                    }
+                    if (checks.length === 0) {
+                        status = 'warning'
+                        detail = 'No diagnostic check results returned'
+                    } else if (diagRes.data.overall === 'fail' || checks.some((c) => c.status === 'fail')) {
+                        const failed = checks.filter((c) => c.status === 'fail').map((c) => `${c.name}: ${c.message || 'failed'}`)
+                        throw new Error(failed.join('; ') || 'Health check failed')
+                    } else if (diagRes.data.overall === 'warning' || checks.some((c) => c.status === 'warning')) {
+                        status = 'warning'
+                        detail = checks
+                            .filter((c) => c.status === 'warning')
+                            .map((c) => `${c.name}: ${c.message}`)
+                            .join(' · ')
+                    } else {
+                        detail = checks.map((c) => `${c.name}: ${c.message || 'pass'}`).join(' · ')
+                    }
+                    break
+                }
+
+                case 'drive': {
+                    const [driveRes, predRes] = await Promise.all([
+                        api.getDriveHealth(),
+                        api.getPredictiveDriveHealth(),
+                    ])
+                    if (!driveRes.success || !driveRes.data) {
+                        throw new Error(driveRes.error || 'Drive readiness query failed')
+                    }
+                    const drives = driveRes.data.drives || []
+                    if (drives.length === 0) {
+                        status = 'warning'
+                        detail = 'No tape drives reported by controller'
+                        break
+                    }
+                    const predMap = predRes.success ? ((predRes.data as any)?.data ?? predRes.data ?? {}) : {}
+                    const findings: string[] = []
+                    for (let idx = 0; idx < drives.length; idx++) {
+                        const d = drives[idx]
+                        const key = String(d.id ?? idx)
+                        const pred = predMap[key] || predMap[String(idx)]
+                        const parts = [`Drive ${key}: ${d.status}`]
+                        if (d.cleaning_needed) {
+                            status = 'warning'
+                            parts.push('cleaning requested')
+                        }
+                        if (d.status === 'error' || d.status === 'offline') {
+                            status = 'error'
+                        }
+                        if (pred && typeof pred.score === 'number') {
+                            const alertTotal = pred.alert_stats?.total ?? 0
+                            parts.push(`30d health ${pred.score}% (${pred.status}${alertTotal ? `, ${alertTotal} alerts` : ''})`)
+                            if (pred.status === 'critical' || pred.status === 'degraded') {
+                                if (status !== 'error') status = 'warning'
+                            }
+                        } else {
+                            parts.push('predictive telemetry unavailable')
+                        }
+                        findings.push(parts.join(' · '))
+                    }
+                    detail = findings.join(' | ')
+                    if (status === 'error') {
+                        throw new Error(detail)
+                    }
+                    break
+                }
+
+                case 'hardware': {
+                    const hwRes = await api.scanLibrary('fast')
+                    if (!hwRes.success) {
+                        throw new Error(hwRes.error || 'Hardware library scan failed')
+                    }
+                    detail = hwRes.data?.tapes
+                        ? `SCSI changer scan succeeded (${hwRes.data.tapes.filter((t) => !isPlaceholderTape(t)).length} cartridges detected)`
+                        : 'SCSI changer scan succeeded'
+                    break
+                }
             }
 
-        } catch (error) {
-            // Update to error
-            setSteps(prev => prev.map((s, i) =>
-                i === index ? {
-                    ...s,
-                    status: 'error' as const,
-                    error: error instanceof Error ? error.message : 'Unknown error'
-                } : s
-            ))
-        }
-    }
+            setSteps((prev) => {
+                const updated = prev.map((s, i) =>
+                    i === index ? { ...s, status, detail, checkedAt, error: undefined } : s
+                )
+                evaluateOverall(updated)
+                return updated
+            })
 
-    const retryStep = (index: number) => {
-        runStep(index)
+            const nextIndex = index + 1
+            if (nextIndex < steps.length && steps[nextIndex]?.autoRun) {
+                setTimeout(() => void runStep(nextIndex), 250)
+            }
+        } catch (err) {
+            const message = err instanceof Error ? err.message : 'Check failed'
+            setSteps((prev) => {
+                const updated = prev.map((s, i) =>
+                    i === index
+                        ? {
+                              ...s,
+                              status: 'error' as const,
+                              error: message,
+                              checkedAt: new Date().toISOString(),
+                          }
+                        : s
+                )
+                evaluateOverall(updated)
+                return updated
+            })
+        }
     }
 
     return (
         <div className="bg-[#121214] border border-[#27272a] rounded-lg p-6">
-            <div className="flex items-center gap-3 mb-6">
-                <div className="size-10 rounded-lg bg-primary/10 flex items-center justify-center">
-                    <span className="material-symbols-outlined text-xl text-primary">checklist</span>
-                </div>
-                <div>
-                    <div className="flex items-center gap-2">
-                        <h3 className="text-sm font-bold text-white uppercase tracking-wider">Recovery Readiness Checklist</h3>
-                        <span className="px-1.5 py-0.5 rounded-full bg-primary/10 border border-primary/20 text-primary text-[8px] font-bold uppercase tracking-widest">Recommended</span>
+            <div className="flex items-center justify-between gap-4 mb-6 flex-wrap">
+                <div className="flex items-center gap-3">
+                    <div className="size-10 rounded-lg bg-primary/10 flex items-center justify-center">
+                        <span className="material-symbols-outlined text-xl text-primary">checklist</span>
                     </div>
-                    <p className="text-[10px] text-[#71717a] mt-0.5">Verifying system components before recovery</p>
+                    <div>
+                        <div className="flex items-center gap-2">
+                            <h3 className="text-sm font-bold text-white uppercase tracking-wider">Recovery Readiness Checklist</h3>
+                            <span className="px-1.5 py-0.5 rounded-full bg-primary/10 border border-primary/20 text-primary text-[8px] font-bold uppercase tracking-widest">Live Telemetry</span>
+                        </div>
+                        <p className="text-[11px] text-[#a1a1aa] mt-0.5">Live diagnostics and predictive drive state; physical library scan runs only on demand</p>
+                    </div>
                 </div>
             </div>
 
@@ -150,24 +239,27 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
                     <div
                         key={step.id}
                         className={cn(
-                            "p-4 rounded border transition-all",
-                            step.status === 'pending' && "bg-black/20 border-[#27272a]",
-                            step.status === 'running' && "bg-primary/5 border-primary/30",
-                            step.status === 'success' && "bg-primary/5 border-primary/30",
-                            step.status === 'error' && "bg-destructive/5 border-destructive/30"
+                            'p-4 rounded border transition-all',
+                            step.status === 'pending' && 'bg-black/20 border-[#27272a]',
+                            step.status === 'running' && 'bg-primary/5 border-primary/30',
+                            step.status === 'success' && 'bg-primary/5 border-primary/30',
+                            step.status === 'warning' && 'bg-amber-500/5 border-amber-500/30',
+                            step.status === 'error' && 'bg-destructive/5 border-destructive/30'
                         )}
                     >
                         <div className="flex items-start gap-3">
-                            {/* Status Icon */}
-                            <div className={cn(
-                                "size-6 rounded-full flex items-center justify-center flex-shrink-0 mt-0.5",
-                                step.status === 'pending' && "bg-[#27272a]",
-                                step.status === 'running' && "bg-primary/20",
-                                step.status === 'success' && "bg-primary/20",
-                                step.status === 'error' && "bg-destructive/20"
-                            )}>
+                            <div
+                                className={cn(
+                                    'size-6 rounded-full flex items-center justify-center flex-shrink-0 mt-0.5',
+                                    step.status === 'pending' && 'bg-[#27272a]',
+                                    step.status === 'running' && 'bg-primary/20',
+                                    step.status === 'success' && 'bg-primary/20',
+                                    step.status === 'warning' && 'bg-amber-500/20',
+                                    step.status === 'error' && 'bg-destructive/20'
+                                )}
+                            >
                                 {step.status === 'pending' && (
-                                    <span className="material-symbols-outlined text-sm text-[#71717a]">radio_button_unchecked</span>
+                                    <span className="material-symbols-outlined text-sm text-[#a1a1aa]">radio_button_unchecked</span>
                                 )}
                                 {step.status === 'running' && (
                                     <span className="material-symbols-outlined text-sm text-primary animate-spin">sync</span>
@@ -175,51 +267,62 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
                                 {step.status === 'success' && (
                                     <span className="material-symbols-outlined text-sm text-primary">check_circle</span>
                                 )}
+                                {step.status === 'warning' && (
+                                    <span className="material-symbols-outlined text-sm text-amber-400">warning</span>
+                                )}
                                 {step.status === 'error' && (
-                                    <span className="material-symbols-outlined text-sm text-destructive">error</span>
+                                    <span className="material-symbols-outlined text-sm text-destructive-text">error</span>
                                 )}
                             </div>
 
-                            {/* Content */}
                             <div className="flex-1 min-w-0">
-                                <div className="flex items-center justify-between gap-2">
-                                    <h4 className={cn(
-                                        "text-xs font-bold uppercase tracking-wider",
-                                        step.status === 'pending' && "text-[#71717a]",
-                                        step.status === 'running' && "text-white",
-                                        step.status === 'success' && "text-white",
-                                        step.status === 'error' && "text-destructive"
-                                    )}>
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <h4
+                                        className={cn(
+                                            'text-xs font-bold uppercase tracking-wider',
+                                            step.status === 'pending' && 'text-[#a1a1aa]',
+                                            (step.status === 'running' || step.status === 'success') && 'text-white',
+                                            step.status === 'warning' && 'text-amber-300',
+                                            step.status === 'error' && 'text-destructive-text'
+                                        )}
+                                    >
                                         {step.title}
                                     </h4>
 
-                                    {/* Action Button */}
-                                    {step.status === 'pending' && !step.autoRun && (
-                                        <button
-                                            onClick={() => runStep(index)}
-                                            className="px-2 py-1 rounded bg-primary/10 border border-primary/20 text-primary text-[9px] font-bold uppercase tracking-wider hover:bg-primary/20 transition-all"
-                                        >
-                                            Run Check
-                                        </button>
-                                    )}
-
-                                    {step.status === 'error' && (
-                                        <button
-                                            onClick={() => retryStep(index)}
-                                            className="px-2 py-1 rounded bg-destructive/10 border border-destructive/20 text-destructive text-[9px] font-bold uppercase tracking-wider hover:bg-destructive/20 transition-all"
-                                        >
-                                            Retry
-                                        </button>
-                                    )}
+                                    <div className="flex items-center gap-2">
+                                        {step.checkedAt && (
+                                            <span className="text-[10px] font-mono text-[#a1a1aa]">
+                                                {formatLocalTimestamp(step.checkedAt)}
+                                            </span>
+                                        )}
+                                        {step.status === 'pending' && !step.autoRun && (
+                                            <button
+                                                type="button"
+                                                onClick={() => void runStep(index)}
+                                                className="px-2.5 py-1 rounded bg-primary/10 border border-primary/20 text-primary text-[10px] font-bold uppercase tracking-wider hover:bg-primary/20 transition-all"
+                                            >
+                                                Run Check
+                                            </button>
+                                        )}
+                                        {(step.status === 'error' || step.status === 'warning') && (
+                                            <button
+                                                type="button"
+                                                onClick={() => void runStep(index)}
+                                                className="px-2.5 py-1 rounded bg-white/5 border border-white/15 text-white text-[10px] font-bold uppercase tracking-wider hover:bg-white/10 transition-all"
+                                            >
+                                                Re-check
+                                            </button>
+                                        )}
+                                    </div>
                                 </div>
 
-                                <p className="text-[10px] text-[#71717a] mt-1 leading-relaxed">
-                                    {step.description}
+                                <p className="text-[11px] text-[#a1a1aa] mt-1 leading-relaxed">
+                                    {step.detail || (step.status === 'pending' ? `${step.description} (Not yet run)` : step.description)}
                                 </p>
 
                                 {step.error && (
                                     <div className="mt-2 p-2 rounded bg-destructive/10 border border-destructive/20">
-                                        <p className="text-[9px] text-destructive font-mono">{step.error}</p>
+                                        <p className="text-[10px] text-destructive-text font-mono">{step.error}</p>
                                     </div>
                                 )}
                             </div>
@@ -228,13 +331,24 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
                 ))}
             </div>
 
-            {/* Summary */}
-            {allComplete && (
-                <div className="mt-6 p-4 rounded bg-primary/10 border border-primary/30 flex items-center gap-3 animate-in fade-in slide-in-from-top-2">
+            {checkedSummary === 'ready' && (
+                <div className="mt-6 p-4 rounded bg-primary/10 border border-primary/30 flex items-center gap-3">
                     <span className="material-symbols-outlined text-primary">verified</span>
                     <div>
                         <p className="text-xs font-bold text-white uppercase tracking-wider">System Ready for Recovery</p>
-                        <p className="text-[10px] text-[#71717a] mt-0.5">All checks passed. You may proceed with recovery operations.</p>
+                        <p className="text-[11px] text-[#a1a1aa] mt-0.5">All live and physical checks passed without warnings.</p>
+                    </div>
+                </div>
+            )}
+
+            {checkedSummary === 'caution' && (
+                <div className="mt-6 p-4 rounded bg-amber-500/10 border border-amber-500/30 flex items-center gap-3">
+                    <span className="material-symbols-outlined text-amber-400">warning</span>
+                    <div>
+                        <p className="text-xs font-bold text-amber-200 uppercase tracking-wider">Proceed With Caution</p>
+                        <p className="text-[11px] text-amber-200/80 mt-0.5">
+                            One or more readiness checks reported warnings or errors. Review telemetry above before starting physical media operations.
+                        </p>
                     </div>
                 </div>
             )}

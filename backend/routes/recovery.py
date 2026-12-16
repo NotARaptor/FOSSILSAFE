@@ -3,6 +3,7 @@ Recovery API endpoints for catalog rebuild.
 """
 from flask import Blueprint, request, current_app
 from backend.utils.responses import success_response, error_response
+from backend.utils.validation import is_cleaning_barcode, validate_data_tape_eligibility
 from backend.auth import require_role
 from backend.catalog_rebuild import CatalogRebuildEngine
 import logging
@@ -32,6 +33,10 @@ def scan_tape():
         
         if not db or not tape_controller:
             return error_response("Services unavailable", status_code=503)
+
+        eligible, err_msg = validate_data_tape_eligibility([tape_barcode], db=db, operation="catalog scan")
+        if not eligible:
+            return error_response(err_msg, code="invalid_tape", status_code=400)
 
         reserved, busy_reason = drive_reservations.acquire(0, "recovery_scan", owner_id, detail=tape_barcode)
         if not reserved:
@@ -91,13 +96,24 @@ def start_rebuild():
         if not reserved:
             return error_response(busy_reason or "Drive 0 is busy", status_code=409)
         
-        # If scan_all, get all tapes from library
+        # If scan_all, get all eligible data tapes from library
         if scan_all:
             inventory = tape_controller.inventory()
-            tape_barcodes = [t.get('barcode') for t in inventory if t.get('barcode')]
+            tape_barcodes = [
+                t.get('barcode')
+                for t in inventory
+                if t.get('barcode')
+                and not t.get('is_placeholder')
+                and not t.get('is_cleaning_tape')
+                and not is_cleaning_barcode(t.get('barcode'))
+            ]
         
         if not tape_barcodes:
-            return error_response("No tapes specified or found in library", status_code=400)
+            return error_response("No eligible data tapes specified or found in library", status_code=400)
+
+        eligible, err_msg = validate_data_tape_eligibility(tape_barcodes, db=db, operation="catalog rebuild")
+        if not eligible:
+            return error_response(err_msg, code="invalid_tape", status_code=400)
         
         rebuild_engine = CatalogRebuildEngine(db, tape_controller)
         current_app.rebuild_engine = rebuild_engine
@@ -123,7 +139,7 @@ def import_catalog():
         
         if not db or not tape_controller:
             return error_response("Services unavailable", status_code=503)
-        
+
         # Assuming rebuild_engine is stored in app context
         rebuild_engine = getattr(current_app, 'rebuild_engine', None)
         if not rebuild_engine or not rebuild_engine.discovered_catalogs:
@@ -149,12 +165,17 @@ def emergency_dump():
 
     try:
         data = request.get_json() or {}
-        barcode = data.get('barcode')
-        destination = data.get('destination')
+        barcode = data.get('barcode') or data.get('tape_barcode')
+        destination = data.get('destination') or data.get('destination_path')
         drive = int(data.get('drive', 0))
         
         if not barcode or not destination:
             return error_response("Barcode and destination path required", status_code=400)
+
+        db = getattr(current_app, 'db', None)
+        eligible, err_msg = validate_data_tape_eligibility([barcode], db=db, operation="emergency dump")
+        if not eligible:
+            return error_response(err_msg, code="invalid_tape", status_code=400)
 
         import os
         from pathlib import Path

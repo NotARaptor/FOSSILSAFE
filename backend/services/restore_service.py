@@ -17,6 +17,12 @@ class RestoreService:
         destination = data.get('destination') or '/restore'
         restore_type = data.get('restoreType')
         encryption_password = data.get('encryption_password')
+
+        if restore_type == 'system':
+            return False, {
+                "code": "not_implemented",
+                "message": "Full system restore is not supported on this appliance. Use Catalog Rebuild and Selective File Restore instead.",
+            }
         
         
         # Validate destination path
@@ -56,64 +62,45 @@ class RestoreService:
         allow_overwrite = data.get('overwrite', False)
         simulation_mode = data.get('simulation_mode', False)
         
-        if restore_type == 'system':
-            # System restore logic placeholder
-            # In a real implementation, this would likely trigger a separate workflow
-            # For now, we allow it to proceed with empty files to simulate the API contract
-            files = [{'id': 'system_restore', 'file_path': '/system/full_backup.tar'}]
-        elif not files:
+        if not files:
             return False, {"code": "invalid_request", "message": "No files specified"}
         
-        if not confirm and restore_type != 'system':
-             # System restore might use a different confirmation flow, but for parity we keep strictness
-             pass
         if not confirm:
             return False, {"code": "confirmation_required", "message": "Restore confirmation required"}
 
         restore_files = []
-        if restore_type == 'system':
-             restore_files.append({
-                'id': -1,
-                'file_path': 'System Restore',
-                'file_path_on_tape': 'System Restore',
-                'file_size': 0,
-                'checksum': 'SYSTEM',
-                'tape_barcode': 'SYSTEM',
-                'tape_position': 0
-            })
-        else:
-            for file_entry in files:
-                # Handle both dicts and simple strings (paths) for robustness
-                if isinstance(file_entry, str):
-                    file_id = None
-                    file_path = file_entry
-                else:
-                    file_id = file_entry.get('id') or file_entry.get('file_id')
-                    file_path = file_entry.get('file_path') or file_entry.get('path')
-                
-                record = None
-                if file_id:
-                    record = self.db.get_archived_file_by_id(file_id)
-                elif file_path:
-                    # Look up by path
-                    results = self.db.search_archived_files(query=file_path, limit=50)
-                    for candidate in results:
-                        if candidate.get('file_path') == file_path:
-                            record = candidate
-                            break
-                
-                if not record:
-                    return False, {"code": "not_found", "message": f"File {file_id or file_path} not found in catalog"}
+        for file_entry in files:
+            # Handle both dicts and simple strings (paths) for robustness
+            if isinstance(file_entry, str):
+                file_id = None
+                file_path = file_entry
+            else:
+                file_id = file_entry.get('id') or file_entry.get('file_id')
+                file_path = file_entry.get('file_path') or file_entry.get('path')
 
-                restore_files.append({
-                    'id': record.get('id'),
-                    'file_path': record.get('file_path'),
-                    'file_path_on_tape': record.get('file_path_on_tape') or record.get('file_path'),
-                    'file_size': record.get('file_size'),
-                    'checksum': record.get('checksum'),
-                    'tape_barcode': record.get('tape_barcode'),
-                    'tape_position': record.get('tape_position')
-                })
+            record = None
+            if file_id:
+                record = self.db.get_archived_file_by_id(file_id)
+            elif file_path:
+                # Look up by path
+                results = self.db.search_archived_files(query=file_path, limit=50)
+                for candidate in results:
+                    if candidate.get('file_path') == file_path:
+                        record = candidate
+                        break
+
+            if not record:
+                return False, {"code": "not_found", "message": f"File {file_id or file_path} not found in catalog"}
+
+            restore_files.append({
+                'id': record.get('id'),
+                'file_path': record.get('file_path'),
+                'file_path_on_tape': record.get('file_path_on_tape') or record.get('file_path'),
+                'file_size': record.get('file_size'),
+                'checksum': record.get('checksum'),
+                'tape_barcode': record.get('tape_barcode'),
+                'tape_position': record.get('tape_position')
+            })
 
         if simulation_mode and not self.advanced_restore_engine:
             return False, {"code": "simulation_unavailable", "message": "Simulation mode requires AdvancedRestoreEngine"}
@@ -154,7 +141,10 @@ class RestoreService:
         return self.db.get_restore_job(restore_id)
 
     def confirm_tape(self, restore_id: int, barcode: str) -> Tuple[bool, str]:
-        """Confirm a tape for a restore job with full legacy logic."""
+        """Confirm a tape for a restore job."""
+        ok, err = validate_data_tape_eligibility([barcode], db=self.db, operation='restore')
+        if not ok:
+            return False, err
         if self.advanced_restore_engine:
             try:
                 if getattr(self.tape_controller, 'drive_only_mode', False) and hasattr(self.tape_controller, 'ensure_medium_loaded'):

@@ -1,27 +1,31 @@
 import type { Tape } from './api';
 
+export type TapeCandidate = Omit<Partial<Tape>, 'status'> & {
+    status?: string;
+    is_placeholder?: boolean;
+    is_cleaning?: boolean;
+};
+
 export function isCleaningBarcode(barcode: string | null | undefined): boolean {
     const clean = String(barcode || '').trim().toUpperCase();
     if (!clean) return false;
     return clean.startsWith('CLN') || clean.endsWith('CU');
 }
 
-export function isCleaningTape(tape: Partial<Tape> & { is_cleaning?: boolean } | null | undefined): boolean {
+export function isCleaningTape(tape: TapeCandidate | null | undefined): boolean {
     if (!tape) return false;
     return Boolean(tape.is_cleaning_tape || tape.is_cleaning || isCleaningBarcode(tape.barcode));
 }
 
-export function isPlaceholderTape(
-    tape: Partial<Tape> & { is_placeholder?: boolean } | null | undefined
-): boolean {
+export function isPlaceholderTape(tape: TapeCandidate | null | undefined): boolean {
     if (!tape) return true;
     const barcode = String(tape.barcode || '').trim();
     return Boolean(tape.is_placeholder || !barcode || String(tape.status || '').toLowerCase() === 'empty');
 }
 
 export function isEligibleDataTape(
-    tape: Partial<Tape> & { is_placeholder?: boolean; is_cleaning?: boolean } | null | undefined,
-    mode: 'write' | 'read' = 'read'
+    tape: TapeCandidate | null | undefined,
+    mode: 'write' | 'read' = 'write'
 ): boolean {
     if (isPlaceholderTape(tape) || isCleaningTape(tape)) return false;
     const status = String(tape?.status || '').toLowerCase();

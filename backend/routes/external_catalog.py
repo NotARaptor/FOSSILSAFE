@@ -3,8 +3,10 @@ External catalog backup API endpoints.
 """
 from flask import Blueprint, request, current_app
 from backend.utils.responses import success_response, error_response
+from backend.utils.validation import validate_data_tape_eligibility
 from backend.auth import require_role
 from backend.external_catalog_backup import ExternalCatalogBackup
+from backend.catalog_security import verify_catalog
 import logging
 
 logger = logging.getLogger(__name__)
@@ -28,7 +30,11 @@ def export_catalog():
         
         if not db or not tape_controller:
             return error_response("Services unavailable", status_code=503)
-        
+
+        eligible, err_msg = validate_data_tape_eligibility([tape_barcode], db=db, operation="catalog export")
+        if not eligible:
+            return error_response(err_msg, code="invalid_tape", status_code=400)
+
         backup_service = ExternalCatalogBackup(db, tape_controller)
         success, message = backup_service.write_catalog_to_tape(tape_barcode)
         
@@ -58,7 +64,11 @@ def import_external_catalog():
         
         if not db or not tape_controller:
             return error_response("Services unavailable", status_code=503)
-        
+
+        eligible, err_msg = validate_data_tape_eligibility([tape_barcode], db=db, operation="catalog import")
+        if not eligible:
+            return error_response(err_msg, code="invalid_tape", status_code=400)
+
         backup_service = ExternalCatalogBackup(db, tape_controller)
         restore_db = bool(data.get('restore_db', True))
         restore_config = bool(data.get('restore_config', True))
@@ -107,6 +117,55 @@ def import_external_catalog():
     except Exception as e:
         logger.exception("Catalog import failed")
         return error_response(str(e))
+
+
+@external_catalog_bp.route('/api/catalog/import-file', methods=['POST'])
+@require_role('admin')
+def import_external_catalog_file():
+    """Import an exported external catalog JSON payload."""
+    try:
+        payload = request.get_json() or {}
+        catalog_data = payload.get('catalog') if isinstance(payload, dict) and 'catalog' in payload else payload
+        if not isinstance(catalog_data, dict):
+            return error_response("Catalog payload must be a JSON object", code="invalid_request", status_code=400)
+
+        backup_sets = catalog_data.get('backup_sets')
+        files = catalog_data.get('files')
+        if not isinstance(backup_sets, list) and not isinstance(files, list):
+            return error_response("Invalid catalog schema: expected 'backup_sets' or 'files' array", code="invalid_request", status_code=400)
+
+        if 'security' in catalog_data and not payload.get('allow_untrusted', False):
+            is_valid, verify_msg = verify_catalog(catalog_data)
+            if not is_valid:
+                return error_response(f"Catalog verification failed: {verify_msg}", code="untrusted_catalog", status_code=400)
+
+        db = getattr(current_app, 'db', None)
+        tape_controller = getattr(current_app, 'tape_controller', None)
+        if not db:
+            return error_response("Database unavailable", status_code=503)
+
+        backup_service = ExternalCatalogBackup(db, tape_controller)
+        success, import_message = backup_service.import_external_catalog(catalog_data)
+        if not success:
+            return error_response(import_message, status_code=400)
+
+        total_files = catalog_data.get('total_files')
+        if total_files is None:
+            total_files = sum(len(bs.get('files', [])) for bs in (backup_sets or [])) if isinstance(backup_sets, list) else len(files or [])
+
+        return success_response(
+            message=import_message,
+            data={
+                'catalog_info': {
+                    'backup_sets': len(backup_sets) if isinstance(backup_sets, list) else 0,
+                    'total_files': total_files,
+                    'export_date': catalog_data.get('export_date'),
+                }
+            },
+        )
+    except Exception as e:
+        logger.exception("Catalog file import failed")
+        return error_response(str(e), status_code=500)
 
 
 @external_catalog_bp.route('/api/catalog/external-backups', methods=['GET'])

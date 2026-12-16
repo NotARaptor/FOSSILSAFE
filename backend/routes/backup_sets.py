@@ -89,9 +89,12 @@ def get_backup_set_graph(backup_set_id):
                     tape = db.get_tape(barcode)
                     trust = "unknown"
                     if tape:
-                        if tape.get('ltfs_verified_at'):
+                        trust_status = (tape.get('trust_status') or '').lower()
+                        if trust_status in ('untrusted', 'partial'):
+                            trust = trust_status
+                        elif tape.get('ltfs_verified_at') or trust_status in ('verified', 'trusted'):
                             trust = "verified"
-                        if tape.get('status') == 'available':
+                        elif tape.get('status') in ('available', 'full', 'in_use'):
                             trust = "online"
                     
                     nodes.append({

@@ -17,7 +17,9 @@ def initiate_restore():
         data = request.get_json() or {}
         success, result = restore_service.initiate_restore(data)
         if not success:
-            return error_response(result.get("message"), code=result.get("code"), status_code=400)
+            code = result.get("code")
+            status = 501 if code == "not_implemented" else 400
+            return error_response(result.get("message"), code=code, status_code=status)
         return success_response(data=result)
     except Exception as e:
         return error_response(str(e))

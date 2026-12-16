@@ -15,8 +15,8 @@ export interface ApiResponse<T> {
 export interface Job {
     id: number
     name: string
-    status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'queued' | 'waiting_for_drive' | 'queued_waiting_media'
-    type: 'backup' | 'restore' | 'duplicate' | 'verify' | 'archive' | 'tape_wipe' | 'tape_format' | 'tape_move' | 'tape_export' | 'tape_import' | 'diagnostics_run' | 'library_force_unload'
+    status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'queued' | 'waiting_for_drive' | 'queued_waiting_media' | 'warning' | 'error' | 'paused' | 'aborted'
+    type?: 'backup' | 'restore' | 'duplicate' | 'verify' | 'archive' | 'tape_wipe' | 'tape_format' | 'tape_move' | 'tape_export' | 'tape_import' | 'diagnostics_run' | 'library_force_unload' | string
     progress: number
     created_at: string
     started_at?: string
@@ -42,6 +42,9 @@ export interface Job {
     preflight_passed?: boolean
     pre_job_hook?: string
     post_job_hook?: string
+    error?: string
+    error_message?: string
+    status_message?: string
 }
 
 export interface Tape {
@@ -97,7 +100,7 @@ export interface GraphNode {
     id: string
     type: 'set' | 'snapshot' | 'tape'
     label: string
-    trust?: 'verified' | 'online' | 'unknown'
+    trust?: 'verified' | 'online' | 'unknown' | 'partial' | 'untrusted'
     data?: any
 }
 
@@ -764,24 +767,36 @@ export class ApiClient {
             body: JSON.stringify({ tape_barcode: tapeBarcode })
         })
     }
+    async importCatalogFile(catalog: Record<string, unknown>, allowUntrusted = false) {
+        return this.request<{ message: string; catalog_info: any }>('/api/catalog/import-file', {
+            method: 'POST',
+            body: JSON.stringify({ catalog, allow_untrusted: allowUntrusted })
+        })
+    }
     async syncCatalog() {
         return this.request<{ message: string; results: string[] }>('/api/catalog/sync', {
             method: 'POST'
         })
     }
 
-    // Sourcesaster Recovery
+    // Disaster Recovery
     async scanTapeForCatalog(tapeBarcode: string) {
-        return this.request<{ catalog: any; trust_level: string; verification_message: string }>('/api/recovery/scan-tape', {
+        return this.request<{ catalog: any; catalogs?: any[]; trust_level: string; verification_message: string }>('/api/recovery/scan-tape', {
             method: 'POST',
             body: JSON.stringify({ tape_barcode: tapeBarcode })
         })
     }
 
+    async importScannedCatalog() {
+        return this.request<{ files_imported: number; message?: string }>('/api/recovery/import', {
+            method: 'POST'
+        })
+    }
+
     async startEmergencyDump(tapeBarcode: string, destination: string) {
-        return this.request<{ job_id: number; message: string }>('/api/recovery/emergency-dump', {
+        return this.request<{ job_id: number; message?: string }>('/api/recovery/emergency-dump', {
             method: 'POST',
-            body: JSON.stringify({ tape_barcode: tapeBarcode, destination_path: destination })
+            body: JSON.stringify({ barcode: tapeBarcode, destination })
         })
     }
 
@@ -793,11 +808,11 @@ export class ApiClient {
     }
 
     async getRecoveryStatus() {
-        return this.request<{ status: string; progress: number; current_stage: string }>('/api/recovery/status')
+        return this.request<{ status: string; catalogs_discovered?: number; trust_results?: Record<string, any> }>('/api/recovery/status')
     }
 
     async getExternalCatalogBackups() {
-        return this.request<{ backups: any[] }>('/api/catalog/backups')
+        return this.request<{ backups: any[] }>('/api/catalog/external-backups')
     }
 
     // Sources

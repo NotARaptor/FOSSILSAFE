@@ -2,13 +2,31 @@ import { useState } from "react"
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
 import { useDemoMode } from "@/lib/demoMode"
+import { formatLocalTimestamp, formatStorageBytes } from "@/lib/format"
+import { isEligibleDataTape } from "@/lib/media"
 
 type WizardStep = 'source' | 'scan' | 'review' | 'rebuild' | 'success'
 
 interface CatalogRebuildWizardProps {
     isOpen: boolean
     onClose: () => void
-    tapes?: Array<{ barcode: string; alias?: string; status: string }>
+    tapes?: Array<{ barcode: string; alias?: string; status: string; is_cleaning_tape?: boolean; is_placeholder?: boolean }>
+}
+
+interface DiscoveredCatalogReview {
+    mode: 'single' | 'all'
+    tapeLabel: string
+    trustLevel?: string
+    verificationMessage?: string
+    catalogs: any[]
+    librarySummary?: {
+        tapes_scanned: number
+        catalogs_found: number
+        backup_sets: number
+        total_files: number
+        total_bytes: number
+        trust_summary?: { trusted: number; partial: number; untrusted: number }
+    }
 }
 
 export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: CatalogRebuildWizardProps) {
@@ -17,10 +35,12 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
     const [selectedTape, setSelectedTape] = useState('')
     const [scanMode, setScanMode] = useState<'single' | 'all'>('single')
     const [isScanning, setIsScanning] = useState(false)
-    const [scanProgress, setScanProgress] = useState(0)
-    const [scanResult, setScanResult] = useState<any>(null)
+    const [scanResult, setScanResult] = useState<DiscoveredCatalogReview | null>(null)
     const [isRebuilding, setIsRebuilding] = useState(false)
+    const [importedFilesCount, setImportedFilesCount] = useState<number | null>(null)
     const [error, setError] = useState('')
+
+    const eligibleTapes = tapes.filter((t) => isEligibleDataTape(t, 'write'))
 
     const steps: WizardStep[] = ['source', 'scan', 'review', 'rebuild', 'success']
     const currentStepIndex = steps.indexOf(step)
@@ -31,143 +51,166 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
         setSelectedTape('')
         setScanMode('single')
         setIsScanning(false)
-        setScanProgress(0)
         setScanResult(null)
         setIsRebuilding(false)
+        setImportedFilesCount(null)
         setError('')
     }
 
     const handleClose = () => {
-        if (isScanning || isRebuilding) return // Prevent closing during active ops
+        if (isScanning || isRebuilding) return
         resetWizard()
         onClose()
     }
 
     const startScan = async () => {
-        if (scanMode === 'all') {
-            startRebuild()
+        if (scanMode === 'single' && !selectedTape) return
+        if (scanMode === 'all' && !isDemoMode && eligibleTapes.length === 0) {
+            setError('No eligible data tapes available to scan')
             return
         }
 
-        if (!selectedTape) return
         setStep('scan')
         setIsScanning(true)
-        setScanProgress(0)
         setError('')
 
         if (isDemoMode) {
-            // Simulate scan
-            const interval = setInterval(() => {
-                setScanProgress(prev => {
-                    if (prev >= 100) {
-                        clearInterval(interval)
-                        setIsScanning(false)
-                        setScanResult({
-                            snapshots: [
-                                { id: 'snap_01', date: '2023-10-15', size: '1.2 TB', files: 15420 },
-                                { id: 'snap_02', date: '2023-11-20', size: '0.8 TB', files: 8900 }
-                            ],
-                            tape_label: 'ARCHIVE_2023'
-                        })
-                        setStep('review')
-                        return 100
-                    }
-                    return prev + 5
-                })
-            }, 100)
-        } else {
-            try {
-                const res = await api.scanTapeForCatalog(selectedTape)
-                if (res.success && res.data) {
-                    setScanResult(res.data.catalog)
-                    setStep('review')
-                } else {
-                    throw new Error(res.error || 'Scan failed')
+            await new Promise((r) => setTimeout(r, 400))
+            setIsScanning(false)
+            setScanResult({
+                mode: scanMode,
+                tapeLabel: selectedTape || 'DEMO-LIBRARY',
+                trustLevel: 'trusted',
+                verificationMessage: 'Verified demo catalog',
+                catalogs: [
+                    {
+                        job_id: 1,
+                        backup_set_id: 'set-demo-01',
+                        created_at: '2026-12-15T10:00:00Z',
+                        total_files: 15420,
+                        total_bytes: 1024 * 1024 * 1024,
+                        _trust_level: 'trusted',
+                    },
+                ],
+            })
+            setStep('review')
+            return
+        }
+
+        try {
+            if (scanMode === 'all') {
+                const res = await api.rebuildCatalog({ scan_all: true })
+                if (!res.success || !res.data) {
+                    throw new Error(res.error || 'Library catalog scan failed')
                 }
-            } catch (err) {
-                setError(err instanceof Error ? err.message : 'Scan failed')
-                setStep('source')
-            } finally {
-                setIsScanning(false)
+                setScanResult({
+                    mode: 'all',
+                    tapeLabel: `Library Scan (${res.data.tapes_scanned ?? eligibleTapes.length} Tapes)`,
+                    catalogs: [],
+                    librarySummary: res.data,
+                })
+                setStep('review')
+            } else {
+                const res = await api.scanTapeForCatalog(selectedTape)
+                if (!res.success || !res.data) {
+                    throw new Error(res.error || 'Tape catalog scan failed')
+                }
+                const catalogs = res.data.catalogs && res.data.catalogs.length > 0
+                    ? res.data.catalogs
+                    : (res.data.catalog ? [res.data.catalog] : [])
+                setScanResult({
+                    mode: 'single',
+                    tapeLabel: selectedTape,
+                    trustLevel: res.data.trust_level,
+                    verificationMessage: res.data.verification_message,
+                    catalogs,
+                })
+                setStep('review')
             }
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Scan failed')
+            setStep('source')
+        } finally {
+            setIsScanning(false)
         }
     }
 
-    const startRebuild = async () => {
+    const startImport = async () => {
         setStep('rebuild')
         setIsRebuilding(true)
         setError('')
 
         if (isDemoMode) {
-            // Simulate rebuild
-            setTimeout(() => {
-                setIsRebuilding(false)
-                setStep('success')
-            }, 2000)
-        } else {
-            try {
-                const params = scanMode === 'all'
-                    ? { scan_all: true }
-                    : { tape_barcodes: [selectedTape] }
+            await new Promise((r) => setTimeout(r, 400))
+            setImportedFilesCount(15420)
+            setIsRebuilding(false)
+            setStep('success')
+            return
+        }
 
-                const res = await api.rebuildCatalog(params)
-                if (res.success) {
-                    setStep('success')
-                } else {
-                    throw new Error(res.error || 'Rebuild failed')
-                }
-            } catch (err) {
-                setError(err instanceof Error ? err.message : 'Rebuild failed')
-                setStep(scanMode === 'all' ? 'source' : 'review')
-            } finally {
-                setIsRebuilding(false)
+        try {
+            const res = await api.importScannedCatalog()
+            if (!res.success || !res.data) {
+                throw new Error(res.error || 'Failed to import scanned catalogs')
             }
+            setImportedFilesCount(res.data.files_imported ?? 0)
+            setStep('success')
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Import failed')
+            setStep('review')
+        } finally {
+            setIsRebuilding(false)
         }
     }
 
     if (!isOpen) return null
 
+    const canImport = Boolean(
+        scanResult &&
+        ((scanResult.mode === 'single' && scanResult.catalogs.length > 0) ||
+            (scanResult.mode === 'all' && (scanResult.librarySummary?.catalogs_found ?? 0) > 0))
+    )
+
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="catalog-rebuild-title">
             <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={handleClose} />
 
-            <div className="relative w-full max-w-2xl mx-4 bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden">
-                {/* Progress Bar */}
+            <div className="relative w-full max-w-2xl bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden">
                 <div className="h-1 bg-[#27272a]">
                     <div className="h-full bg-primary transition-all duration-300" style={{ width: `${progress}%` }} />
                 </div>
 
-                {/* Header */}
                 <div className="flex items-center justify-between px-6 py-4 border-b border-[#27272a]">
                     <div className="flex items-center gap-3">
                         <span className="material-symbols-outlined text-primary">medical_services</span>
                         <div>
-                            <h2 className="text-sm font-bold text-white uppercase tracking-wider">Catalog Rebuild Wizard</h2>
-                            <p className="text-[10px] text-[#71717a] font-mono uppercase">Step {currentStepIndex + 1} of {steps.length}</p>
+                            <h2 id="catalog-rebuild-title" className="text-sm font-bold text-white uppercase tracking-wider">Catalog Rebuild Wizard</h2>
+                            <p className="text-[10px] text-[#a1a1aa] font-mono uppercase">Step {currentStepIndex + 1} of {steps.length}</p>
                         </div>
                     </div>
-                    <button onClick={handleClose} className="text-[#71717a] hover:text-white transition-colors">
-                        <span className="material-symbols-outlined">close</span>
-                    </button>
+                    {!isScanning && !isRebuilding && (
+                        <button type="button" onClick={handleClose} aria-label="Close catalog rebuild wizard" className="text-[#a1a1aa] hover:text-white transition-colors">
+                            <span className="material-symbols-outlined">close</span>
+                        </button>
+                    )}
                 </div>
 
-                {/* Content */}
-                <div className="p-6 min-h-[320px]">
+                <div className="p-6 min-h-[320px] max-h-[70vh] overflow-y-auto custom-scrollbar">
                     {error && (
-                        <div className="mb-4 p-3 rounded bg-destructive/10 border border-destructive/20 text-destructive text-xs">
+                        <div role="alert" className="mb-4 p-3 rounded bg-destructive/10 border border-destructive/30 text-destructive-text text-xs">
                             {error}
                         </div>
                     )}
 
-                    {/* Step 1: Source */}
                     {step === 'source' && (
                         <div className="space-y-4">
                             <div className="text-center mb-6">
-                                <h3 className="text-lg font-semibold text-white">Select Source Tape</h3>
-                                <p className="text-xs text-[#71717a] mt-1">Select the tape containing the catalog metadata or backup data</p>
+                                <h3 className="text-lg font-semibold text-white">Select Scan Scope</h3>
+                                <p className="text-xs text-[#a1a1aa] mt-1">Scan embedded catalog manifests from verified LTFS data cartridges</p>
                             </div>
                             <div className="flex gap-4 mb-6">
                                 <button
+                                    type="button"
                                     onClick={() => setScanMode('single')}
                                     className={cn(
                                         "flex-1 p-4 rounded border transition-all text-left",
@@ -178,9 +221,10 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
                                         <div className={cn("size-2 rounded-full", scanMode === 'single' ? "bg-primary" : "bg-[#3f3f46]")} />
                                         <span className="text-xs font-bold text-white uppercase tracking-wider">Single Tape</span>
                                     </div>
-                                    <p className="text-[10px] text-[#71717a]">Fast scan of a specific, known tape.</p>
+                                    <p className="text-[11px] text-[#a1a1aa]">Scan a specific data cartridge.</p>
                                 </button>
                                 <button
+                                    type="button"
                                     onClick={() => setScanMode('all')}
                                     className={cn(
                                         "flex-1 p-4 rounded border transition-all text-left",
@@ -191,108 +235,151 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
                                         <div className={cn("size-2 rounded-full", scanMode === 'all' ? "bg-primary" : "bg-[#3f3f46]")} />
                                         <span className="text-xs font-bold text-white uppercase tracking-wider">Full Library</span>
                                     </div>
-                                    <p className="text-[10px] text-[#71717a]">Iterative scan of all tapes in inventory.</p>
+                                    <p className="text-[11px] text-[#a1a1aa]">Scan all eligible data cartridges in slots.</p>
                                 </button>
                             </div>
 
                             {scanMode === 'single' && (
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Tape Barcode</label>
+                                    <label htmlFor="rebuild-tape-select" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">
+                                        Data Tape Barcode
+                                    </label>
                                     <select
+                                        id="rebuild-tape-select"
                                         value={selectedTape}
                                         onChange={(e) => setSelectedTape(e.target.value)}
                                         className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-3 text-sm font-mono text-white focus:border-primary/50 outline-none transition-all"
                                     >
-                                        <option value="">Select a tape...</option>
-                                        {tapes.map(t => (
-                                            <option key={t.barcode} value={t.barcode}>{t.barcode} {t.alias ? `(${t.alias})` : ''}</option>
+                                        <option value="">Select a data tape...</option>
+                                        {eligibleTapes.map(t => (
+                                            <option key={t.barcode} value={t.barcode}>
+                                                {t.barcode} {t.alias ? `(${t.alias})` : ''}
+                                            </option>
                                         ))}
-                                        {isDemoMode && tapes.length === 0 && (
-                                            <option value="TAPE_RECOVERY_01">TAPE_RECOVERY_01 (Emergency Backup)</option>
-                                        )}
                                     </select>
                                 </div>
                             )}
 
                             {scanMode === 'all' && (
                                 <div className="p-4 bg-primary/5 border border-primary/20 rounded">
-                                    <div className="text-xs font-bold text-white uppercase mb-2">Library Scan Summary</div>
-                                    <div className="flex justify-between items-center text-[10px] text-[#71717a]">
-                                        <span>Total Tapes Found:</span>
-                                        <span className="text-white font-mono">{tapes.length || (isDemoMode ? 8 : 0)}</span>
+                                    <div className="text-xs font-bold text-white uppercase mb-2">Library Scan Scope</div>
+                                    <div className="flex justify-between items-center text-[11px] text-[#a1a1aa]">
+                                        <span>Eligible Data Cartridges:</span>
+                                        <span className="text-white font-mono">{eligibleTapes.length}</span>
                                     </div>
                                 </div>
                             )}
-                            <div className="p-4 bg-warning/5 border border-warning/20 rounded text-warning text-xs mt-4">
+
+                            <div className="p-4 bg-amber-500/5 border border-amber-500/20 rounded text-amber-300 text-xs mt-4">
                                 <div className="flex items-center gap-2 font-bold mb-1 uppercase tracking-wider text-[10px]">
                                     <span className="material-symbols-outlined text-sm">warning</span>
-                                    Warning
+                                    Drive Reservation Notice
                                 </div>
-                                Scanning a tape can take several hours depending on the tape generation and amount of data.
-                                The drive will be locked during this process.
+                                Reading embedded LTFS catalogs locks Drive 0 for the duration of the scan. Cleaning tapes and empty drive slots are excluded automatically.
                             </div>
                         </div>
                     )}
 
-                    {/* Step 2: Scan */}
                     {step === 'scan' && (
                         <div className="flex flex-col items-center justify-center h-full py-12 space-y-6">
-                            <div className="relative size-24 flex items-center justify-center">
-                                <svg className="size-full -rotate-90" viewBox="0 0 36 36">
-                                    <path className="text-[#27272a]" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke="currentColor" strokeWidth="2" />
-                                    <path className="text-primary transition-all duration-300 ease-linear" strokeDasharray={`${scanProgress}, 100`} d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke="currentColor" strokeWidth="2" />
-                                </svg>
-                                <span className="absolute text-xl font-mono font-bold text-white">{scanProgress}%</span>
-                            </div>
+                            <span className="material-symbols-outlined text-5xl text-primary animate-spin">sync</span>
                             <div className="text-center">
-                                <h3 className="text-lg font-bold text-white animate-pulse">Scanning Tape...</h3>
-                                <p className="text-xs text-[#71717a] font-mono mt-2">Reading headers and metadata blocks</p>
+                                <h3 className="text-lg font-bold text-white">Scanning Cartridge{scanMode === 'all' ? 's' : ''}...</h3>
+                                <p className="text-xs text-[#a1a1aa] font-mono mt-2">
+                                    {scanMode === 'all' ? 'Reading LTFS catalog manifests across eligible library media' : `Mounting ${selectedTape} and verifying embedded catalogs`}
+                                </p>
                             </div>
                         </div>
                     )}
 
-                    {/* Step 3: Review */}
                     {step === 'review' && scanResult && (
                         <div className="space-y-4">
-                            <div className="text-center mb-6">
+                            <div className="text-center mb-4">
                                 <h3 className="text-lg font-semibold text-white">Scan Complete</h3>
-                                <p className="text-xs text-[#71717a] mt-1">Found the following recoverble data</p>
+                                <p className="text-xs text-[#a1a1aa] mt-1">
+                                    {scanResult.verificationMessage || 'Review discovered catalog entries before importing into the appliance database'}
+                                </p>
                             </div>
-                            <div className="bg-[#09090b] border border-[#27272a] rounded-lg p-4">
-                                <div className="flex justify-between items-center mb-4 border-b border-[#27272a] pb-2">
-                                    <span className="text-[10px] text-[#71717a] uppercase tracking-wider">Tape Label</span>
-                                    <span className="text-sm font-mono text-white font-bold">{scanResult.tape_label || selectedTape}</span>
+
+                            <div className="bg-[#09090b] border border-[#27272a] rounded-lg p-4 space-y-3">
+                                <div className="flex justify-between items-center border-b border-[#27272a] pb-2">
+                                    <span className="text-[10px] text-[#a1a1aa] uppercase tracking-wider">Scope</span>
+                                    <div className="flex items-center gap-2">
+                                        {scanResult.trustLevel && (
+                                            <span className={cn(
+                                                'px-2 py-0.5 rounded text-[10px] font-mono uppercase',
+                                                scanResult.trustLevel === 'trusted' ? 'bg-primary/15 text-primary' : 'bg-amber-500/15 text-amber-300'
+                                            )}>
+                                                {scanResult.trustLevel}
+                                            </span>
+                                        )}
+                                        <span className="text-sm font-mono text-white font-bold">{scanResult.tapeLabel}</span>
+                                    </div>
                                 </div>
-                                <div className="space-y-2">
-                                    {scanResult.snapshots?.map((snap: any, i: number) => (
-                                        <div key={i} className="flex justify-between items-center bg-[#18181b] p-3 rounded border border-[#27272a]">
-                                            <div>
-                                                <div className="text-xs font-bold text-white uppercase">Snapshot {snap.id}</div>
-                                                <div className="text-[10px] text-[#71717a]">{snap.date}</div>
-                                            </div>
-                                            <div className="text-right">
-                                                <div className="text-xs font-mono text-primary">{snap.size}</div>
-                                                <div className="text-[10px] text-[#71717a]">{snap.files} files</div>
-                                            </div>
+
+                                {scanResult.librarySummary ? (
+                                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
+                                        <div className="bg-[#18181b] p-3 rounded border border-[#27272a]">
+                                            <div className="text-[10px] text-[#a1a1aa] uppercase">Tapes</div>
+                                            <div className="text-sm font-mono text-white font-bold">{scanResult.librarySummary.tapes_scanned}</div>
                                         </div>
-                                    ))}
-                                </div>
+                                        <div className="bg-[#18181b] p-3 rounded border border-[#27272a]">
+                                            <div className="text-[10px] text-[#a1a1aa] uppercase">Catalogs</div>
+                                            <div className="text-sm font-mono text-white font-bold">{scanResult.librarySummary.catalogs_found}</div>
+                                        </div>
+                                        <div className="bg-[#18181b] p-3 rounded border border-[#27272a]">
+                                            <div className="text-[10px] text-[#a1a1aa] uppercase">Files</div>
+                                            <div className="text-sm font-mono text-primary font-bold">{scanResult.librarySummary.total_files}</div>
+                                        </div>
+                                        <div className="bg-[#18181b] p-3 rounded border border-[#27272a]">
+                                            <div className="text-[10px] text-[#a1a1aa] uppercase">Bytes</div>
+                                            <div className="text-sm font-mono text-white font-bold">{formatStorageBytes(scanResult.librarySummary.total_bytes || 0)}</div>
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div className="space-y-2">
+                                        {scanResult.catalogs.length === 0 ? (
+                                            <div className="text-xs text-[#a1a1aa] py-4 text-center">No catalogs found on {scanResult.tapeLabel}.</div>
+                                        ) : (
+                                            scanResult.catalogs.map((cat: any, i: number) => {
+                                                const filesCount = cat.total_files ?? cat.files?.length ?? 0
+                                                const bytesCount = cat.total_bytes ?? 0
+                                                const createdAt = cat.created_at || cat.timestamp || ''
+                                                return (
+                                                    <div key={i} className="flex justify-between items-center gap-3 bg-[#18181b] p-3 rounded border border-[#27272a]">
+                                                        <div className="min-w-0">
+                                                            <div className="text-xs font-bold text-white uppercase font-mono truncate">
+                                                                JOB-{cat.job_id ?? i} · Set {cat.backup_set_id || 'Unknown'}
+                                                            </div>
+                                                            <div className="text-[10px] text-[#a1a1aa]">
+                                                                {createdAt ? formatLocalTimestamp(createdAt) : cat._catalog_file || 'Embedded Catalog'}
+                                                                {cat._trust_level ? ` · Trust: ${cat._trust_level}` : ''}
+                                                            </div>
+                                                        </div>
+                                                        <div className="text-right shrink-0">
+                                                            <div className="text-xs font-mono text-primary">{formatStorageBytes(bytesCount)}</div>
+                                                            <div className="text-[10px] text-[#a1a1aa]">{filesCount} files</div>
+                                                        </div>
+                                                    </div>
+                                                )
+                                            })
+                                        )}
+                                    </div>
+                                )}
                             </div>
                         </div>
                     )}
 
-                    {/* Step 4: Rebuild */}
                     {step === 'rebuild' && (
                         <div className="flex flex-col items-center justify-center h-full py-12 space-y-6">
                             <span className="material-symbols-outlined text-5xl text-primary animate-spin">sync</span>
                             <div className="text-center">
-                                <h3 className="text-lg font-bold text-white">Rebuilding Catalog...</h3>
-                                <p className="text-xs text-[#71717a] font-mono mt-2">Importing metadata into database</p>
+                                <h3 className="text-lg font-bold text-white">Importing Discovered Catalogs...</h3>
+                                <p className="text-xs text-[#a1a1aa] font-mono mt-2">Writing verified metadata records into appliance catalog DB</p>
                             </div>
                         </div>
                     )}
 
-                    {/* Step 5: Success */}
                     {step === 'success' && (
                         <div className="flex flex-col items-center justify-center h-full py-12 space-y-6">
                             <div className="size-20 rounded-full bg-primary/10 flex items-center justify-center border border-primary/20">
@@ -300,27 +387,29 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
                             </div>
                             <div className="text-center">
                                 <h3 className="text-xl font-bold text-white">Rebuild Complete</h3>
-                                <p className="text-sm text-[#71717a] mt-2">The catalog has been successfully updated.</p>
+                                <p className="text-sm text-[#a1a1aa] mt-2">
+                                    Imported {importedFilesCount ?? 0} file{(importedFilesCount ?? 0) === 1 ? '' : 's'} into the catalog database.
+                                </p>
                             </div>
                         </div>
                     )}
                 </div>
 
-                {/* Footer */}
                 <div className="flex items-center justify-between px-6 py-4 border-t border-[#27272a] bg-[#09090b]">
                     {step !== 'scan' && step !== 'rebuild' && step !== 'success' && (
-                        <button onClick={handleClose} className="px-4 py-2 text-[#71717a] hover:text-white text-xs font-bold uppercase tracking-wider transition-colors">
+                        <button type="button" onClick={handleClose} className="px-4 py-2 text-[#a1a1aa] hover:text-white text-xs font-bold uppercase tracking-wider transition-colors">
                             Cancel
                         </button>
                     )}
                     <div className="flex gap-2 ml-auto">
                         {step === 'source' && (
                             <button
-                                onClick={startScan}
-                                disabled={scanMode === 'single' && !selectedTape}
+                                type="button"
+                                onClick={() => void startScan()}
+                                disabled={scanMode === 'single' ? !selectedTape : (!isDemoMode && eligibleTapes.length === 0)}
                                 className={cn(
-                                    "px-6 py-2 bg-primary hover:bg-green-400 text-black text-xs font-bold uppercase tracking-wider rounded transition-all shadow-[0_4px_12px_rgba(25,230,100,0.2)]",
-                                    (scanMode === 'single' && !selectedTape) && "opacity-50 cursor-not-allowed"
+                                    "px-6 py-2 bg-primary hover:bg-green-400 text-black text-xs font-bold uppercase tracking-wider rounded transition-all",
+                                    (scanMode === 'single' ? !selectedTape : (!isDemoMode && eligibleTapes.length === 0)) && "opacity-50 cursor-not-allowed"
                                 )}
                             >
                                 {scanMode === 'all' ? 'Start Library Scan' : 'Start Scan'}
@@ -328,16 +417,19 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
                         )}
                         {step === 'review' && (
                             <button
-                                onClick={startRebuild}
-                                className="px-6 py-2 bg-primary hover:bg-green-400 text-black text-xs font-bold uppercase tracking-wider rounded transition-all shadow-[0_4px_12px_rgba(25,230,100,0.2)]"
+                                type="button"
+                                onClick={() => void startImport()}
+                                disabled={!canImport}
+                                className="px-6 py-2 bg-primary hover:bg-green-400 text-black text-xs font-bold uppercase tracking-wider rounded transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                                 Import to Catalog
                             </button>
                         )}
                         {step === 'success' && (
                             <button
+                                type="button"
                                 onClick={handleClose}
-                                className="px-6 py-2 bg-primary hover:bg-green-400 text-black text-xs font-bold uppercase tracking-wider rounded transition-all shadow-[0_4px_12px_rgba(25,230,100,0.2)]"
+                                className="px-6 py-2 bg-primary hover:bg-green-400 text-black text-xs font-bold uppercase tracking-wider rounded transition-all"
                             >
                                 Close Wizard
                             </button>
