@@ -2,6 +2,8 @@ import { useState } from "react"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { useDemoMode } from "@/lib/demoMode"
+import { AppIcon } from "@/components/ui/AppIcon"
+import { Modal } from "@/components/ui/Modal"
 
 interface CatalogExportModalProps {
     isOpen: boolean
@@ -47,19 +49,20 @@ export default function CatalogExportModal({ isOpen, onClose, tapes }: CatalogEx
         onClose()
     }
 
-    if (!isOpen) return null
-
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
-            <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={reset} />
-            <div className="relative w-full max-w-md bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl p-6">
+        <Modal
+            isOpen={isOpen}
+            onClose={reset}
+            ariaLabel="Export Catalog"
+            panelClassName="w-full max-w-md bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl p-6"
+        >
                 <div className="flex justify-between items-center mb-6">
                     <h2 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                        <span className="material-symbols-outlined text-primary">save</span>
+                        <AppIcon name="save" className="text-primary text-lg" />
                         Export Catalog
                     </h2>
-                    <button onClick={reset} className="text-[#71717a] hover:text-white">
-                        <span className="material-symbols-outlined">close</span>
+                    <button type="button" aria-label="Close export catalog modal" onClick={reset} className="text-[#a1a1aa] hover:text-white">
+                        <AppIcon name="close" className="text-lg" />
                     </button>
                 </div>
 
@@ -101,7 +104,7 @@ export default function CatalogExportModal({ isOpen, onClose, tapes }: CatalogEx
                             >
                                 {isExporting ? (
                                     <>
-                                        <span className="material-symbols-outlined text-sm animate-spin">sync</span>
+                                        <AppIcon name="sync" className="text-sm animate-spin" />
                                         Exporting...
                                     </>
                                 ) : (
@@ -114,13 +117,14 @@ export default function CatalogExportModal({ isOpen, onClose, tapes }: CatalogEx
                     <div className="text-center py-4">
                         <div className={cn(
                             "size-16 rounded-full flex items-center justify-center mx-auto mb-4 border",
-                            result.success ? "bg-primary/10 border-primary/20 text-primary" : "bg-destructive/10 border-destructive/20 text-destructive"
+                            result.success ? "bg-primary/10 border-primary/20 text-primary" : "bg-destructive/15 border-destructive/30 text-destructive-text"
                         )}>
-                            <span className="material-symbols-outlined text-4xl">{result.success ? 'check' : 'error'}</span>
+                            <AppIcon name={result.success ? 'check' : 'error'} className="text-4xl" />
                         </div>
                         <h3 className="text-white font-bold mb-2">{result.success ? 'Export Complete' : 'Export Failed'}</h3>
                         <p className="text-xs text-[#71717a] mb-6">{result.message}</p>
                         <button
+                            type="button"
                             onClick={reset}
                             className="w-full py-2 bg-[#27272a] hover:bg-[#3f3f46] text-white text-xs font-bold uppercase tracking-wider rounded transition-colors"
                         >
@@ -128,7 +132,6 @@ export default function CatalogExportModal({ isOpen, onClose, tapes }: CatalogEx
                         </button>
                     </div>
                 )}
-            </div>
-        </div>
+        </Modal>
     )
 }

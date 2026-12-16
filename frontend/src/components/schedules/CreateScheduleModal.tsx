@@ -4,6 +4,8 @@ import { cn } from "@/lib/utils"
 import { useDemoMode } from "@/lib/demoMode"
 import { getDisplayTimeZone } from "@/lib/format"
 import { buildCronFromForm, getSourceType, isScheduleSupportedSource, ScheduleFrequency } from "@/lib/schedule"
+import { AppIcon } from "@/components/ui/AppIcon"
+import { Modal } from "@/components/ui/Modal"
 
 interface CreateScheduleModalProps {
     isOpen: boolean
@@ -119,21 +121,22 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
         }
     }
 
-    if (!isOpen) return null
-
     const cronPreview = buildCronFromForm(frequency, time, dayOfWeek, customCron)
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="create-schedule-title">
-            <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={handleClose} />
-            <div className="relative w-full max-w-lg bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+        <Modal
+            isOpen={isOpen}
+            onClose={handleClose}
+            titleId="create-schedule-title"
+            panelClassName="w-full max-w-lg bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+        >
                 <div className="flex items-center justify-between px-6 py-4 border-b border-[#27272a]">
                     <h2 id="create-schedule-title" className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                        <span className="material-symbols-outlined text-primary">calendar_add_on</span>
+                        <AppIcon name="calendar_add_on" className="text-primary text-lg" />
                         Create Schedule
                     </h2>
                     <button type="button" onClick={handleClose} aria-label="Close create schedule modal" className="text-[#a1a1aa] hover:text-white">
-                        <span className="material-symbols-outlined">close</span>
+                        <AppIcon name="close" className="text-lg" />
                     </button>
                 </div>
 
@@ -338,7 +341,6 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
                         {isSubmitting ? 'Creating...' : 'Create Schedule'}
                     </button>
                 </div>
-            </div>
-        </div>
+        </Modal>
     )
 }

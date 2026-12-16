@@ -15,6 +15,7 @@ import { useToast } from "@/contexts/ToastContext"
 import CreateJobWizard from "@/components/CreateJobWizard"
 import { ContextPanel } from "@/components/ContextPanel"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
+import { AppIcon } from "@/components/ui/AppIcon"
 import { CassetteTape } from "lucide-react"
 
 const MOCK_JOBS = [
@@ -295,14 +296,14 @@ export default function JobsPage() {
             {loading ? (
                 <div className="flex items-center justify-center h-96">
                     <div className="flex flex-col items-center gap-4">
-                        <span className="material-symbols-outlined text-4xl text-primary animate-spin">sync</span>
+                        <AppIcon name="sync" className="text-4xl text-primary animate-spin" />
                         <span className="text-muted-foreground font-mono text-sm uppercase tracking-wider">Loading Jobs...</span>
                     </div>
                 </div>
             ) : error && jobs.length === 0 ? (
                 <div className="flex items-center justify-center h-96">
                     <div className="flex flex-col items-center gap-4 text-center">
-                        <span className="material-symbols-outlined text-4xl text-destructive-text">error</span>
+                        <AppIcon name="error" className="text-4xl text-destructive-text" />
                         <span className="text-white font-bold">Failed to Load Jobs</span>
                         <span className="text-[#a1a1aa] text-sm">{error}</span>
                         <button
@@ -330,7 +331,7 @@ export default function JobsPage() {
                             onClick={() => setShowCreateWizard(true)}
                             className="flex items-center gap-2 bg-primary hover:bg-green-400 text-black px-4 py-2 rounded text-[10px] font-bold transition-all shadow-[0_4px_12px_rgba(25,230,100,0.25)] uppercase tracking-widest"
                         >
-                            <span className="material-symbols-outlined text-[18px]">add</span>
+                            <AppIcon name="add" className="text-[18px]" />
                             Queue New Job
                         </button>
                     </header>
@@ -371,7 +372,7 @@ export default function JobsPage() {
                     {displayedJobs.length === 0 ? (
                         <div className="flex items-center justify-center h-64 border border-[#27272a] rounded bg-[#121214]/50">
                             <div className="text-center space-y-2">
-                                <span className="material-symbols-outlined text-4xl text-[#a1a1aa]">inbox</span>
+                                <AppIcon name="inbox" className="text-4xl text-[#a1a1aa]" />
                                 <p className="text-[#a1a1aa] text-sm">No {statusFilter === 'all' ? '' : `${statusFilter} `}jobs found</p>
                                 {statusFilter !== 'all' && jobCounts.all > 0 && (
                                     <button
@@ -424,16 +425,17 @@ export default function JobsPage() {
                                                     </td>
                                                     <td className="px-6 py-4">
                                                         <div className="flex items-center gap-2 text-white/90">
-                                                            <span className={cn(
-                                                                "material-symbols-outlined text-[18px]",
-                                                                isActive ? "text-primary" : "text-[#a1a1aa]"
-                                                            )}>
-                                                                {typeLabel.toLowerCase().includes('backup') || typeLabel.toLowerCase().includes('archive')
+                                                            <AppIcon
+                                                                name={typeLabel.toLowerCase().includes('backup') || typeLabel.toLowerCase().includes('archive')
                                                                     ? 'backup'
                                                                     : typeLabel.toLowerCase().includes('restore')
                                                                       ? 'settings_backup_restore'
                                                                       : 'manufacturing'}
-                                                            </span>
+                                                                className={cn(
+                                                                    "text-[18px]",
+                                                                    isActive ? "text-primary" : "text-[#a1a1aa]"
+                                                                )}
+                                                            />
                                                             <span className="text-[10px] font-bold uppercase tracking-wider">{typeLabel}</span>
                                                         </div>
                                                     </td>
@@ -481,9 +483,7 @@ export default function JobsPage() {
                                                             aria-label={job.expanded ? `Collapse JOB-${job.id}` : `Expand JOB-${job.id}`}
                                                             className="text-[#a1a1aa] hover:text-white transition-transform"
                                                         >
-                                                            <span className="material-symbols-outlined text-lg transition-transform block" style={{ transform: job.expanded ? 'rotate(180deg)' : 'none' }}>
-                                                                expand_more
-                                                            </span>
+                                                            <AppIcon name="expand_more" className="text-lg transition-transform block" style={{ transform: job.expanded ? 'rotate(180deg)' : 'none' }} />
                                                         </button>
                                                     </td>
                                                 </tr>
@@ -494,7 +494,7 @@ export default function JobsPage() {
                                                                 <div className="flex-1 flex flex-col gap-3 min-h-[200px]">
                                                                     <div className="flex items-center justify-between">
                                                                         <div className="flex items-center gap-2 px-1">
-                                                                            <span className="material-symbols-outlined text-[#a1a1aa] text-[16px]">terminal</span>
+                                                                            <AppIcon name="terminal" className="text-[#a1a1aa] text-[16px]" />
                                                                             <span className="text-[10px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Execution Trace</span>
                                                                             {isActive && (
                                                                                 <>
@@ -525,7 +525,7 @@ export default function JobsPage() {
                                                                             }}
                                                                             className="text-[10px] text-[#a1a1aa] hover:text-white flex items-center gap-1.5 transition-colors font-bold uppercase tracking-widest"
                                                                         >
-                                                                            <span className="material-symbols-outlined text-[14px]">download</span>
+                                                                            <AppIcon name="download" className="text-[14px]" />
                                                                             Export Log ({tzLabel})
                                                                         </button>
                                                                     </div>
@@ -605,7 +605,7 @@ export default function JobsPage() {
                                                                                         }}
                                                                                         className="flex items-center justify-center gap-2 w-full px-4 py-2.5 rounded bg-primary/10 border border-primary/30 text-primary hover:bg-primary/20 transition-all text-[10px] font-bold uppercase tracking-widest"
                                                                                     >
-                                                                                        <span className="material-symbols-outlined text-[16px]">play_arrow</span>
+                                                                                        <AppIcon name="play_arrow" className="text-[16px]" />
                                                                                         Resume Job
                                                                                     </button>
                                                                                 ) : (
@@ -624,7 +624,7 @@ export default function JobsPage() {
                                                                                         disabled={job.status !== 'running'}
                                                                                         className="flex items-center justify-center gap-2 w-full px-4 py-2.5 rounded bg-[#18181b] border border-[#27272a] text-[#a1a1aa] hover:text-white transition-all text-[10px] font-bold uppercase tracking-widest disabled:opacity-30 disabled:cursor-not-allowed"
                                                                                     >
-                                                                                        <span className="material-symbols-outlined text-[16px]">pause</span>
+                                                                                        <AppIcon name="pause" className="text-[16px]" />
                                                                                         Pause Job
                                                                                     </button>
                                                                                 )}
@@ -641,7 +641,7 @@ export default function JobsPage() {
                                                                                     disabled={cancellingJobId === job.id || !isActive}
                                                                                     className="flex items-center justify-center gap-2 w-full px-4 py-2.5 rounded border border-destructive/40 text-destructive-text hover:bg-destructive hover:text-white transition-all text-[10px] font-bold uppercase tracking-widest disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-destructive-text"
                                                                                 >
-                                                                                    <span className="material-symbols-outlined text-[16px]">{cancellingJobId === job.id ? 'sync' : 'cancel'}</span>
+                                                                                    <AppIcon name={cancellingJobId === job.id ? 'sync' : 'cancel'} className={cn("text-[16px]", cancellingJobId === job.id && "animate-spin")} />
                                                                                     {cancellingJobId === job.id ? 'Aborting...' : 'Abort Job'}
                                                                                 </button>
                                                                             </>

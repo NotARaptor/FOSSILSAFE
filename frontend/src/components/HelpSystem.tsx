@@ -1,8 +1,11 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useId } from "react"
 import { cn } from "@/lib/utils"
+import { Modal } from "@/components/ui/Modal"
+import { AppIcon } from "@/components/ui/AppIcon"
 
 export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
     const [activeTab, setActiveTab] = useState('overview')
+    const titleId = useId()
 
     // Prevent scrolling when open
     useEffect(() => {
@@ -26,47 +29,46 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
     ]
 
     return (
-        <div className="fixed inset-0 z-[100] flex justify-end">
-            {/* Backdrop */}
-            <div
-                className="absolute inset-0 bg-black/50 backdrop-blur-sm pointer-events-auto transition-opacity"
-                onClick={onClose}
-            ></div>
-
-            {/* Panel */}
-            <div className="w-[1000px] h-full bg-[#09090b] border-l border-[#27272a] shadow-2xl pointer-events-auto flex flex-col transition-transform duration-300 transform translate-x-0">
-                <div className="flex items-center justify-between p-6 border-b border-[#27272a] bg-[#121214]">
-                    <h2 className="text-xl font-bold text-white flex items-center gap-3 uppercase tracking-wide">
-                        <span className="material-symbols-outlined text-primary text-2xl">menu_book</span>
+        <Modal
+            isOpen={isOpen}
+            onClose={onClose}
+            titleId={titleId}
+            className="z-[100] justify-end p-0 bg-black/50"
+            panelClassName="w-full max-w-[1000px] h-full bg-[#09090b] border-l border-[#27272a] shadow-2xl flex flex-col"
+        >
+                <div className="flex items-center justify-between p-4 md:p-6 border-b border-[#27272a] bg-[#121214]">
+                    <h2 id={titleId} className="text-base md:text-xl font-bold text-white flex items-center gap-3 uppercase tracking-wide">
+                        <AppIcon name="menu_book" className="text-primary text-2xl" />
                         FossilSafe Operator Manual
                     </h2>
-                    <button onClick={onClose} className="text-[#a1a1aa] hover:text-white transition-colors">
-                        <span className="material-symbols-outlined text-2xl">close</span>
+                    <button type="button" aria-label="Close operator manual" onClick={onClose} className="text-[#a1a1aa] hover:text-white transition-colors">
+                        <AppIcon name="close" className="text-2xl" />
                     </button>
                 </div>
 
-                <div className="flex h-full overflow-hidden">
-                    {/* Sidebar */}
-                    <div className="w-64 bg-[#0c0c0e] border-r border-[#27272a] flex flex-col pt-4 shrink-0 overflow-y-auto">
+                <div className="flex flex-col md:flex-row h-full overflow-hidden">
+                    {/* Sidebar / Mobile horizontal tab strip */}
+                    <div className="w-full md:w-64 bg-[#0c0c0e] border-b md:border-b-0 md:border-r border-[#27272a] flex flex-row md:flex-col pt-1 md:pt-4 shrink-0 overflow-x-auto md:overflow-y-auto">
                         {TABS.map(tab => (
                             <button
+                                type="button"
                                 key={tab.id}
                                 onClick={() => setActiveTab(tab.id)}
                                 className={cn(
-                                    "px-5 py-4 flex items-center gap-3 text-[12px] font-bold uppercase tracking-wider text-left transition-colors border-l-2",
+                                    "px-4 md:px-5 py-3 md:py-4 flex items-center gap-2 md:gap-3 text-[11px] md:text-[12px] font-bold uppercase tracking-wider text-left transition-colors border-b-2 md:border-b-0 md:border-l-2 whitespace-nowrap",
                                     activeTab === tab.id
                                         ? "bg-white/5 text-primary border-primary"
-                                        : "text-[#71717a] border-transparent hover:text-white hover:bg-white/5"
+                                        : "text-[#a1a1aa] border-transparent hover:text-white hover:bg-white/5"
                                 )}
                             >
-                                <span className="material-symbols-outlined text-xl">{tab.icon}</span>
+                                <AppIcon name={tab.icon} className="text-lg md:text-xl" />
                                 {tab.label}
                             </button>
                         ))}
                     </div>
 
                     {/* Content */}
-                    <div className="flex-1 overflow-y-auto p-10 custom-scrollbar bg-[#09090b]">
+                    <div className="flex-1 overflow-y-auto p-5 md:p-10 custom-scrollbar bg-[#09090b]">
                         {activeTab === 'overview' && (
                             <div className="space-y-12 animate-in fade-in slide-in-from-bottom-4 duration-500">
                                 <section>
@@ -77,7 +79,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                             It abstracts the complexity of <code>mt-st</code> (magnetic tape control) and <code>ltfs</code> (Linear Tape File System) into a modern, premium web interface.
                                         </p>
 
-                                        <div className="bg-[#121214] border border-[#27272a] p-6 rounded-lg grid grid-cols-2 gap-8">
+                                        <div className="bg-[#121214] border border-[#27272a] p-6 rounded-lg grid grid-cols-1 md:grid-cols-2 gap-8">
                                             <div>
                                                 <h4 className="text-white font-bold uppercase text-xs mb-4">Software Stack</h4>
                                                 <ul className="space-y-2 text-xs font-mono text-[#e4e4e7]">
@@ -102,7 +104,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
 
                                 <section>
                                     <h3 className="text-white text-2xl font-bold uppercase tracking-wide mb-6 flex items-center gap-2">
-                                        <span className="material-symbols-outlined text-primary">psychology</span>
+                                        <AppIcon name="psychology" className="text-primary" />
                                         Philosophy of Operation
                                     </h3>
                                     <div className="text-sm text-[#a1a1aa] leading-relaxed space-y-4">
@@ -451,7 +453,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                     <h3 className="text-white text-2xl font-bold uppercase tracking-wide mb-6 border-b border-[#27272a] pb-2">Disaster Recovery (DR)</h3>
 
                                     <div className="p-4 border border-destructive/30 bg-destructive/5 rounded flex gap-4 items-start mb-6">
-                                        <span className="material-symbols-outlined text-destructive text-3xl shrink-0">warning</span>
+                                        <AppIcon name="warning" className="text-destructive-text text-3xl shrink-0" />
                                         <div>
                                             <h4 className="text-white font-bold uppercase tracking-wide mb-1">Emergency Protocol</h4>
                                             <p className="text-sm text-[#a1a1aa] font-mono">
@@ -556,7 +558,6 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                         )}
                     </div>
                 </div>
-            </div>
-        </div>
+        </Modal>
     )
 }

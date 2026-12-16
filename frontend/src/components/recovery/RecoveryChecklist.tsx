@@ -3,6 +3,7 @@ import { api } from '@/lib/api'
 import { formatLocalTimestamp } from '@/lib/format'
 import { isEligibleDataTape, isPlaceholderTape } from '@/lib/media'
 import { cn } from '@/lib/utils'
+import { AppIcon } from '@/components/ui/AppIcon'
 
 interface ChecklistStep {
     id: string
@@ -222,7 +223,7 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
             <div className="flex items-center justify-between gap-4 mb-6 flex-wrap">
                 <div className="flex items-center gap-3">
                     <div className="size-10 rounded-lg bg-primary/10 flex items-center justify-center">
-                        <span className="material-symbols-outlined text-xl text-primary">checklist</span>
+                        <AppIcon name="checklist" className="text-xl text-primary" />
                     </div>
                     <div>
                         <div className="flex items-center gap-2">
@@ -259,19 +260,19 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
                                 )}
                             >
                                 {step.status === 'pending' && (
-                                    <span className="material-symbols-outlined text-sm text-[#a1a1aa]">radio_button_unchecked</span>
+                                    <AppIcon name="radio_button_unchecked" className="text-sm text-[#a1a1aa]" />
                                 )}
                                 {step.status === 'running' && (
-                                    <span className="material-symbols-outlined text-sm text-primary animate-spin">sync</span>
+                                    <AppIcon name="sync" className="text-sm text-primary animate-spin" />
                                 )}
                                 {step.status === 'success' && (
-                                    <span className="material-symbols-outlined text-sm text-primary">check_circle</span>
+                                    <AppIcon name="check_circle" className="text-sm text-primary" />
                                 )}
                                 {step.status === 'warning' && (
-                                    <span className="material-symbols-outlined text-sm text-amber-400">warning</span>
+                                    <AppIcon name="warning" className="text-sm text-amber-400" />
                                 )}
                                 {step.status === 'error' && (
-                                    <span className="material-symbols-outlined text-sm text-destructive-text">error</span>
+                                    <AppIcon name="error" className="text-sm text-destructive-text" />
                                 )}
                             </div>
 
@@ -333,7 +334,7 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
 
             {checkedSummary === 'ready' && (
                 <div className="mt-6 p-4 rounded bg-primary/10 border border-primary/30 flex items-center gap-3">
-                    <span className="material-symbols-outlined text-primary">verified</span>
+                    <AppIcon name="verified" className="text-primary text-lg" />
                     <div>
                         <p className="text-xs font-bold text-white uppercase tracking-wider">System Ready for Recovery</p>
                         <p className="text-[11px] text-[#a1a1aa] mt-0.5">All live and physical checks passed without warnings.</p>
@@ -343,7 +344,7 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
 
             {checkedSummary === 'caution' && (
                 <div className="mt-6 p-4 rounded bg-amber-500/10 border border-amber-500/30 flex items-center gap-3">
-                    <span className="material-symbols-outlined text-amber-400">warning</span>
+                    <AppIcon name="warning" className="text-amber-400 text-lg" />
                     <div>
                         <p className="text-xs font-bold text-amber-200 uppercase tracking-wider">Proceed With Caution</p>
                         <p className="text-[11px] text-amber-200/80 mt-0.5">

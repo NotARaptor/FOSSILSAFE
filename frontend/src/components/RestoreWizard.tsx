@@ -13,6 +13,8 @@ import {
     ArrowLeft,
     ArrowRight
 } from "lucide-react"
+import { AppIcon } from "@/components/ui/AppIcon"
+import { Modal } from "@/components/ui/Modal"
 
 interface RestoreWizardProps {
     isOpen: boolean
@@ -179,20 +181,16 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
         }
     }
 
-    if (!isOpen) return null
-
     return (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
-            {/* Backdrop */}
-            <div
-                className="absolute inset-0 bg-black/80 backdrop-blur-sm"
-                onClick={onClose}
-            />
-
-            {/* Wizard Modal */}
-            <div className="relative w-full max-w-4xl bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden flex flex-col h-[600px]">
+        <Modal
+            isOpen={isOpen}
+            onClose={onClose}
+            ariaLabel="Restore Data Flow"
+            className="z-[100]"
+            panelClassName="w-full max-w-4xl bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden flex flex-col max-h-[90vh] sm:h-[600px]"
+        >
                 {/* Header */}
-                <div className="px-8 py-5 border-b border-[#27272a] flex items-center justify-between bg-[#18181b]/50">
+                <div className="px-6 sm:px-8 py-5 border-b border-[#27272a] flex items-center justify-between bg-[#18181b]/50">
                     <div className="flex items-center gap-3">
                         <ArchiveRestore className="text-primary size-5" />
                         <div>
@@ -200,7 +198,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                             <p className="text-[10px] text-[#71717a] font-mono uppercase">Media Retrieval Sequence</p>
                         </div>
                     </div>
-                    <button onClick={onClose} className="text-[#71717a] hover:text-white transition-colors">
+                    <button type="button" aria-label="Close restore wizard" onClick={onClose} className="text-[#a1a1aa] hover:text-white transition-colors">
                         <X className="size-5" />
                     </button>
                 </div>
@@ -304,7 +302,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
 
                             {/* Search Input */}
                             <div className="relative">
-                                <span className="absolute left-3 top-1/2 -translate-y-1/2 material-symbols-outlined text-[#71717a] text-sm">search</span>
+                                <AppIcon name="search" className="absolute left-3 top-1/2 -translate-y-1/2 text-[#71717a] text-sm" />
                                 <input
                                     type="text"
                                     className="w-full bg-black/40 border border-[#27272a] rounded px-9 py-2 text-[11px] font-mono text-white focus:border-primary/50 outline-none transition-all"
@@ -363,7 +361,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                                     </div>
                                 ) : (
                                     <div className="flex-1 flex flex-col items-center justify-center p-4 text-center">
-                                        <span className="material-symbols-outlined text-[#27272a] text-3xl mb-2">folder_off</span>
+                                        <AppIcon name="folder_off" className="text-[#27272a] text-3xl mb-2" />
                                         <p className="text-[10px] text-[#52525b] font-mono uppercase">No matching assets found</p>
                                     </div>
                                 )}
@@ -498,7 +496,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                         onClick={step === 'SOURCE' ? onClose : handleBack}
                         className="px-6 py-2.5 text-[#71717a] hover:text-white text-[10px] font-bold uppercase tracking-widest transition-colors flex items-center gap-2"
                     >
-                        <span className="material-symbols-outlined text-sm">{step === 'SOURCE' ? <X className="size-3.5" /> : <ArrowLeft className="size-3.5" />}</span>
+                        {step === 'SOURCE' ? <X className="size-3.5" /> : <ArrowLeft className="size-3.5" />}
                         {step === 'SOURCE' ? 'Abort' : 'Previous Phase'}
                     </button>
 
@@ -515,7 +513,6 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                         {!isLoading && <ArrowRight className="size-3.5" />}
                     </button>
                 </div>
-            </div>
-        </div>
+        </Modal>
     )
 }

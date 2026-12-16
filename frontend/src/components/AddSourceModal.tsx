@@ -1,6 +1,8 @@
 import { useState } from "react"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
+import { AppIcon } from "@/components/ui/AppIcon"
+import { Modal } from "@/components/ui/Modal"
 
 interface AddSourceModalProps {
     isOpen: boolean
@@ -102,16 +104,20 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
     }
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm">
-            <div className="w-[500px] bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
-                <div className="p-6 border-b border-[#27272a] flex justify-between items-center">
+        <Modal
+            isOpen={isOpen}
+            onClose={handleClose}
+            ariaLabel="Add Data Source"
+            panelClassName="w-full max-w-[500px] bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200 max-h-[90vh] flex flex-col"
+        >
+                <div className="p-6 border-b border-[#27272a] flex justify-between items-center shrink-0">
                     <h2 className="text-sm font-bold text-white uppercase tracking-[0.2em]">Add Data Source</h2>
-                    <button onClick={handleClose} className="text-[#71717a] hover:text-white transition-colors">
-                        <span className="material-symbols-outlined">close</span>
+                    <button type="button" aria-label="Close add source modal" onClick={handleClose} className="text-[#a1a1aa] hover:text-white transition-colors">
+                        <AppIcon name="close" className="text-lg" />
                     </button>
                 </div>
 
-                <div className="p-6 space-y-6">
+                <div className="p-6 space-y-6 overflow-y-auto custom-scrollbar">
                     {/* Name & Type */}
                     <div className="space-y-4">
                         <div className="space-y-2">
@@ -378,8 +384,8 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
 
                     {/* Status Messages */}
                     {error && (
-                        <div className="p-3 rounded bg-destructive/10 border border-destructive/20 text-destructive text-[10px] font-bold flex items-center gap-2">
-                            <span className="material-symbols-outlined text-sm">error</span>
+                        <div role="alert" className="p-3 rounded bg-destructive/15 border border-destructive/30 text-destructive-text text-[10px] font-bold flex items-center gap-2">
+                            <AppIcon name="error" className="text-sm" />
                             {error}
                         </div>
                     )}
@@ -387,26 +393,25 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                     {testResult && (
                         <div className={cn(
                             "p-3 rounded border text-[10px] font-bold flex items-center gap-2",
-                            testResult.success ? "bg-primary/10 border-primary/20 text-primary" : "bg-destructive/10 border-destructive/20 text-destructive"
+                            testResult.success ? "bg-primary/10 border-primary/20 text-primary" : "bg-destructive/15 border-destructive/30 text-destructive-text"
                         )}>
-                            <span className="material-symbols-outlined text-sm">
-                                {testResult.success ? 'check_circle' : 'error'}
-                            </span>
+                            <AppIcon name={testResult.success ? 'check_circle' : 'error'} className="text-sm" />
                             {testResult.message}
                         </div>
                     )}
                 </div>
 
-                <div className="p-6 border-t border-[#27272a] bg-[#18181b]/30 flex justify-between items-center">
+                <div className="p-6 border-t border-[#27272a] bg-[#18181b]/30 flex justify-between items-center shrink-0">
                     <button
+                        type="button"
                         onClick={handleTest}
                         disabled={testing || loading}
                         className="px-4 py-2 bg-[#27272a] hover:bg-[#3f3f46] text-white rounded text-[10px] font-bold uppercase tracking-[0.2em] transition-all flex items-center gap-2 disabled:opacity-50"
                     >
                         {testing ? (
-                            <span className="material-symbols-outlined text-sm animate-spin">sync</span>
+                            <AppIcon name="sync" className="text-sm animate-spin" />
                         ) : (
-                            <span className="material-symbols-outlined text-sm">wifi</span>
+                            <AppIcon name="wifi" className="text-sm" />
                         )}
                         Test Connection
                     </button>
@@ -427,7 +432,6 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                         </button>
                     </div>
                 </div>
-            </div>
-        </div>
+        </Modal>
     )
 }

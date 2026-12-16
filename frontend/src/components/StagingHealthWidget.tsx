@@ -1,5 +1,6 @@
 import { Job } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { AppIcon } from "@/components/ui/AppIcon";
 
 interface StagingHealthWidgetProps {
     job: Job | null;
@@ -11,7 +12,7 @@ export function StagingHealthWidget({ job }: StagingHealthWidgetProps) {
             <div className="bg-[#121214] border border-[#27272a] rounded-md p-4 flex flex-col justify-between group h-full">
                 <div className="flex justify-between items-start mb-2">
                     <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#71717a]">Staging Health</span>
-                    <span className="material-symbols-outlined text-[#3f3f46] text-xl">database</span>
+                    <AppIcon name="database" className="text-[#3f3f46] text-xl" />
                 </div>
                 <div className="flex flex-col gap-1">
                     <span className="text-sm font-bold text-muted-foreground italic">Staging Idle</span>

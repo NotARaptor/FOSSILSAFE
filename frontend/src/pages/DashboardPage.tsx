@@ -23,6 +23,8 @@ import { ThroughputWidget } from "@/components/ThroughputWidget"
 import { ContextPanel } from "@/components/ContextPanel"
 import { useSocket } from "@/contexts/SocketProvider"
 import { useToast } from "@/contexts/ToastContext"
+import { AppIcon } from "@/components/ui/AppIcon"
+import { Modal } from "@/components/ui/Modal"
 import { StagingHealthWidget } from "@/components/StagingHealthWidget"
 import { formatJobTypeLabel, formatLocalTimestamp, formatStorageBytes, getDisplayTimeZone, isActiveJobStatus } from "@/lib/format"
 import { isCleaningTape, isPlaceholderTape } from "@/lib/media"
@@ -381,7 +383,7 @@ export default function DashboardPage() {
         return (
             <div className="flex items-center justify-center h-96">
                 <div className="flex flex-col items-center gap-4">
-                    <span className="material-symbols-outlined text-4xl text-primary animate-spin">sync</span>
+                    <AppIcon name="sync" className="text-4xl text-primary animate-spin" />
                     <span className="text-muted-foreground font-mono text-sm uppercase tracking-wider">Loading Dashboard...</span>
                 </div>
             </div>
@@ -393,7 +395,7 @@ export default function DashboardPage() {
         return (
             <div className="flex items-center justify-center h-96">
                 <div className="flex flex-col items-center gap-4 text-center">
-                    <span className="material-symbols-outlined text-4xl text-destructive">error</span>
+                    <AppIcon name="error" className="text-4xl text-destructive-text" />
                     <span className="text-white font-bold">Failed to Load Dashboard</span>
                     <span className="text-muted-foreground text-sm max-w-md">
                         Could not connect to the backend API. Please ensure the backend is running and try again.
@@ -550,8 +552,11 @@ export default function DashboardPage() {
                                     const status = getTapeStatus(slotNum);
                                     const tape = getTapeAtSlot(slotNum);
                                     return (
-                                        <div
+                                        <button
                                             key={i}
+                                            type="button"
+                                            disabled={!tape}
+                                            aria-label={tape ? `Slot ${String(slotNum).padStart(2, '0')}: ${tape.barcode}${tape.alias ? ` (${tape.alias})` : ''} (${status})` : `Slot ${String(slotNum).padStart(2, '0')}: Empty`}
                                             onClick={(e) => tape && handleTapeClick(tape, e)}
                                             draggable={!!tape}
                                             onDragStart={() => tape && handleDragStart(tape)}
@@ -576,12 +581,12 @@ export default function DashboardPage() {
                                                 }
                                             }}
                                             className={cn(
-                                                "aspect-[3/4] rounded-sm flex items-center justify-center relative group cursor-pointer transition-all border",
+                                                "aspect-[3/4] rounded-sm flex items-center justify-center relative group cursor-pointer transition-all border disabled:cursor-default",
                                                 selectedBarcodes.includes(tape?.barcode || '') ? "ring-2 ring-primary ring-offset-1 ring-offset-black z-10" : "",
                                                 status === 'busy' ? "bg-warning/10 border-warning text-warning animate-pulse" :
                                                     status === 'error' ? "bg-destructive/10 border-destructive text-destructive" :
                                                         status === 'offline' ? "bg-[#18181b] border-[#27272a] text-[#3f3f46]" :
-                                                            status === 'empty' ? "bg-[#27272a]/20 border-white/5 text-[#27272a] cursor-default" :
+                                                            status === 'empty' ? "bg-[#27272a]/20 border-white/5 text-[#27272a]" :
                                                                 "bg-primary/10 border-primary/30 text-primary-dim hover:bg-primary/20 hover:border-primary shadow-[0_0_15px_rgba(25,230,100,0.05)]"
                                             )}
                                         >
@@ -594,14 +599,14 @@ export default function DashboardPage() {
                                             )}
                                             {/* Tooltip on hover */}
                                             {tape && (
-                                                <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-2 py-1 bg-[#18181b] border border-[#27272a] rounded text-[8px] font-bold text-white uppercase tracking-wider whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-10 shadow-xl flex items-center gap-1">
+                                                <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-2 py-1 bg-[#18181b] border border-[#27272a] rounded text-[8px] font-bold text-white uppercase tracking-wider whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity pointer-events-none z-10 shadow-xl flex items-center gap-1">
                                                     {tape.trust_status === 'trusted' && <ShieldCheck className="size-2.5 text-primary" />}
                                                     {tape.trust_status === 'untrusted' && <AlertTriangle className="size-2.5 text-destructive" />}
                                                     {tape.trust_status === 'partial' && <Ban className="size-2.5 text-warning" />}
                                                     {tape.barcode} {tape.alias ? `| ${tape.alias}` : ''}
                                                 </div>
                                             )}
-                                        </div>
+                                        </button>
                                     );
                                 })}
                             </div>
@@ -660,12 +665,13 @@ export default function DashboardPage() {
                                         </span>
                                     </div>
                                     <div className="flex items-center gap-2 mb-2">
-                                        <span className={cn(
-                                            "material-symbols-outlined text-sm",
-                                            drive.status === 'busy' ? "text-warning animate-spin" : "text-primary"
-                                        )}>
-                                            {drive.status === 'busy' ? 'settings' : 'check_circle'}
-                                        </span>
+                                        <AppIcon
+                                            name={drive.status === 'busy' ? 'settings' : 'check_circle'}
+                                            className={cn(
+                                                "text-sm",
+                                                drive.status === 'busy' ? "text-warning animate-spin" : "text-primary"
+                                            )}
+                                        />
                                         <span className="text-[10px] text-muted-foreground truncate uppercase font-bold tracking-wider">
                                             {drive.current_tape ? `Job: ${drive.current_tape}` : 'Ready for task'}
                                         </span>
@@ -743,7 +749,7 @@ export default function DashboardPage() {
                                             className="flex-1 py-1.5 bg-[#27272a] hover:bg-[#3f3f46] text-[#d4d4d8] hover:text-white rounded text-[9px] font-bold uppercase tracking-wider flex items-center justify-center gap-1 disabled:opacity-30 disabled:cursor-not-allowed"
                                             title="Unload Tape to Slot"
                                         >
-                                            <span className="material-symbols-outlined text-[14px]">eject</span>
+                                            <AppIcon name="eject" className="text-[14px]" />
                                             Unload
                                         </button>
                                         <button
@@ -763,7 +769,7 @@ export default function DashboardPage() {
                                             className="flex-1 py-1.5 bg-destructive/15 hover:bg-destructive border border-destructive/30 text-destructive-text hover:text-white rounded text-[9px] font-bold uppercase tracking-wider flex items-center justify-center gap-1 disabled:opacity-30 disabled:cursor-not-allowed"
                                             title="Erase/Format Tape"
                                         >
-                                            <span className="material-symbols-outlined text-[14px]">format_underlined</span>
+                                            <AppIcon name="format_underlined" className="text-[14px]" />
                                             Erase
                                         </button>
                                     </div>
@@ -779,7 +785,7 @@ export default function DashboardPage() {
                             onClick={() => navigate('/jobs?action=create')}
                             className="w-full flex items-center justify-center gap-2 py-2 rounded text-[10px] font-bold transition-all uppercase tracking-[0.15em] border bg-primary/10 border-primary/30 text-primary hover:bg-primary hover:text-black"
                         >
-                            <span className="material-symbols-outlined text-sm">add</span>
+                            <AppIcon name="add" className="text-sm" />
                             Queue New Job
                         </button>
                     </div>
@@ -790,7 +796,7 @@ export default function DashboardPage() {
             <div className="bg-[#121214] border border-[#27272a] rounded-md flex flex-col mb-6">
                 <div className="px-4 py-3 border-b border-[#27272a] flex justify-between items-center bg-[#18181b]/50">
                     <h2 className="text-[10px] font-bold text-white uppercase tracking-[0.2em] flex items-center gap-2">
-                        <span className="material-symbols-outlined text-primary text-sm">history</span>
+                        <AppIcon name="history" className="text-primary text-sm" />
                         Event Log
                     </h2>
                     <button
@@ -799,7 +805,7 @@ export default function DashboardPage() {
                         className="text-[10px] text-muted-foreground hover:text-white flex items-center gap-1 transition-colors font-bold uppercase tracking-wider"
                     >
                         View All
-                        <span className="material-symbols-outlined text-[14px]">arrow_forward</span>
+                        <AppIcon name="arrow_forward" className="text-[14px]" />
                     </button>
                 </div>
                 <div className="overflow-x-auto">
@@ -827,9 +833,10 @@ export default function DashboardPage() {
                                         <td className="px-4 py-3 font-mono text-white group-hover:text-primary transition-colors">JOB-{job.id}</td>
                                         <td className="px-4 py-3">
                                             <div className="flex items-center gap-2">
-                                                <span className="material-symbols-outlined text-muted-foreground text-[14px]">
-                                                    {normType === 'backup' || normType === 'archive' ? 'cloud_upload' : normType === 'verify' || normType === 'verification' ? 'verified' : 'restore'}
-                                                </span>
+                                                <AppIcon
+                                                    name={normType === 'backup' || normType === 'archive' ? 'cloud_upload' : normType === 'verify' || normType === 'verification' ? 'verified' : 'restore'}
+                                                    className="text-muted-foreground text-[14px]"
+                                                />
                                                 <span className="uppercase text-[10px] font-bold tracking-wider">{typeLabel}</span>
                                             </div>
                                         </td>
@@ -950,7 +957,7 @@ export default function DashboardPage() {
                                 }}
                                 className="px-4 py-1.5 bg-primary/10 hover:bg-primary hover:text-black border border-primary/30 text-primary rounded-full text-[10px] font-bold uppercase tracking-widest transition-all flex items-center gap-1.5"
                             >
-                                <span className="material-symbols-outlined text-[16px]">format_underlined</span>
+                                <AppIcon name="format_underlined" className="text-[16px]" />
                                 Format
                             </button>
 
@@ -967,7 +974,7 @@ export default function DashboardPage() {
                                 }}
                                 className="px-4 py-1.5 bg-destructive/10 hover:bg-destructive text-destructive hover:text-white border border-destructive/30 rounded-full text-[10px] font-bold uppercase tracking-widest transition-all flex items-center gap-1.5"
                             >
-                                <span className="material-symbols-outlined text-[16px]">delete_forever</span>
+                                <AppIcon name="delete_forever" className="text-[16px]" />
                                 Erase
                             </button>
 
@@ -983,12 +990,16 @@ export default function DashboardPage() {
             )}
 
             {/* Erase Mode Selection Modal */}
-            {eraseModal.isOpen && (
-                <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4" onClick={() => setEraseModal(prev => ({ ...prev, isOpen: false }))}>
-                    <div className="bg-[#121214] border border-[#27272a] rounded-lg w-full max-w-md shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <Modal
+                isOpen={eraseModal.isOpen}
+                onClose={() => setEraseModal(prev => ({ ...prev, isOpen: false }))}
+                ariaLabel={eraseModal.isBulk ? `Erase ${eraseModal.barcodes.length} Tapes` : `Erase ${eraseModal.barcode}`}
+                className="bg-black/70"
+                panelClassName="bg-[#121214] border border-[#27272a] rounded-lg w-full max-w-md shadow-2xl"
+            >
                         <div className="p-4 border-b border-[#27272a]">
                             <h3 className="text-white text-sm font-bold uppercase tracking-widest flex items-center gap-2">
-                                <span className="material-symbols-outlined text-destructive text-lg">warning</span>
+                                <AppIcon name="warning" className="text-destructive-text text-lg" />
                                 {eraseModal.isBulk ? `Erase ${eraseModal.barcodes.length} Tapes` : `Erase ${eraseModal.barcode}`}
                             </h3>
                         </div>
@@ -1000,6 +1011,7 @@ export default function DashboardPage() {
                                 { value: 'secure' as const, label: 'Secure Erase', time: '4-10 hours', desc: 'Full physical overwrite. Forensically unrecoverable.', icon: 'shield_lock' },
                             ]).map(opt => (
                                 <button
+                                    type="button"
                                     key={opt.value}
                                     onClick={() => setEraseModal(prev => ({ ...prev, mode: opt.value }))}
                                     className={`w-full text-left p-3 rounded-md border transition-all ${eraseModal.mode === opt.value
@@ -1009,7 +1021,7 @@ export default function DashboardPage() {
                                 >
                                     <div className="flex items-center justify-between">
                                         <div className="flex items-center gap-2">
-                                            <span className={`material-symbols-outlined text-base ${eraseModal.mode === opt.value ? 'text-primary' : 'text-[#52525b]'}`}>{opt.icon}</span>
+                                            <AppIcon name={opt.icon} className={`text-base ${eraseModal.mode === opt.value ? 'text-primary' : 'text-[#52525b]'}`} />
                                             <span className="text-xs font-bold uppercase tracking-wider">{opt.label}</span>
                                         </div>
                                         <span className={`text-[10px] font-mono ${eraseModal.mode === opt.value ? 'text-primary' : 'text-[#52525b]'}`}>{opt.time}</span>
@@ -1085,9 +1097,7 @@ export default function DashboardPage() {
                                 </div>
                             </form>
                         </div>
-                    </div>
-                </div>
-            )}
+            </Modal>
         </div>
     );
 }

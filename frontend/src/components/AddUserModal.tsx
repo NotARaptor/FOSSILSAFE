@@ -1,6 +1,8 @@
 import { useState, useEffect } from "react"
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
+import { AppIcon } from "@/components/ui/AppIcon"
+import { Modal } from "@/components/ui/Modal"
 
 interface AddUserModalProps {
     isOpen: boolean
@@ -91,19 +93,21 @@ export default function AddUserModal({ isOpen, onClose, onSuccess }: AddUserModa
         }
     }
 
-    if (!isOpen) return null
-
     return (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="add-user-modal-title">
-            <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={onClose} />
-
+        <Modal
+            isOpen={isOpen}
+            onClose={onClose}
+            titleId="add-user-modal-title"
+            className="z-[100]"
+            panelClassName="w-full max-w-2xl bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden"
+        >
             <form
                 onSubmit={(e) => void handleCreateUser(e)}
-                className="relative w-full max-w-2xl bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden flex flex-col md:flex-row"
+                className="flex flex-col md:flex-row"
             >
                 <div className="flex-1 p-6 sm:p-8 border-b md:border-b-0 md:border-r border-[#27272a]">
                     <div className="flex items-center gap-3 mb-6">
-                        <span className="material-symbols-outlined text-primary">person_add</span>
+                        <AppIcon name="person_add" className="text-primary text-lg" />
                         <div>
                             <h2 id="add-user-modal-title" className="text-sm font-bold text-white uppercase tracking-wider">Add New User</h2>
                             <p className="text-[10px] text-[#a1a1aa] font-mono uppercase">Provision system credentials</p>
@@ -154,9 +158,7 @@ export default function AddUserModal({ isOpen, onClose, onSuccess }: AddUserModa
                                         onClick={() => setShowPassword(!showPassword)}
                                         className="absolute right-3 top-1/2 -translate-y-1/2 text-[#a1a1aa] hover:text-white transition-colors"
                                     >
-                                        <span className="material-symbols-outlined text-lg">
-                                            {showPassword ? 'visibility_off' : 'visibility'}
-                                        </span>
+                                        <AppIcon name={showPassword ? 'visibility_off' : 'visibility'} className="text-lg" />
                                     </button>
                                 </div>
                             </div>
@@ -200,7 +202,7 @@ export default function AddUserModal({ isOpen, onClose, onSuccess }: AddUserModa
                         <ul className="space-y-2.5 text-xs text-[#a1a1aa]">
                             {ROLE_CAPABILITIES[role].map((cap, idx) => (
                                 <li key={idx} className="flex items-start gap-2.5 p-3 rounded border border-[#27272a] bg-black/30">
-                                    <span className="material-symbols-outlined text-sm text-primary shrink-0 mt-0.5">check_circle</span>
+                                    <AppIcon name="check_circle" className="text-sm text-primary shrink-0 mt-0.5" />
                                     <span>{cap}</span>
                                 </li>
                             ))}
@@ -228,6 +230,6 @@ export default function AddUserModal({ isOpen, onClose, onSuccess }: AddUserModa
                     </div>
                 </div>
             </form>
-        </div>
+        </Modal>
     )
 }

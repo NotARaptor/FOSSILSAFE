@@ -1,5 +1,6 @@
 import { Job } from "@/lib/api";
 import { formatJobTypeLabel, isActiveJobStatus } from "@/lib/format";
+import { AppIcon } from "@/components/ui/AppIcon";
 
 
 interface ThroughputWidgetProps {
@@ -15,7 +16,7 @@ export function ThroughputWidget({ job }: ThroughputWidgetProps) {
             <div className="bg-[#121214] border border-[#27272a] rounded-md p-4 flex flex-col justify-between group hover:border-[#3f3f46] transition-colors h-full">
                 <div className="flex justify-between items-start mb-2">
                     <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#71717a]">Active Job</span>
-                    <span className="material-symbols-outlined text-muted-foreground text-xl">check_circle</span>
+                    <AppIcon name="check_circle" className="text-muted-foreground text-xl" />
                 </div>
                 <div className="flex flex-col gap-1">
                     <span className="text-sm font-bold text-muted-foreground">No Active Job</span>
@@ -59,7 +60,7 @@ export function ThroughputWidget({ job }: ThroughputWidgetProps) {
 
             <div className="flex justify-between items-start mb-2">
                 <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#71717a]">Active Job</span>
-                <span className="material-symbols-outlined text-warning text-xl animate-spin" style={{ animationDuration: '3s', animationDirection: 'reverse' }}>sync</span>
+                <AppIcon name="sync" className="text-warning text-xl animate-spin" style={{ animationDuration: '3s', animationDirection: 'reverse' }} />
             </div>
 
             <div className="flex flex-col gap-1 z-10 w-full">

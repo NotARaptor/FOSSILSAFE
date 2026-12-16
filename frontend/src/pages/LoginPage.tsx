@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react"
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
+import { AppIcon } from "@/components/ui/AppIcon"
 
 interface LoginPageProps {
     onLogin: (token: string, username: string, role: string) => void
@@ -120,39 +121,45 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
                     </div>
 
                     {error && (
-                        <div className="mb-4 p-3 rounded bg-destructive/10 border border-destructive/20 text-destructive text-xs">
+                        <div role="alert" className="mb-4 p-3 rounded bg-destructive/15 border border-destructive/30 text-destructive-text text-xs font-medium">
                             {error}
                         </div>
                     )}
 
                     <form onSubmit={handleSubmit} className="space-y-4">
                         <div className="space-y-2">
-                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Username</label>
+                            <label htmlFor="login-username" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Username</label>
                             <input
+                                id="login-username"
+                                name="username"
                                 type="text"
                                 value={username}
                                 onChange={(e) => setUsername(e.target.value)}
                                 className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-3 text-sm font-mono text-white focus:border-primary/50 outline-none transition-all"
                                 placeholder="Enter username"
-                                autoComplete="off"
+                                autoComplete="username"
                             />
                         </div>
                         <div className="space-y-2">
-                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Password</label>
+                            <label htmlFor="login-password" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Password</label>
                             <input
+                                id="login-password"
+                                name="password"
                                 type="password"
                                 value={password}
                                 onChange={(e) => setPassword(e.target.value)}
                                 className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-3 text-sm font-mono text-white focus:border-primary/50 outline-none transition-all"
                                 placeholder="Enter password"
-                                autoComplete="off"
+                                autoComplete="current-password"
                             />
                         </div>
 
                         {requires2FA && (
                             <div className="space-y-2">
-                                <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">2FA Code</label>
+                                <label htmlFor="login-totp" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">2FA Code</label>
                                 <input
+                                    id="login-totp"
+                                    name="totp_code"
                                     type="text"
                                     value={totpCode}
                                     onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
@@ -182,7 +189,7 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
                                 onClick={() => window.location.href = '/api/auth/sso/login'}
                                 className="w-full py-3 bg-[#18181b] border border-[#27272a] text-[#71717a] hover:text-white font-bold rounded text-[10px] uppercase tracking-widest transition-all flex items-center justify-center gap-2"
                             >
-                                <span className="material-symbols-outlined text-sm">login</span>
+                                <AppIcon name="login" className="text-sm" />
                                 Login with SSO
                             </button>
                         </div>

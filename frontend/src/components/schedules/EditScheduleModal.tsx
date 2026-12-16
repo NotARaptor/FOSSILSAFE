@@ -4,6 +4,8 @@ import { cn } from "@/lib/utils"
 import { useDemoMode } from "@/lib/demoMode"
 import { getDisplayTimeZone } from "@/lib/format"
 import { buildCronFromForm, getSourceType, isScheduleSupportedSource, parseCronToForm, ScheduleFrequency } from "@/lib/schedule"
+import { AppIcon } from "@/components/ui/AppIcon"
+import { Modal } from "@/components/ui/Modal"
 
 interface EditScheduleModalProps {
     isOpen: boolean
@@ -115,21 +117,22 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
         }
     }
 
-    if (!isOpen) return null
-
     const cronPreview = buildCronFromForm(frequency, time, dayOfWeek, customCron)
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="edit-schedule-title">
-            <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={onClose} />
-            <div className="relative w-full max-w-lg bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+        <Modal
+            isOpen={isOpen}
+            onClose={onClose}
+            titleId="edit-schedule-title"
+            panelClassName="w-full max-w-lg bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+        >
                 <div className="flex items-center justify-between px-6 py-4 border-b border-[#27272a]">
                     <h2 id="edit-schedule-title" className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                        <span className="material-symbols-outlined text-primary">edit_calendar</span>
+                        <AppIcon name="edit_calendar" className="text-primary text-lg" />
                         Edit Schedule
                     </h2>
                     <button type="button" onClick={onClose} aria-label="Close edit schedule modal" className="text-[#a1a1aa] hover:text-white">
-                        <span className="material-symbols-outlined">close</span>
+                        <AppIcon name="close" className="text-lg" />
                     </button>
                 </div>
 
@@ -334,7 +337,6 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
                         {isSubmitting ? 'Saving...' : 'Save Changes'}
                     </button>
                 </div>
-            </div>
-        </div>
+        </Modal>
     )
 }

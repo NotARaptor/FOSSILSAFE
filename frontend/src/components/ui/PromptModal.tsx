@@ -1,4 +1,6 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
+import { Modal } from '@/components/ui/Modal'
+import { AppIcon } from '@/components/ui/AppIcon'
 
 interface PromptModalProps {
     isOpen: boolean
@@ -24,14 +26,14 @@ export default function PromptModal({
     variant = 'info'
 }: PromptModalProps) {
     const [value, setValue] = useState('')
-
-    if (!isOpen) return null
+    const titleId = useId()
+    const inputId = useId()
 
     const variantStyles = {
         danger: {
             icon: 'warning',
-            iconColor: 'text-destructive',
-            buttonBg: 'bg-destructive hover:bg-red-500',
+            iconColor: 'text-destructive-text',
+            buttonBg: 'bg-destructive hover:bg-red-500 text-white',
             borderColor: 'border-destructive/20',
             glow: 'shadow-[0_0_20px_rgba(220,38,38,0.1)]'
         },
@@ -54,23 +56,26 @@ export default function PromptModal({
     }
 
     return (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
-            <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
-            <form
-                onSubmit={handleSubmit}
-                className={`relative w-full max-w-md bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200 ${style.glow}`}
-            >
+        <Modal
+            isOpen={isOpen}
+            onClose={onClose}
+            titleId={titleId}
+            className="z-[100] bg-black/60"
+            panelClassName={`w-full max-w-md bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200 ${style.glow}`}
+        >
+            <form onSubmit={handleSubmit}>
                 <div className="p-6">
                     <div className="flex items-start gap-4">
                         <div className={`p-2 rounded bg-black/40 border ${style.borderColor} ${style.iconColor}`}>
-                            <span className="material-symbols-outlined text-xl">{style.icon}</span>
+                            <AppIcon name={style.icon} className="text-xl" />
                         </div>
                         <div className="flex-1">
-                            <h3 className="text-sm font-bold text-white uppercase tracking-[0.2em] mb-2">{title}</h3>
-                            <p className="text-xs text-[#71717a] leading-relaxed mb-4">
+                            <h3 id={titleId} className="text-sm font-bold text-white uppercase tracking-[0.2em] mb-2">{title}</h3>
+                            <label htmlFor={inputId} className="block text-xs text-[#a1a1aa] leading-relaxed mb-4">
                                 {message}
-                            </p>
+                            </label>
                             <input
+                                id={inputId}
                                 autoFocus
                                 type="text"
                                 value={value}
@@ -86,7 +91,7 @@ export default function PromptModal({
                     <button
                         type="button"
                         onClick={onClose}
-                        className="px-4 py-2 text-[#71717a] hover:text-white text-[10px] font-bold uppercase tracking-[0.2em] transition-colors"
+                        className="px-4 py-2 text-[#a1a1aa] hover:text-white text-[10px] font-bold uppercase tracking-[0.2em] transition-colors"
                     >
                         {cancelText}
                     </button>
@@ -98,6 +103,6 @@ export default function PromptModal({
                     </button>
                 </div>
             </form>
-        </div>
+        </Modal>
     )
 }

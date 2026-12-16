@@ -10,6 +10,7 @@ import { ContextPanel } from "@/components/ContextPanel"
 import RestoreWizard from "@/components/RestoreWizard"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import PromptModal from "@/components/ui/PromptModal"
+import { AppIcon } from "@/components/ui/AppIcon"
 import { useToast } from "@/contexts/ToastContext"
 import {
     CassetteTape,
@@ -401,27 +402,27 @@ export default function TapesPage() {
     }
 
     return (
-        <div className="flex h-full overflow-hidden bg-[#09090b] relative -m-6">
+        <div className="flex h-full overflow-hidden bg-[#09090b] relative -m-4 md:-m-6">
             {/* Subtle Scanline Overlay */}
             <div className="scanline pointer-events-none absolute inset-0 z-50 opacity-10"></div>
 
             {/* Main Content Area */}
             <div className="flex-1 flex flex-col min-w-0">
                 {/* Internal Header/Toolbar */}
-                <div className="flex shrink-0 items-center justify-between border-b border-[#27272a] bg-[#09090b] px-6 py-4 z-10">
-                    <div className="flex items-center gap-4">
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[#27272a] bg-[#09090b] px-4 md:px-6 py-4 z-10">
+                    <div className="flex items-center gap-3 flex-wrap">
                         <h1 className="text-xl font-semibold tracking-tight text-white flex items-center gap-2">
                             <CassetteTape className="text-primary size-6" />
                             Tape Inventory
                         </h1>
-                        <div className="h-6 w-px bg-[#27272a] mx-2"></div>
-                        <div className="text-[10px] text-[#71717a] font-mono uppercase tracking-widest">LIBRARY: {stats?.library_info?.name || 'LOCAL_LIBRARY'}</div>
+                        <div className="hidden sm:block h-6 w-px bg-[#27272a] mx-1"></div>
+                        <div className="text-[10px] text-[#a1a1aa] font-mono uppercase tracking-widest">LIBRARY: {stats?.library_info?.name || 'LOCAL_LIBRARY'}</div>
                     </div>
-                    <div className="flex items-center gap-4">
-                        <div className="relative group">
-                            <Search className="absolute left-3 top-2.5 text-[#71717a] size-4" />
+                    <div className="flex items-center gap-2 sm:gap-3 flex-wrap w-full lg:w-auto">
+                        <div className="relative group flex-1 sm:flex-initial">
+                            <Search className="absolute left-3 top-2.5 text-[#a1a1aa] size-4" />
                             <input
-                                className="h-9 w-64 rounded-md border border-[#27272a] bg-[#18181b] pl-10 pr-4 text-xs text-white placeholder-[#71717a] focus:border-primary focus:ring-1 focus:ring-primary transition-all outline-none"
+                                className="h-9 w-full sm:w-64 rounded-md border border-[#27272a] bg-[#18181b] pl-10 pr-4 text-xs text-white placeholder-[#71717a] focus:border-primary focus:ring-1 focus:ring-primary transition-all outline-none"
                                 placeholder="Search barcode, alias..."
                                 type="text"
                                 value={searchQuery}
@@ -443,7 +444,7 @@ export default function TapesPage() {
                             className="flex items-center gap-2 rounded-md border border-orange-500/50 px-4 py-2 text-[10px] font-bold text-orange-500 hover:bg-orange-500/10 transition-colors uppercase tracking-wider disabled:opacity-50 disabled:cursor-not-allowed"
                             title="Clean Drive 0"
                         >
-                            <span className="material-symbols-outlined text-[16px]">cleaning_services</span>
+                            <AppIcon name="cleaning_services" className="text-[16px]" />
                             Clean
                         </button>
 
@@ -453,7 +454,7 @@ export default function TapesPage() {
                             className="flex items-center gap-2 rounded-md border border-indigo-500/50 px-4 py-2 text-[10px] font-bold text-indigo-500 hover:bg-indigo-500/10 transition-colors uppercase tracking-wider disabled:opacity-50 disabled:cursor-not-allowed"
                             title={stats?.mailslot_enabled ? "Import tape from mail slot" : "Mail Slot is disabled in Service Configuration"}
                         >
-                            <span className="material-symbols-outlined text-[16px]">move_to_inbox</span>
+                            <AppIcon name="move_to_inbox" className="text-[16px]" />
                             Import Tape
                         </button>
 
@@ -484,8 +485,8 @@ export default function TapesPage() {
                 </div>
 
                 {/* Filters Row */}
-                <div className="flex shrink-0 items-center justify-between border-b border-[#27272a] bg-[#121214] px-6 py-3 z-10">
-                    <div className="flex items-center gap-3">
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[#27272a] bg-[#121214] px-4 md:px-6 py-3 z-10">
+                    <div className="flex items-center gap-3 flex-wrap">
                         <select
                             value={statusFilter}
                             onChange={(e) => { setStatusFilter(e.target.value); setCurrentPage(1); }}

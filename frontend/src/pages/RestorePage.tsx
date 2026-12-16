@@ -6,6 +6,8 @@ import { Checkbox } from '../components/ui/Checkbox';
 import { cn } from '../lib/utils';
 import { formatStorageBytes, formatLocalTimestamp } from '../lib/format';
 import { isCleaningTape, isPlaceholderTape } from '../lib/media';
+import { AppIcon } from '../components/ui/AppIcon';
+import { Modal } from '../components/ui/Modal';
 
 const MOCK_FILES = [
     { name: 'database_backup_2023.sql', size: '450.0 GB', date: 'Oct 15, 2023', tapeId: 'LTO-8-0042', icon: 'database', selected: true, isEncrypted: true },
@@ -224,14 +226,14 @@ export default function RestorePage() {
     const allSelected = files.length > 0 && files.every(f => selectedFiles.some(sf => sf.id === f.id));
 
     return (
-        <div className="flex h-full overflow-hidden bg-[#09090b] relative -m-6">
-            <div className="flex flex-1 overflow-hidden">
+        <div className="flex h-full overflow-hidden bg-[#09090b] relative -m-4 md:-m-6">
+            <div className="flex flex-col lg:flex-row flex-1 overflow-y-auto lg:overflow-hidden">
                 {/* Left Pane: Search & Browse */}
-                <div className="flex-1 flex flex-col border-r border-[#27272a] min-w-[500px]">
+                <div className="flex-1 flex flex-col border-b lg:border-b-0 lg:border-r border-[#27272a] min-w-0">
                     <div className="p-4 border-b border-[#27272a] bg-[#121214]/50 flex flex-col gap-4">
                         <div className="relative group">
                             <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-[#71717a] group-focus-within:text-primary transition-colors">
-                                <span className="material-symbols-outlined text-lg">search</span>
+                                <AppIcon name="search" className="text-lg" />
                             </div>
                             <input
                                 className="block w-full rounded border-[#27272a] bg-black/40 pl-10 pr-4 py-2.5 text-xs text-white placeholder-[#71717a] focus:border-primary/50 focus:ring-0 transition-all font-mono outline-none"
@@ -241,7 +243,7 @@ export default function RestorePage() {
                                 onChange={(e) => setSearchQuery(e.target.value)}
                             />
                         </div>
-                        <div className="flex gap-2">
+                        <div className="flex flex-wrap gap-2">
                             <select
                                 value={selectedTape}
                                 onChange={(e) => setSelectedTape(e.target.value)}
@@ -295,7 +297,7 @@ export default function RestorePage() {
                                 : files;
                             return visibleFiles.length === 0 ? (
                             <div className="flex flex-col items-center justify-center h-full text-[#71717a]">
-                                <span className="material-symbols-outlined text-4xl mb-2 opacity-20">search_off</span>
+                                <AppIcon name="search_off" className="text-4xl mb-2 opacity-20" />
                                 <span className="text-[10px] font-bold uppercase tracking-widest">No objects found</span>
                             </div>
                         ) : (
@@ -316,7 +318,7 @@ export default function RestorePage() {
                                                     <Checkbox checked={isSelected} onChange={() => toggleFile(file)} />
                                                 </td>
                                                 <td className="p-3 text-[#e4e4e7] font-mono group-hover:text-primary transition-colors flex items-center gap-3">
-                                                    <span className="material-symbols-outlined text-[#71717a] text-[18px]">{file.icon}</span>
+                                                    <AppIcon name={file.icon} className="text-[#71717a] text-[18px]" />
                                                     <div className="flex flex-col min-w-0">
                                                         <div className="flex items-center gap-2">
                                                             <span className="font-bold tracking-tight truncate max-w-xs" title={file.filePath || file.name}>{file.name}</span>
@@ -383,7 +385,7 @@ export default function RestorePage() {
                 </div>
 
                 {/* Right Pane: Restore Wizard */}
-                <div className="w-[400px] bg-[#121214] flex flex-col shrink-0 border-l border-[#27272a] shadow-2xl z-10 transition-all">
+                <div className="w-full lg:w-[400px] bg-[#121214] flex flex-col shrink-0 border-t lg:border-t-0 lg:border-l border-[#27272a] shadow-2xl z-10 transition-all">
                     {/* Header with Breadcrumbs */}
                     <div className="p-4 border-b border-[#27272a] bg-[#18181b]/50">
                         <div className="flex gap-1 items-center mb-1">
@@ -391,9 +393,9 @@ export default function RestorePage() {
                                 <React.Fragment key={s}>
                                     <span className={cn(
                                         "text-[8px] font-bold uppercase tracking-[0.2em]",
-                                        wizardStep === s.toLowerCase() ? "text-primary" : "text-[#3f3f46]"
+                                        wizardStep === s.toLowerCase() ? "text-primary" : "text-[#a1a1aa]"
                                     )}>{s}</span>
-                                    {i < 3 && <span className="material-symbols-outlined text-[10px] text-[#27272a]">chevron_right</span>}
+                                    {i < 3 && <AppIcon name="chevron_right" className="text-[10px] text-[#52525b]" />}
                                 </React.Fragment>
                             ))}
                         </div>
@@ -407,25 +409,27 @@ export default function RestorePage() {
                         {wizardStep === 'selection' && (
                             <div className="flex flex-col gap-2">
                                 {selectedFiles.length === 0 ? (
-                                    <div className="p-8 text-center text-[#3f3f46] flex flex-col items-center gap-2">
-                                        <span className="material-symbols-outlined text-4xl opacity-20">shopping_cart</span>
+                                    <div className="p-8 text-center text-[#a1a1aa] flex flex-col items-center gap-2">
+                                        <AppIcon name="shopping_cart" className="text-4xl opacity-30" />
                                         <span className="text-[10px] font-bold uppercase tracking-widest">No files selected</span>
                                     </div>
                                 ) : selectedFiles.map((file) => (
                                     <div key={file.id} className="flex gap-3 p-3 rounded bg-black/30 border border-[#27272a] group hover:border-primary/20 transition-all">
-                                        <span className="material-symbols-outlined text-primary text-[18px]">{file.icon}</span>
+                                        <AppIcon name={file.icon} className="text-primary text-[18px]" />
                                         <div className="flex-1 min-w-0">
                                             <p className="text-[10px] font-mono font-bold text-white truncate">{file.name}</p>
                                             <p className="text-[9px] text-[#71717a] font-mono mt-1">{file.size} • {file.tapeId}</p>
                                         </div>
-                                        <button 
+                                        <button
+                                            type="button"
+                                            aria-label={`Remove ${file.name} from restore selection`}
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 toggleFile(file);
-                                            }} 
-                                            className="text-[#3f3f46] hover:text-destructive transition-colors shrink-0"
+                                            }}
+                                            className="text-[#a1a1aa] hover:text-destructive-text transition-colors shrink-0"
                                         >
-                                            <span className="material-symbols-outlined text-[16px]">close</span>
+                                            <AppIcon name="close" className="text-[16px]" />
                                         </button>
                                     </div>
                                 ))}
@@ -445,13 +449,13 @@ export default function RestorePage() {
                                         )}
                                     >
                                         <div className={cn("size-10 rounded flex items-center justify-center shrink-0", selectedDestination?.id === m.id ? "bg-primary text-black" : "bg-[#18181b] text-[#71717a]")}>
-                                            <span className="material-symbols-outlined">{m.type === 'usb' ? 'usb' : 'location_on'}</span>
+                                            <AppIcon name={m.type === 'usb' ? 'usb' : 'location_on'} className="text-lg" />
                                         </div>
                                         <div className="flex-1 min-w-0">
                                             <p className={cn("text-[10px] font-bold uppercase tracking-widest", selectedDestination?.id === m.id ? "text-primary" : "text-white")}>{m.name}</p>
                                             <p className="text-[9px] text-[#71717a] font-mono truncate mt-1">{m.path}</p>
                                         </div>
-                                        {selectedDestination?.id === m.id && <span className="material-symbols-outlined text-primary">check_circle</span>}
+                                        {selectedDestination?.id === m.id && <AppIcon name="check_circle" className="text-primary text-lg" />}
                                     </button>
                                 ))}
 
@@ -468,7 +472,7 @@ export default function RestorePage() {
                                             }}
                                         />
                                         <div className="flex items-center px-3 bg-[#18181b] text-[#71717a] border-l border-[#27272a]">
-                                            <span className="material-symbols-outlined text-[16px]">edit</span>
+                                            <AppIcon name="edit" className="text-[16px]" />
                                         </div>
                                     </div>
                                 </div>
@@ -480,7 +484,7 @@ export default function RestorePage() {
                                 {selectedFiles.some((f: any) => f.isEncrypted) && (
                                     <div className="space-y-3 p-4 bg-orange-500/5 border border-orange-500/20 rounded-lg">
                                         <div className="flex items-center gap-2">
-                                            <span className="material-symbols-outlined text-orange-400 text-sm">vpn_key</span>
+                                            <AppIcon name="vpn_key" className="text-orange-400 text-sm" />
                                             <label className="text-[9px] font-bold text-orange-400 uppercase tracking-widest">Encryption Password</label>
                                         </div>
                                         <input
@@ -495,7 +499,7 @@ export default function RestorePage() {
 
                                 <div className="flex items-center justify-between p-4 rounded bg-blue-500/5 border border-blue-500/20">
                                     <div className="flex items-center gap-3">
-                                        <span className="material-symbols-outlined text-blue-400 text-lg">verified_user</span>
+                                        <AppIcon name="verified_user" className="text-blue-400 text-lg" />
                                         <div>
                                             <p className="text-[10px] font-bold text-blue-400 uppercase tracking-widest">Simulation Mode</p>
                                             <p className="text-[10px] text-blue-300/80 font-medium">Verify tape read & checksums without writing to destination</p>
@@ -506,7 +510,7 @@ export default function RestorePage() {
 
                                 <div className="flex items-center justify-between p-4 rounded bg-[#18181b] border border-[#27272a]">
                                     <div className="flex items-center gap-3">
-                                        <span className="material-symbols-outlined text-[#a1a1aa] text-lg">file_copy</span>
+                                        <AppIcon name="file_copy" className="text-[#a1a1aa] text-lg" />
                                         <div>
                                             <p className="text-[10px] font-bold text-white uppercase tracking-widest">Conflict Policy</p>
                                             <p className="text-[10px] text-[#a1a1aa] font-medium">
@@ -545,7 +549,7 @@ export default function RestorePage() {
                                 <div>
                                     <p className="text-[10px] text-[#a1a1aa] uppercase tracking-widest mb-2">Target Destination (Exact Path)</p>
                                     <div className="p-3 bg-[#18181b] rounded border border-primary/20 flex gap-3 items-center">
-                                        <span className="material-symbols-outlined text-primary text-sm">hard_drive</span>
+                                        <AppIcon name="hard_drive" className="text-primary text-sm" />
                                         <span className="text-xs font-mono text-white break-all font-bold">
                                             {selectedDestination ? selectedDestination.path : customDestination}
                                         </span>
@@ -568,7 +572,7 @@ export default function RestorePage() {
                                     </div>
                                 </div>
                                 <div className="p-3 bg-primary/5 border border-primary/20 rounded-lg flex gap-3 text-primary">
-                                    <span className="material-symbols-outlined text-sm mt-0.5">info</span>
+                                    <AppIcon name="info" className="text-sm mt-0.5" />
                                     <p className="text-[10px] leading-relaxed font-semibold">
                                         System will automatically request tape mounts if required files are currently offline.
                                     </p>
@@ -650,7 +654,7 @@ export default function RestorePage() {
                                     disabled={restoring || selectedFiles.length === 0}
                                     className="flex-[2] py-3 rounded bg-primary text-black hover:bg-green-400 disabled:opacity-40 disabled:cursor-not-allowed transition-all text-[10px] font-bold uppercase tracking-[0.2em] shadow-[0_4px_12px_rgba(25,230,100,0.25)] flex items-center justify-center gap-2"
                                 >
-                                    <span className="material-symbols-outlined text-lg">{restoring ? 'sync' : 'play_arrow'}</span>
+                                    <AppIcon name={restoring ? 'sync' : 'play_arrow'} className={cn("text-lg", restoring && "animate-spin")} />
                                     {restoring ? 'Starting...' : simulationMode ? 'Run Simulation' : 'Initiate Restore'}
                                 </button>
                             )}
@@ -659,39 +663,43 @@ export default function RestorePage() {
                 </div>
             </div>
 
-            {/* Verification & Modal Overlays same as before */}
-            {verificationResult && (
-                <div className="absolute inset-0 z-[110] flex items-center justify-center p-4">
-                    <div className="absolute inset-0 bg-black/90 backdrop-blur-md"></div>
-                    <div className="relative w-full max-w-2xl bg-[#121214] rounded overflow-hidden shadow-2xl border border-[#27272a]">
+            {/* Verification & Modal Overlays */}
+            <Modal
+                isOpen={!!verificationResult}
+                onClose={() => setVerificationResult(null)}
+                ariaLabel="DR Verification Report"
+                className="z-[110] bg-black/90"
+                panelClassName="w-full max-w-2xl bg-[#121214] rounded overflow-hidden shadow-2xl border border-[#27272a]"
+            >
                         <div className="p-6 border-b border-[#27272a] flex justify-between items-center">
                             <h3 className="text-[11px] font-bold text-white uppercase tracking-widest">DR Verification Report</h3>
-                            <button onClick={() => setVerificationResult(null)} className="text-[#71717a] hover:text-white">
-                                <span className="material-symbols-outlined">close</span>
+                            <button type="button" aria-label="Close verification report" onClick={() => setVerificationResult(null)} className="text-[#a1a1aa] hover:text-white">
+                                <AppIcon name="close" className="text-lg" />
                             </button>
                         </div>
                         <div className="p-6">
                             <pre className="bg-black/60 p-4 rounded border border-[#27272a] text-[10px] text-blue-400 font-mono leading-relaxed whitespace-pre-wrap max-h-[400px] overflow-y-auto custom-scrollbar">
-                                {verificationResult.summary_text}
+                                {verificationResult?.summary_text}
                             </pre>
                             <div className="mt-6 flex justify-end gap-3">
-                                <button onClick={() => setVerificationResult(null)} className="px-6 py-2 rounded bg-[#27272a] text-white text-[10px] font-bold uppercase tracking-widest">Dismiss</button>
-                                <button onClick={() => window.print()} className="px-6 py-2 rounded bg-primary text-black text-[10px] font-bold uppercase tracking-widest">Print Certificate</button>
+                                <button type="button" onClick={() => setVerificationResult(null)} className="px-6 py-2 rounded bg-[#27272a] text-white text-[10px] font-bold uppercase tracking-widest">Dismiss</button>
+                                <button type="button" onClick={() => window.print()} className="px-6 py-2 rounded bg-primary text-black text-[10px] font-bold uppercase tracking-widest">Print Certificate</button>
                             </div>
                         </div>
-                    </div>
-                </div>
-            )}
+            </Modal>
 
-            {showModal && (
-                <div className="absolute inset-0 z-[100] flex items-center justify-center p-4">
-                    <div className="absolute inset-0 bg-black/90 backdrop-blur-md animate-in fade-in"></div>
-                    <div className="relative w-full max-w-md bg-[#121214] rounded border border-[#27272a] animate-in zoom-in-95">
+            <Modal
+                isOpen={showModal}
+                onClose={() => setShowModal(false)}
+                ariaLabel="Media Insertion Required"
+                className="z-[100] bg-black/90"
+                panelClassName="w-full max-w-md bg-[#121214] rounded border border-[#27272a] animate-in zoom-in-95"
+            >
                         <div className="p-8 flex flex-col items-center text-center gap-6">
                             <div className="relative size-20">
                                 <div className="absolute inset-0 rounded-full bg-primary/20 animate-ping"></div>
                                 <div className="relative rounded-full bg-[#18181b] border-2 border-primary w-full h-full flex items-center justify-center text-primary">
-                                    <span className="material-symbols-outlined !text-[40px]">settings_input_component</span>
+                                    <AppIcon name="settings_input_component" className="text-[40px]" />
                                 </div>
                             </div>
                             <div className="space-y-2">
@@ -703,6 +711,7 @@ export default function RestorePage() {
                                 <div className="font-mono text-3xl font-bold text-primary tracking-[0.25em]">{tapeLoadRequest?.barcode || 'LTO-TAPE'}</div>
                             </div>
                             <button
+                                type="button"
                                 onClick={async () => {
                                     if (tapeLoadRequest?.restoreId && tapeLoadRequest.barcode) {
                                         await api.confirmTape(tapeLoadRequest.restoreId, tapeLoadRequest.barcode);
@@ -712,9 +721,7 @@ export default function RestorePage() {
                                 className="w-full py-3 rounded bg-primary text-black text-[10px] font-bold uppercase tracking-[0.2em]"
                             >Confirm Tape Loaded</button>
                         </div>
-                    </div>
-                </div>
-            )}
+            </Modal>
         </div>
     );
 }

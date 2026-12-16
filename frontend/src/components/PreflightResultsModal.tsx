@@ -1,5 +1,7 @@
 import { X, CheckCircle2, AlertTriangle, XCircle, Info } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { AppIcon } from '@/components/ui/AppIcon'
+import { Modal } from '@/components/ui/Modal'
 
 interface PreflightCheck {
     name: string
@@ -23,8 +25,6 @@ export default function PreflightResultsModal({
     results,
     isLoading = false
 }: PreflightResultsModalProps) {
-    if (!isOpen) return null
-
     const hasFailures = results.some(r => r.status === 'fail')
     const hasWarnings = results.some(r => r.status === 'warning')
     const allPassed = results.every(r => r.status === 'pass')
@@ -36,22 +36,20 @@ export default function PreflightResultsModal({
             case 'warning':
                 return <AlertTriangle className="size-4 text-amber-500" />
             case 'fail':
-                return <XCircle className="size-4 text-destructive" />
+                return <XCircle className="size-4 text-destructive-text" />
             default:
                 return <Info className="size-4 text-[#71717a]" />
         }
     }
 
     return (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
-            {/* Backdrop */}
-            <div
-                className="absolute inset-0 bg-black/80 backdrop-blur-sm animate-in fade-in"
-                onClick={onClose}
-            />
-
-            {/* Modal */}
-            <div className="relative w-full max-w-2xl bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200">
+        <Modal
+            isOpen={isOpen}
+            onClose={onClose}
+            ariaLabel={isLoading ? 'Running Preflight Checks' : 'Preflight Results'}
+            className="z-[100]"
+            panelClassName="w-full max-w-2xl bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200"
+        >
                 {/* Header */}
                 <div className="px-6 py-4 border-b border-[#27272a] flex items-center justify-between bg-[#18181b]/50">
                     <div className="flex items-center gap-3">
@@ -62,7 +60,7 @@ export default function PreflightResultsModal({
                             hasFailures && "bg-destructive/10"
                         )}>
                             {isLoading && (
-                                <span className="material-symbols-outlined text-xl text-primary animate-spin">sync</span>
+                                <AppIcon name="sync" className="text-xl text-primary animate-spin" />
                             )}
                             {!isLoading && allPassed && (
                                 <CheckCircle2 className="size-5 text-primary" />
@@ -192,7 +190,6 @@ export default function PreflightResultsModal({
                         </div>
                     </div>
                 )}
-            </div>
-        </div>
+        </Modal>
     )
 }

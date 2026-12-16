@@ -2,6 +2,8 @@ import { useState, useEffect, useRef } from "react"
 import { api } from "@/lib/api"
 import { useDemoMode } from "@/lib/demoMode"
 import { isEligibleDataTape } from "@/lib/media"
+import { AppIcon } from "@/components/ui/AppIcon"
+import { Modal } from "@/components/ui/Modal"
 
 interface EmergencyDumpModalProps {
     isOpen: boolean
@@ -141,15 +143,18 @@ export default function EmergencyDumpModal({ isOpen, onClose, tapes }: Emergency
         }
     }
 
-    if (!isOpen) return null
-
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="emergency-dump-title">
-            <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={handleClose} />
-            <div className="relative w-full max-w-lg bg-[#121214] border border-destructive/50 rounded-lg shadow-2xl overflow-hidden">
+        <Modal
+            isOpen={isOpen}
+            onClose={handleClose}
+            titleId="emergency-dump-title"
+            closeOnBackdrop={step !== 'progress'}
+            closeOnEscape={step !== 'progress'}
+            panelClassName="w-full max-w-lg bg-[#121214] border border-destructive/50 rounded-lg shadow-2xl overflow-hidden"
+        >
                 <div className="flex items-center justify-between px-6 py-4 border-b border-[#27272a] bg-destructive/10">
                     <div className="flex items-center gap-3">
-                        <span className="material-symbols-outlined text-destructive-text">sos</span>
+                        <AppIcon name="sos" className="text-destructive-text" />
                         <div>
                             <h2 id="emergency-dump-title" className="text-sm font-bold text-white uppercase tracking-wider">Emergency Tape Dump</h2>
                             {jobId !== null && (
@@ -159,7 +164,7 @@ export default function EmergencyDumpModal({ isOpen, onClose, tapes }: Emergency
                     </div>
                     {step !== 'progress' && (
                         <button type="button" onClick={handleClose} aria-label="Close emergency dump dialog" className="text-[#a1a1aa] hover:text-white transition-colors">
-                            <span className="material-symbols-outlined">close</span>
+                            <AppIcon name="close" className="text-lg" />
                         </button>
                     )}
                 </div>
@@ -229,7 +234,7 @@ export default function EmergencyDumpModal({ isOpen, onClose, tapes }: Emergency
                                     disabled={!selectedBarcode || !destinationPath.trim()}
                                     className="px-4 py-2 rounded bg-destructive text-white hover:bg-red-600 transition-colors text-xs font-bold uppercase tracking-wider flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                                 >
-                                    <span className="material-symbols-outlined text-sm">warning</span>
+                                    <AppIcon name="warning" className="text-sm" />
                                     Review Dump
                                 </button>
                             </div>
@@ -238,7 +243,7 @@ export default function EmergencyDumpModal({ isOpen, onClose, tapes }: Emergency
 
                     {step === 'confirm' && (
                         <div className="space-y-6 text-center">
-                            <span className="material-symbols-outlined text-4xl text-destructive-text">warning</span>
+                            <AppIcon name="warning" className="text-4xl text-destructive-text mx-auto" />
                             <div className="space-y-2">
                                 <h3 className="text-white font-bold uppercase tracking-wider">Confirm Emergency Dump</h3>
                                 <p className="text-xs text-[#a1a1aa]">
@@ -317,7 +322,6 @@ export default function EmergencyDumpModal({ isOpen, onClose, tapes }: Emergency
                         </div>
                     )}
                 </div>
-            </div>
-        </div>
+        </Modal>
     )
 }

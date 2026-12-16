@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, ReactNode } from 'react';
 import { cn } from '@/lib/utils';
+import { AppIcon } from '@/components/ui/AppIcon';
 
 type ToastType = 'success' | 'error' | 'warning' | 'info';
 
@@ -46,9 +47,10 @@ export const ToastProvider = ({ children }: { children: ReactNode }) => {
                                         "bg-[#18181b] border border-white/10 text-white"
                         )}
                     >
-                        {toast.type === 'success' && <span className="material-symbols-outlined text-primary text-sm">check_circle</span>}
-                        {toast.type === 'error' && <span className="material-symbols-outlined text-destructive text-sm">error</span>}
-                        {toast.type === 'info' && <span className="material-symbols-outlined text-blue-400 text-sm">info</span>}
+                        {toast.type === 'success' && <AppIcon name="check_circle" className="text-primary text-sm" />}
+                        {toast.type === 'error' && <AppIcon name="error" className="text-destructive-text text-sm" />}
+                        {toast.type === 'warning' && <AppIcon name="warning" className="text-amber-400 text-sm" />}
+                        {toast.type === 'info' && <AppIcon name="info" className="text-blue-400 text-sm" />}
                         <span className="font-mono tracking-tight">{toast.message}</span>
                     </div>
                 ))}

@@ -6,6 +6,7 @@ import CatalogRebuildWizard from "@/components/recovery/CatalogRebuildWizard"
 import EmergencyDumpModal from "@/components/recovery/EmergencyDumpModal"
 import ExternalCatalogImportModal from "@/components/recovery/ExternalCatalogImportModal"
 import RecoveryChecklist from "@/components/recovery/RecoveryChecklist"
+import { AppIcon } from "@/components/ui/AppIcon"
 
 export default function RecoveryPage() {
     const { isDemoMode } = useDemoMode()
@@ -73,7 +74,7 @@ export default function RecoveryPage() {
 
             {error && (
                 <div className="p-4 rounded bg-destructive/10 border border-destructive/30 flex items-center gap-3">
-                    <span className="material-symbols-outlined text-destructive-text">error</span>
+                    <AppIcon name="error" className="text-destructive-text" />
                     <div className="flex-1">
                         <p className="text-sm text-destructive-text font-bold">{error}</p>
                         <p className="text-[11px] text-[#a1a1aa] mt-1">Recovery operations may be limited until inventory connection is restored.</p>
@@ -97,7 +98,7 @@ export default function RecoveryPage() {
                     className="bg-[#121214] border border-[#27272a] rounded-lg p-6 group hover:border-primary/50 transition-all text-left flex flex-col items-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                 >
                     <div className="size-12 rounded-lg bg-primary/10 flex items-center justify-center mb-4 group-hover:bg-primary/20 transition-colors">
-                        <span className="material-symbols-outlined text-2xl text-primary">medical_services</span>
+                        <AppIcon name="medical_services" className="text-2xl text-primary" />
                     </div>
                     <h3 className="text-sm font-bold text-white uppercase tracking-wider mb-2">Rebuild Catalog</h3>
                     <p className="text-xs text-[#a1a1aa] leading-relaxed">
@@ -111,7 +112,7 @@ export default function RecoveryPage() {
                     className="bg-[#121214] border border-[#27272a] rounded-lg p-6 group hover:border-primary/50 transition-all text-left flex flex-col items-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                 >
                     <div className="size-12 rounded-lg bg-[#27272a] flex items-center justify-center mb-4 group-hover:bg-primary/10 group-hover:text-primary transition-colors">
-                        <span className="material-symbols-outlined text-2xl text-[#a1a1aa] group-hover:text-primary transition-colors">input</span>
+                        <AppIcon name="input" className="text-2xl text-[#a1a1aa] group-hover:text-primary transition-colors" />
                     </div>
                     <h3 className="text-sm font-bold text-white uppercase tracking-wider mb-2">Import External Catalog</h3>
                     <p className="text-xs text-[#a1a1aa] leading-relaxed">
@@ -125,7 +126,7 @@ export default function RecoveryPage() {
                     className="bg-[#121214] border border-[#27272a] rounded-lg p-6 group hover:border-destructive/50 transition-all text-left flex flex-col items-start border-l-4 border-l-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive"
                 >
                     <div className="size-12 rounded-lg bg-destructive/10 flex items-center justify-center mb-4 group-hover:bg-destructive/20 transition-colors">
-                        <span className="material-symbols-outlined text-2xl text-destructive-text">sos</span>
+                        <AppIcon name="sos" className="text-2xl text-destructive-text" />
                     </div>
                     <h3 className="text-sm font-bold text-white uppercase tracking-wider mb-2">Emergency Dump</h3>
                     <p className="text-xs text-[#a1a1aa] leading-relaxed">
@@ -139,7 +140,7 @@ export default function RecoveryPage() {
                 >
                     <div className="w-full flex items-center justify-between gap-2 mb-4">
                         <div className="size-12 rounded-lg bg-[#27272a]/70 flex items-center justify-center">
-                            <span className="material-symbols-outlined text-2xl text-[#a1a1aa]">settings_backup_restore</span>
+                            <AppIcon name="settings_backup_restore" className="text-2xl text-[#a1a1aa]" />
                         </div>
                         <span className="px-2 py-0.5 rounded bg-[#27272a] text-[#e4e4e7] text-[9px] font-mono font-bold uppercase tracking-wider">
                             Unavailable

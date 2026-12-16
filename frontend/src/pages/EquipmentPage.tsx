@@ -11,6 +11,7 @@ import { CassetteTape, HardDrive, Server } from "lucide-react"
 import LibrarySelector from "@/components/LibrarySelector"
 import { ContextPanel } from "@/components/ContextPanel"
 import CalibrationWizard from "@/components/CalibrationWizard"
+import { AppIcon } from "@/components/ui/AppIcon"
 
 const MOCK_EQUIPMENT = {
     drives: [
@@ -193,7 +194,7 @@ export default function EquipmentPage() {
                             disabled={scanning}
                             className="flex items-center gap-2 bg-primary hover:bg-green-400 text-black px-4 py-2 rounded text-[10px] font-bold transition-all shadow-[0_4px_12px_rgba(25,230,100,0.2)] uppercase tracking-widest disabled:opacity-50"
                         >
-                            <span className={cn("material-symbols-outlined text-[18px]", scanning && "animate-spin")}>refresh</span>
+                            <AppIcon name="refresh" className={cn("text-[18px]", scanning && "animate-spin")} />
                             {scanning ? 'Scanning...' : 'Re-Scan Bus'}
                         </button>
                         <button
@@ -201,7 +202,7 @@ export default function EquipmentPage() {
                             onClick={() => setCalibrationOpen(true)}
                             className="flex items-center gap-2 bg-[#18181b] border border-[#27272a] hover:border-primary/50 text-[#a1a1aa] hover:text-white px-4 py-2 rounded text-[10px] font-bold transition-all uppercase tracking-widest"
                         >
-                            <span className="material-symbols-outlined text-[18px]">settings_suggest</span>
+                            <AppIcon name="settings_suggest" className="text-[18px]" />
                             Calibrate Drive Map
                         </button>
                     </div>
@@ -305,10 +306,11 @@ export default function EquipmentPage() {
                                                 </span>
                                             </div>
                                             <button
+                                                type="button"
                                                 onClick={() => setConfirmModal({ isOpen: true, driveId: drive.id, tape: drive.tape, type: 'unmount' })}
                                                 className="group/unmount flex items-center gap-2 px-3 py-1.5 rounded bg-warning/10 border border-warning/30 text-warning hover:bg-warning/20 hover:border-warning/60 transition-all text-[9px] font-bold uppercase tracking-widest cursor-pointer"
                                             >
-                                                <span className="material-symbols-outlined text-[16px] group-hover/unmount:animate-bounce">eject</span>
+                                                <AppIcon name="eject" className="text-[16px] group-hover/unmount:animate-bounce" />
                                                 Unmount
                                             </button>
                                         </div>

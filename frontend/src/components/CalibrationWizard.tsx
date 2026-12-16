@@ -2,6 +2,8 @@ import { useState, useEffect } from "react"
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
 import { AlertTriangle, CheckCircle2, Info, Loader2, Play, Save, Settings } from "lucide-react"
+import { AppIcon } from "@/components/ui/AppIcon"
+import { Modal } from "@/components/ui/Modal"
 
 interface CalibrationWizardProps {
     isOpen: boolean
@@ -108,15 +110,14 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
         onClose()
     }
 
-    if (!isOpen) return null
-
     return (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center">
-            {/* Backdrop */}
-            <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={handleClose} />
-
-            {/* Modal */}
-            <div className="relative w-full max-w-xl mx-4 bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden flex flex-col">
+        <Modal
+            isOpen={isOpen}
+            onClose={handleClose}
+            ariaLabel="Drive Calibration Wizard"
+            className="z-[60]"
+            panelClassName="w-full max-w-xl bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden flex flex-col"
+        >
                 {/* Header */}
                 <div className="flex items-center justify-between px-6 py-4 border-b border-[#27272a] bg-[#18181b]">
                     <div className="flex items-center gap-3">
@@ -126,8 +127,8 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                             <p className="text-[10px] text-[#71717a] font-mono uppercase">Physical-to-Logical Mapping</p>
                         </div>
                     </div>
-                    <button onClick={handleClose} className="text-[#71717a] hover:text-white transition-colors">
-                        <span className="material-symbols-outlined">close</span>
+                    <button type="button" aria-label="Close drive calibration wizard" onClick={handleClose} className="text-[#a1a1aa] hover:text-white transition-colors">
+                        <AppIcon name="close" className="text-lg" />
                     </button>
                 </div>
 
@@ -350,7 +351,6 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                         </div>
                     </div>
                 )}
-            </div>
-        </div>
+        </Modal>
     )
 }

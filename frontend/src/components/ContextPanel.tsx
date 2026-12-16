@@ -5,6 +5,8 @@ import { formatLocalTimestamp, formatStorageBytes } from "@/lib/format";
 import { isCleaningTape } from "@/lib/media";
 import { cn } from "@/lib/utils";
 import { useDemoMode } from "@/lib/demoMode";
+import { AppIcon } from "@/components/ui/AppIcon";
+import { Modal } from "@/components/ui/Modal";
 
 type EraseMode = 'quick' | 'format' | 'secure';
 
@@ -55,6 +57,17 @@ export function ContextPanel({
         if (bytes === undefined || bytes === null) return "Unknown";
         return formatStorageBytes(bytes);
     };
+
+    useEffect(() => {
+        if (!isOpen || !tape) return;
+        const handleEsc = (e: KeyboardEvent) => {
+            if (e.key === 'Escape' && !eraseOpen) {
+                onClose();
+            }
+        };
+        document.addEventListener('keydown', handleEsc);
+        return () => document.removeEventListener('keydown', handleEsc);
+    }, [isOpen, tape, eraseOpen, onClose]);
 
     // Fetch manifest when tape changes
     useEffect(() => {
@@ -160,17 +173,22 @@ export function ContextPanel({
         : `Slot ${String(tape.slot_number ?? 0).padStart(3, '0')}`;
 
     return (
-        <div className={cn(
-            "fixed inset-y-0 right-0 w-[400px] bg-[#121214] border-l border-[#27272a] z-50 transition-transform duration-300 ease-in-out shadow-2xl flex flex-col transform",
-            isOpen ? "translate-x-0" : "translate-x-full"
-        )}>
+        <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Tape Intelligence for ${tape.barcode}`}
+            className={cn(
+                "fixed inset-y-0 right-0 w-full sm:w-[400px] bg-[#121214] border-l border-[#27272a] z-50 transition-transform duration-300 ease-in-out shadow-2xl flex flex-col transform",
+                isOpen ? "translate-x-0" : "translate-x-full"
+            )}
+        >
             <div className="flex h-16 shrink-0 items-center justify-between border-b border-[#27272a] px-6 bg-[#18181b]/50">
                 <h2 className="text-[10px] font-bold text-white uppercase tracking-[0.2em] flex items-center gap-2">
-                    <span className="material-symbols-outlined text-primary text-base">analytics</span>
+                    <AppIcon name="analytics" className="text-primary text-base" />
                     Tape Intelligence
                 </h2>
-                <button onClick={onClose} className="text-[#71717a] hover:text-white transition-colors">
-                    <span className="material-symbols-outlined text-lg">close</span>
+                <button type="button" aria-label="Close tape panel" onClick={onClose} className="text-[#a1a1aa] hover:text-white transition-colors">
+                    <AppIcon name="close" className="text-lg" />
                 </button>
             </div>
 
@@ -184,7 +202,7 @@ export function ContextPanel({
                             <div className="text-xl font-bold text-primary font-mono tracking-tighter uppercase">{tape.barcode}</div>
                         </div>
                         <div className="h-10 w-10 min-w-10 rounded bg-[#18181b] flex items-center justify-center text-primary border border-primary/20 shadow-glow">
-                            <span className="material-symbols-outlined text-xl">qr_code_2</span>
+                            <AppIcon name="qr_code_2" className="text-xl" />
                         </div>
                     </div>
                     <div className="flex justify-between items-end mb-4 relative z-10">
@@ -193,7 +211,7 @@ export function ContextPanel({
                         </div>
                         {Boolean(tape.worm_lock) && (
                             <div className="flex items-center gap-1.5 px-2 py-0.5 bg-primary/10 border border-primary/20 rounded text-primary text-[8px] font-bold uppercase tracking-widest animate-pulse">
-                                <span className="material-symbols-outlined text-[10px]">lock</span>
+                                <AppIcon name="lock" className="text-[10px]" />
                                 WORM LOCKED
                             </div>
                         )}
@@ -236,7 +254,7 @@ export function ContextPanel({
                             className="flex items-center justify-center gap-2 rounded border border-primary/30 bg-primary/5 p-3 hover:bg-primary/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                             title="Eject tape from drive"
                         >
-                            <span className="material-symbols-outlined text-sm text-primary">eject</span>
+                            <AppIcon name="eject" className="text-sm text-primary" />
                             <span className="text-[10px] font-bold uppercase tracking-wider text-primary">Eject</span>
                         </button>
                     </div>
@@ -248,7 +266,7 @@ export function ContextPanel({
                             onClick={() => onLock(tape.barcode)}
                             className="w-full flex items-center justify-center gap-2 rounded border border-primary/30 bg-primary/5 p-3 hover:bg-primary/10 transition-colors text-primary"
                         >
-                            <span className="material-symbols-outlined text-sm">lock_open</span>
+                            <AppIcon name="lock_open" className="text-sm" />
                             <span className="text-[10px] font-bold uppercase tracking-[0.15em]">Apply WORM Lock</span>
                         </button>
                         <p className="text-[8px] text-[#71717a] mt-2 italic px-2">WARNING: WORM locks are permanent and prevent all data modification or erasure.</p>
@@ -361,7 +379,7 @@ export function ContextPanel({
                                 <div className="text-[9px] font-mono text-[#71717a] truncate uppercase">
                                     {`/root/archive/${tape.barcode}`}
                                 </div>
-                                <span className="material-symbols-outlined text-[#71717a] text-sm">folder_open</span>
+                                <AppIcon name="folder_open" className="text-[#71717a] text-sm" />
                             </div>
                             <div className="max-h-64 overflow-y-auto custom-scrollbar">
                                 {manifestLoading ? (
@@ -376,7 +394,7 @@ export function ContextPanel({
                                     manifest.map((file, i) => (
                                         <div key={file.name + i} className="px-3 py-2.5 flex items-center justify-between hover:bg-white/5 border-b border-[#27272a]/50 last:border-0 transition-colors">
                                             <div className="flex items-center gap-3 overflow-hidden">
-                                                <span className="material-symbols-outlined text-[#71717a] text-[16px]">{file.icon}</span>
+                                                <AppIcon name={file.icon} className="text-[#71717a] text-[16px]" />
                                                 <span className="text-[10px] text-[#e4e4e7] font-mono truncate">{file.name}</span>
                                             </div>
                                             <span className="text-[9px] text-[#71717a] font-mono uppercase tracking-widest ml-2">{file.size}</span>
@@ -397,7 +415,7 @@ export function ContextPanel({
                                 <div className="text-[9px] font-mono text-[#71717a] truncate uppercase">
                                     TapeAlerts (LTO-SPEC 0x2E)
                                 </div>
-                                <span className="material-symbols-outlined text-[#71717a] text-sm">monitor_heart</span>
+                                <AppIcon name="monitor_heart" className="text-[#71717a] text-sm" />
                             </div>
                             <div className="max-h-64 overflow-y-auto custom-scrollbar">
                                 {alertsLoading ? (
@@ -408,7 +426,7 @@ export function ContextPanel({
                                     <div className="p-8 text-center">
                                         <div className="flex justify-center mb-3">
                                             <div className="size-10 rounded-full bg-primary/5 flex items-center justify-center border border-primary/10">
-                                                <span className="material-symbols-outlined text-primary text-xl">check_circle</span>
+                                                <AppIcon name="check_circle" className="text-primary text-xl" />
                                             </div>
                                         </div>
                                         <div className="text-[10px] text-white font-bold uppercase tracking-wider mb-1">Hardware Nominal</div>
@@ -423,9 +441,10 @@ export function ContextPanel({
                                                     alert.severity === 'critical' ? "text-destructive" :
                                                         alert.severity === 'warning' ? "text-warning" : "text-[#71717a]"
                                                 )}>
-                                                    <span className="material-symbols-outlined text-lg">
-                                                        {alert.severity === 'critical' ? 'report' : alert.severity === 'warning' ? 'warning' : 'info'}
-                                                    </span>
+                                                    <AppIcon
+                                                        name={alert.severity === 'critical' ? 'report' : alert.severity === 'warning' ? 'warning' : 'info'}
+                                                        className="text-lg"
+                                                    />
                                                 </div>
                                                 <div className="flex-1">
                                                     <div className="flex justify-between items-start">
@@ -453,7 +472,7 @@ export function ContextPanel({
                             onClick={() => navigate(`/tapes?barcode=${encodeURIComponent(tape.barcode)}`)}
                             className="w-full py-3 bg-[#27272a] hover:bg-[#3f3f46] text-white text-[10px] font-bold uppercase tracking-wider rounded transition-all flex items-center justify-center gap-2"
                         >
-                            <span className="material-symbols-outlined text-sm">visibility</span>
+                            <AppIcon name="visibility" className="text-sm" />
                             View in Tapes Page
                         </button>
                     )}
@@ -463,7 +482,7 @@ export function ContextPanel({
                             onClick={() => onExport(tape.barcode)}
                             className="w-full flex items-center justify-center gap-2 rounded border border-primary/30 bg-primary/5 p-3 hover:bg-primary/10 transition-colors text-primary"
                         >
-                            <span className="material-symbols-outlined text-sm">move_up</span>
+                            <AppIcon name="move_up" className="text-sm" />
                             <span className="text-[10px] font-bold uppercase tracking-[0.15em]">Export to Mail Slot</span>
                         </button>
                     )}
@@ -473,7 +492,7 @@ export function ContextPanel({
                             onClick={() => { setEraseOpen(true); setEraseMode('quick'); setEraseConfirm(''); }}
                             className="w-full rounded bg-transparent border border-destructive/30 px-4 py-3 text-[10px] font-bold text-destructive uppercase tracking-[0.2em] hover:bg-destructive/10 hover:border-destructive transition-all mt-2 flex items-center justify-center gap-2"
                         >
-                            <span className="material-symbols-outlined text-sm">format_underlined</span>
+                            <AppIcon name="format_underlined" className="text-sm" />
                             Erase / Format
                         </button>
                     )}
@@ -481,12 +500,16 @@ export function ContextPanel({
             </div>
 
             {/* Erase Mode Modal */}
-            {eraseOpen && tape && (
-                <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-[60] flex items-center justify-center p-4" onClick={() => setEraseOpen(false)}>
-                    <div className="bg-[#121214] border border-[#27272a] rounded-lg w-full max-w-md shadow-2xl" onClick={e => e.stopPropagation()}>
+            <Modal
+                isOpen={eraseOpen && !!tape}
+                onClose={() => setEraseOpen(false)}
+                ariaLabel={`Erase ${tape?.barcode || ''}`}
+                className="z-[60] bg-black/70"
+                panelClassName="bg-[#121214] border border-[#27272a] rounded-lg w-full max-w-md shadow-2xl"
+            >
                         <div className="p-4 border-b border-[#27272a] flex items-center gap-2">
-                            <span className="material-symbols-outlined text-destructive text-lg">warning</span>
-                            <h3 className="text-white text-sm font-bold uppercase tracking-widest">Erase {tape.barcode}</h3>
+                            <AppIcon name="warning" className="text-destructive-text text-lg" />
+                            <h3 className="text-white text-sm font-bold uppercase tracking-widest">Erase {tape?.barcode}</h3>
                         </div>
                         <div className="p-4 space-y-2">
                             <p className="text-[11px] text-[#71717a] uppercase tracking-wider font-bold mb-3">Select Erase Mode</p>
@@ -495,12 +518,12 @@ export function ContextPanel({
                                 { value: 'format' as EraseMode, label: 'Reformat (LTFS)', time: '~30 sec', desc: 'Fresh LTFS filesystem. Ready for immediate use.', icon: 'format_paint' },
                                 { value: 'secure' as EraseMode, label: 'Secure Erase', time: '4-10 hrs', desc: 'Full physical overwrite. Forensically unrecoverable.', icon: 'shield_lock' },
                             ]).map(opt => (
-                                <button key={opt.value} onClick={() => setEraseMode(opt.value)}
+                                <button type="button" key={opt.value} onClick={() => setEraseMode(opt.value)}
                                     className={`w-full text-left p-3 rounded-md border transition-all ${eraseMode === opt.value ? 'border-primary bg-primary/10 text-white' : 'border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:border-[#3f3f46]'
                                         }`}>
                                     <div className="flex items-center justify-between">
                                         <div className="flex items-center gap-2">
-                                            <span className={`material-symbols-outlined text-base ${eraseMode === opt.value ? 'text-primary' : 'text-[#52525b]'}`}>{opt.icon}</span>
+                                            <AppIcon name={opt.icon} className={`text-base ${eraseMode === opt.value ? 'text-primary' : 'text-[#52525b]'}`} />
                                             <span className="text-xs font-bold uppercase tracking-wider">{opt.label}</span>
                                         </div>
                                         <span className={`text-[10px] font-mono ${eraseMode === opt.value ? 'text-primary' : 'text-[#52525b]'}`}>{opt.time}</span>
@@ -510,10 +533,10 @@ export function ContextPanel({
                             ))}
                         </div>
                         <div className="p-4 border-t border-[#27272a]">
-                            <p className="text-[10px] text-destructive font-mono mb-2">Type "{tape.barcode}" to confirm.</p>
+                            <p className="text-[10px] text-destructive-text font-mono mb-2">Type "{tape?.barcode}" to confirm.</p>
                             <form onSubmit={async e => {
                                 e.preventDefault();
-                                if (eraseConfirm !== tape.barcode) return;
+                                if (!tape || eraseConfirm !== tape.barcode) return;
                                 setErasing(true);
                                 try {
                                     const res = await api.wipeTape(tape.barcode, 0, eraseMode);
@@ -527,20 +550,18 @@ export function ContextPanel({
                                         placeholder="Type barcode..." autoFocus
                                         className="flex-1 bg-[#18181b] border border-[#27272a] rounded px-3 py-2 text-white text-xs font-mono placeholder:text-[#3f3f46] focus:outline-none focus:border-primary"
                                     />
-                                    <button type="submit" disabled={eraseConfirm !== tape.barcode || erasing}
+                                    <button type="submit" disabled={!tape || eraseConfirm !== tape.barcode || erasing}
                                         className="px-4 py-2 bg-destructive hover:bg-destructive/80 text-white rounded text-[10px] font-bold uppercase tracking-wider transition-colors disabled:opacity-40">
                                         {erasing ? '...' : 'Confirm'}
                                     </button>
                                     <button type="button" onClick={() => setEraseOpen(false)}
-                                        className="px-3 py-2 text-[#71717a] hover:text-white text-[10px] font-bold uppercase">
+                                        className="px-3 py-2 text-[#a1a1aa] hover:text-white text-[10px] font-bold uppercase">
                                         Cancel
                                     </button>
                                 </div>
                             </form>
                         </div>
-                    </div>
-                </div>
-            )}
+            </Modal>
         </div>
     );
 }

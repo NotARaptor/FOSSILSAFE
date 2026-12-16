@@ -12,6 +12,7 @@ import AddSourceModal from "@/components/AddSourceModal"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import DiagnosticsHistory from "@/components/DiagnosticsHistory"
 import HealthChecksList from "@/components/diagnostics/HealthChecksList"
+import { AppIcon } from "@/components/ui/AppIcon"
 import { Loader2 } from "lucide-react"
 import WebhooksPanel from "@/components/WebhooksPanel"
 
@@ -806,7 +807,7 @@ export default function SettingsPage() {
             </header>
 
             {/* Tab Navigation */}
-            <div className="flex border-b border-[#27272a] -mx-6 px-6 overflow-x-auto">
+            <div className="flex border-b border-[#27272a] -mx-4 md:-mx-6 px-4 md:px-6 overflow-x-auto">
                 {TABS.map(tab => (
                     <button
                         type="button"
@@ -885,7 +886,7 @@ export default function SettingsPage() {
                             onClick={() => setShowSourceModal(true)}
                             className="px-4 py-2 bg-primary hover:bg-green-400 text-black font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center gap-2 shadow-[0_4px_12px_rgba(25,230,100,0.2)] transition-all"
                         >
-                            <span className="material-symbols-outlined text-sm">add</span>
+                            <AppIcon name="add" className="text-sm" />
                             Add Source
                         </button>
                     </div>
@@ -906,7 +907,7 @@ export default function SettingsPage() {
                                     <tr><td colSpan={5} className="px-6 py-8 text-center text-[#71717a]">Loading sources...</td></tr>
                                 ) : sources.length === 0 ? (
                                     <tr><td colSpan={5} className="px-6 py-12 text-center text-[#71717a] flex flex-col items-center gap-2">
-                                        <span className="material-symbols-outlined text-4xl opacity-50">folder_off</span>
+                                        <AppIcon name="folder_off" className="text-4xl opacity-50" />
                                         No sources configured
                                     </td></tr>
                                 ) : sources.map((source) => {
@@ -942,7 +943,7 @@ export default function SettingsPage() {
                                                 onClick={() => handleDeleteSource(source)}
                                                 className="p-1.5 rounded text-[#a1a1aa] hover:text-destructive-text hover:bg-destructive/10 transition-colors"
                                             >
-                                                <span className="material-symbols-outlined text-lg">delete</span>
+                                                <AppIcon name="delete" className="text-lg" />
                                             </button>
                                         </td>
                                     </tr>
@@ -965,7 +966,7 @@ export default function SettingsPage() {
                                 onClick={() => setShowUserModal(true)}
                                 className="px-4 py-2 bg-primary hover:bg-green-400 text-black font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center gap-2"
                             >
-                                <span className="material-symbols-outlined text-sm">person_add</span>
+                                <AppIcon name="person_add" className="text-sm" />
                                 Add User
                             </button>
                         </div>
@@ -993,17 +994,19 @@ export default function SettingsPage() {
                                             </td>
                                             <td className="px-4 py-4">
                                                 {user.has_2fa ? (
-                                                    <span className="material-symbols-outlined text-primary text-sm">verified_user</span>
+                                                    <AppIcon name="verified_user" className="text-primary text-sm" />
                                                 ) : (
-                                                    <span className="material-symbols-outlined text-[#71717a] text-sm">gpp_maybe</span>
+                                                    <AppIcon name="gpp_maybe" className="text-[#a1a1aa] text-sm" />
                                                 )}
                                             </td>
                                             <td className="px-4 py-4 text-right relative">
                                                 <button
+                                                    type="button"
+                                                    aria-label={`Actions for user ${user.username}`}
                                                     onClick={() => setOpenUserMenu(openUserMenu === user.id ? null : user.id)}
-                                                    className="text-[#71717a] hover:text-white transition-colors"
+                                                    className="text-[#a1a1aa] hover:text-white transition-colors"
                                                 >
-                                                    <span className="material-symbols-outlined text-lg">more_vert</span>
+                                                    <AppIcon name="more_vert" className="text-lg" />
                                                 </button>
 
                                                 {openUserMenu === user.id && (
@@ -1021,7 +1024,7 @@ export default function SettingsPage() {
                                                                 }}
                                                                 className="w-full px-4 py-3 text-[10px] font-bold uppercase tracking-widest text-left hover:bg-white/[0.05] flex items-center gap-3 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
                                                             >
-                                                                <span className="material-symbols-outlined text-sm text-warning">lock_reset</span>
+                                                                <AppIcon name="lock_reset" className="text-sm text-warning" />
                                                                 Reset 2FA
                                                             </button>
                                                             <button
@@ -1032,10 +1035,10 @@ export default function SettingsPage() {
                                                                 disabled={currentUser?.id === user.id}
                                                                 className={cn(
                                                                     "w-full flex items-center gap-2 px-4 py-2 text-[10px] font-bold uppercase tracking-wider transition-colors text-left",
-                                                                    currentUser?.id === user.id ? "text-muted-foreground opacity-50 cursor-not-allowed" : "text-destructive hover:bg-destructive/10"
+                                                                    currentUser?.id === user.id ? "text-muted-foreground opacity-50 cursor-not-allowed" : "text-destructive-text hover:bg-destructive/10"
                                                                 )}
                                                             >
-                                                                <span className="material-symbols-outlined text-sm">delete</span>
+                                                                <AppIcon name="delete" className="text-sm" />
                                                                 Delete User {currentUser?.id === user.id && "(Self)"}
                                                             </button>
                                                         </div>
@@ -1142,7 +1145,7 @@ export default function SettingsPage() {
                                             ssoLoading && "opacity-50 cursor-not-allowed"
                                         )}
                                     >
-                                        <span className="material-symbols-outlined text-lg">save</span>
+                                        <AppIcon name="save" className="text-lg" />
                                         {ssoLoading ? 'Saving...' : 'Save Configuration'}
                                     </button>
                                 </div>
@@ -1192,7 +1195,7 @@ export default function SettingsPage() {
                                     notifLoading && "opacity-50 cursor-not-allowed"
                                 )}
                             >
-                                <span className="material-symbols-outlined text-sm">save</span>
+                                <AppIcon name="save" className="text-sm" />
                                 {notifLoading ? 'Saving...' : 'Save Settings'}
                             </button>
                         </header>
@@ -1203,7 +1206,7 @@ export default function SettingsPage() {
                             </div>
                         )}
                         {notifError && (
-                            <div className="p-3 rounded bg-destructive/10 border border-destructive/20 text-destructive text-xs font-bold animate-in fade-in slide-in-from-top-1">
+                            <div className="p-3 rounded bg-destructive/15 border border-destructive/30 text-destructive-text text-xs font-bold animate-in fade-in slide-in-from-top-1">
                                 {notifError}
                             </div>
                         )}
@@ -1213,7 +1216,7 @@ export default function SettingsPage() {
                             <div className="bg-[#121214] border border-[#27272a] rounded p-6 space-y-6">
                                 <div className="flex items-center justify-between border-b border-[#27272a] pb-4">
                                     <div className="flex items-center gap-2">
-                                        <span className="material-symbols-outlined text-primary">mail</span>
+                                        <AppIcon name="mail" className="text-primary text-lg" />
                                         <h4 className="text-[10px] font-bold text-white uppercase tracking-[0.2em]">SMTP (Email Alerts)</h4>
                                     </div>
                                     <label className="flex items-center gap-3 cursor-pointer group">
@@ -1281,9 +1284,7 @@ export default function SettingsPage() {
                                         disabled={testingProvider === 'smtp' || !notificationConfig.smtp.host}
                                         className="px-4 py-2 bg-[#18181b] border border-[#27272a] text-[#71717a] hover:text-white rounded text-[9px] font-bold uppercase tracking-widest transition-all flex items-center gap-2 disabled:opacity-30"
                                     >
-                                        <span className={cn("material-symbols-outlined text-[16px]", testingProvider === 'smtp' && "animate-spin")}>
-                                            {testingProvider === 'smtp' ? 'sync' : 'send'}
-                                        </span>
+                                        <AppIcon name={testingProvider === 'smtp' ? 'sync' : 'send'} className={cn("text-[16px]", testingProvider === 'smtp' && "animate-spin")} />
                                         {testingProvider === 'smtp' ? 'Testing...' : 'Test Connection'}
                                     </button>
                                     <div className="flex items-center gap-4">
@@ -1307,7 +1308,7 @@ export default function SettingsPage() {
                                 <div className="bg-[#121214] border border-[#27272a] rounded p-6 space-y-6 relative overflow-hidden">
                                     <div className="flex items-center justify-between border-b border-[#27272a] pb-4">
                                         <div className="flex items-center gap-2">
-                                            <span className="material-symbols-outlined text-primary">settings_input_component</span>
+                                            <AppIcon name="settings_input_component" className="text-primary text-lg" />
                                             <h4 className="text-[10px] font-bold text-white uppercase tracking-[0.2em]">SNMP Traps</h4>
                                         </div>
                                         <label className="flex items-center gap-3 cursor-pointer group">
@@ -1353,9 +1354,7 @@ export default function SettingsPage() {
                                             disabled={testingProvider === 'snmp' || !notificationConfig.snmp.target_host}
                                             className="px-4 py-2 bg-[#18181b] border border-[#27272a] text-[#71717a] hover:text-white rounded text-[9px] font-bold uppercase tracking-widest transition-all flex items-center gap-2 disabled:opacity-30"
                                         >
-                                            <span className={cn("material-symbols-outlined text-[16px]", testingProvider === 'snmp' && "animate-spin")}>
-                                                {testingProvider === 'snmp' ? 'sync' : 'send'}
-                                            </span>
+                                            <AppIcon name={testingProvider === 'snmp' ? 'sync' : 'send'} className={cn("text-[16px]", testingProvider === 'snmp' && "animate-spin")} />
                                             {testingProvider === 'snmp' ? 'Testing...' : 'Test Traps'}
                                         </button>
                                     </div>
@@ -1386,9 +1385,7 @@ export default function SettingsPage() {
                                             generatingReport && "opacity-50"
                                         )}
                                     >
-                                        <span className={cn("material-symbols-outlined text-sm", generatingReport && "animate-spin")}>
-                                            {generatingReport ? 'history_edu' : 'assignment_turned_in'}
-                                        </span>
+                                        <AppIcon name={generatingReport ? 'history_edu' : 'assignment_turned_in'} className={cn("text-sm", generatingReport && "animate-spin")} />
                                         {generatingReport ? 'Generating Report...' : 'Compliance Report'}
                                     </button>
                                     <button
@@ -1399,9 +1396,7 @@ export default function SettingsPage() {
                                             verifyingAudit && "opacity-50"
                                         )}
                                     >
-                                        <span className={cn("material-symbols-outlined text-sm", verifyingAudit && "animate-spin")}>
-                                            {verifyingAudit ? 'sync' : 'verified_user'}
-                                        </span>
+                                        <AppIcon name={verifyingAudit ? 'sync' : 'verified_user'} className={cn("text-sm", verifyingAudit && "animate-spin")} />
                                         {verifyingAudit ? 'Verifying...' : 'Integrity Check'}
                                     </button>
                                     <button
@@ -1409,7 +1404,7 @@ export default function SettingsPage() {
                                         onClick={handleExportAuditCsv}
                                         className="px-4 py-2 bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] text-[#e4e4e7] hover:text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center gap-2"
                                     >
-                                        <span className="material-symbols-outlined text-sm">download</span>
+                                        <AppIcon name="download" className="text-sm" />
                                         Export CSV
                                     </button>
                                 </div>
@@ -1418,12 +1413,10 @@ export default function SettingsPage() {
                             {verificationResult && (
                                 <div className={cn(
                                     "p-4 rounded border animate-in slide-in-from-top-2 mb-6",
-                                    verificationResult.valid ? "bg-primary/10 border-primary/20" : "bg-destructive/10 border-destructive/20"
+                                    verificationResult.valid ? "bg-primary/10 border-primary/20" : "bg-destructive/15 border-destructive/30"
                                 )}>
                                     <div className="flex items-center gap-3">
-                                        <span className={cn("material-symbols-outlined", verificationResult.valid ? "text-primary" : "text-destructive")}>
-                                            {verificationResult.valid ? 'verified' : 'warning'}
-                                        </span>
+                                        <AppIcon name={verificationResult.valid ? 'verified' : 'warning'} className={cn("text-lg", verificationResult.valid ? "text-primary" : "text-destructive-text")} />
                                         <div>
                                             <p className="text-[10px] font-bold text-white uppercase tracking-wider">
                                                 {verificationResult.valid ? 'Log Integrity Verified' : 'Integrity Check Failed'}
@@ -1522,7 +1515,7 @@ export default function SettingsPage() {
                                         disabled={diagLoading}
                                         className="text-[#71717a] hover:text-white transition-colors"
                                     >
-                                        <span className={cn("material-symbols-outlined text-sm", diagLoading && "animate-spin")}>refresh</span>
+                                        <AppIcon name="refresh" className={cn("text-sm", diagLoading && "animate-spin")} />
                                     </button>
                                 </div>
 
@@ -1548,7 +1541,7 @@ export default function SettingsPage() {
                                         onClick={handleRunDiagnostics}
                                         className="w-full py-4 bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center justify-center gap-3 transition-all group"
                                     >
-                                        <span className="material-symbols-outlined text-primary group-hover:scale-110 transition-transform">precision_manufacturing</span>
+                                        <AppIcon name="precision_manufacturing" className="text-primary text-lg group-hover:scale-110 transition-transform" />
                                         Initialize Deep Hardware Probe
                                     </button>
                                 </div>
@@ -1570,7 +1563,7 @@ export default function SettingsPage() {
                                                 </>
                                             ) : (
                                                 <>
-                                                    <span className="material-symbols-outlined font-black">package_2</span>
+                                                    <AppIcon name="package_2" className="text-lg" />
                                                     Collect Support Bundle
                                                 </>
                                             )}
@@ -1578,7 +1571,7 @@ export default function SettingsPage() {
                                     ) : (
                                         <div className="space-y-3 animate-in zoom-in-95 duration-300">
                                             <div className="p-3 bg-primary/10 border border-primary/20 rounded flex items-center gap-3">
-                                                <span className="material-symbols-outlined text-primary">check_circle</span>
+                                                <AppIcon name="check_circle" className="text-primary text-lg" />
                                                 <div className="flex-1">
                                                     <p className="text-[10px] font-bold text-white uppercase">Bundle Ready</p>
                                                     <p className="text-[9px] text-primary/80 font-mono mt-1 truncate">{bundleResult.bundle_path.split('/').pop()}</p>
@@ -1590,7 +1583,7 @@ export default function SettingsPage() {
                                                     onClick={() => api.downloadBlob(`/api/diagnostics/bundle/download?path=${encodeURIComponent(bundleResult.bundle_path)}`, bundleResult.bundle_path.split('/').pop() || 'support-bundle.tar.gz')}
                                                     className="py-3 bg-white text-black font-bold rounded text-[9px] uppercase tracking-widest flex items-center justify-center gap-2 hover:bg-[#71717a] transition-all"
                                                 >
-                                                    <span className="material-symbols-outlined text-sm">download</span>
+                                                    <AppIcon name="download" className="text-sm" />
                                                     Download
                                                 </button>
                                                 <button
@@ -1625,7 +1618,7 @@ export default function SettingsPage() {
                                     onClick={() => setShowExportModal(true)}
                                     className="w-full py-3 bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center justify-center gap-2 transition-all"
                                 >
-                                    <span className="material-symbols-outlined text-sm">save</span>
+                                    <AppIcon name="save" className="text-sm" />
                                     Export Catalog to Tape
                                 </button>
                                 <button
@@ -1639,7 +1632,7 @@ export default function SettingsPage() {
                                     {syncLoading ? (
                                         <Loader2 className="size-4 animate-spin" />
                                     ) : (
-                                        <span className="material-symbols-outlined text-sm">cloud_upload</span>
+                                        <AppIcon name="cloud_upload" className="text-sm" />
                                     )}
                                     Cloud Replication
                                 </button>
@@ -1808,7 +1801,7 @@ export default function SettingsPage() {
                                 }}
                                 className="w-full py-3 bg-destructive/15 border border-destructive/30 text-destructive-text hover:bg-destructive hover:text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center justify-center gap-2 transition-all"
                             >
-                                <span className="material-symbols-outlined text-sm">delete_forever</span>
+                                <AppIcon name="delete_forever" className="text-sm" />
                                 Clear System Logs
                             </button>
                         </div>
@@ -1846,7 +1839,7 @@ export default function SettingsPage() {
                                 {kmsConfig.type === 'vault' && (
                                     <div className="space-y-4 animate-in fade-in slide-in-from-top-2">
                                         <div className="p-3 bg-primary/10 border border-primary/20 rounded flex items-center gap-3">
-                                            <span className="material-symbols-outlined text-primary">security</span>
+                                            <AppIcon name="security" className="text-primary text-lg" />
                                             <div className="flex-1">
                                                 <p className="text-[10px] font-bold text-white uppercase tracking-wider">Vault Integration Verified and Secure</p>
                                                 <p className="text-[9px] text-[#71717a] mt-0.5">External KMS communication is encrypted and audit-logged.</p>
@@ -1895,7 +1888,7 @@ export default function SettingsPage() {
                                             onClick={handleRotateKmsKey}
                                             className="w-full py-3 bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center justify-center gap-2 transition-all group"
                                         >
-                                            <span className="material-symbols-outlined text-sm text-primary group-hover:rotate-180 transition-transform duration-500">sync</span>
+                                            <AppIcon name="sync" className="text-sm text-primary group-hover:rotate-180 transition-transform duration-500" />
                                             Rotate Local Master Key
                                         </button>
                                     </div>
@@ -1910,7 +1903,7 @@ export default function SettingsPage() {
                                             kmsLoading && "opacity-50 cursor-not-allowed"
                                         )}
                                     >
-                                        <span className="material-symbols-outlined text-sm">save</span>
+                                        <AppIcon name="save" className="text-sm" />
                                         {kmsLoading ? 'Saving...' : 'Save Configuration'}
                                     </button>
                                 </div>
@@ -1976,7 +1969,7 @@ export default function SettingsPage() {
                                             streamingLoading && "opacity-50 cursor-not-allowed"
                                         )}
                                     >
-                                        <span className="material-symbols-outlined text-sm">save</span>
+                                        <AppIcon name="save" className="text-sm" />
                                         {streamingLoading ? 'Saving...' : 'Save Settings'}
                                     </button>
                                 </div>

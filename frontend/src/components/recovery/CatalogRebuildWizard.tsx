@@ -4,6 +4,8 @@ import { api } from "@/lib/api"
 import { useDemoMode } from "@/lib/demoMode"
 import { formatLocalTimestamp, formatStorageBytes } from "@/lib/format"
 import { isEligibleDataTape } from "@/lib/media"
+import { AppIcon } from "@/components/ui/AppIcon"
+import { Modal } from "@/components/ui/Modal"
 
 type WizardStep = 'source' | 'scan' | 'review' | 'rebuild' | 'success'
 
@@ -172,17 +174,21 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
     )
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="catalog-rebuild-title">
-            <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={handleClose} />
-
-            <div className="relative w-full max-w-2xl bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden">
+        <Modal
+            isOpen={isOpen}
+            onClose={handleClose}
+            titleId="catalog-rebuild-title"
+            closeOnBackdrop={!isScanning && !isRebuilding}
+            closeOnEscape={!isScanning && !isRebuilding}
+            panelClassName="w-full max-w-2xl bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden"
+        >
                 <div className="h-1 bg-[#27272a]">
                     <div className="h-full bg-primary transition-all duration-300" style={{ width: `${progress}%` }} />
                 </div>
 
                 <div className="flex items-center justify-between px-6 py-4 border-b border-[#27272a]">
                     <div className="flex items-center gap-3">
-                        <span className="material-symbols-outlined text-primary">medical_services</span>
+                        <AppIcon name="medical_services" className="text-primary text-lg" />
                         <div>
                             <h2 id="catalog-rebuild-title" className="text-sm font-bold text-white uppercase tracking-wider">Catalog Rebuild Wizard</h2>
                             <p className="text-[10px] text-[#a1a1aa] font-mono uppercase">Step {currentStepIndex + 1} of {steps.length}</p>
@@ -190,7 +196,7 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
                     </div>
                     {!isScanning && !isRebuilding && (
                         <button type="button" onClick={handleClose} aria-label="Close catalog rebuild wizard" className="text-[#a1a1aa] hover:text-white transition-colors">
-                            <span className="material-symbols-outlined">close</span>
+                            <AppIcon name="close" className="text-lg" />
                         </button>
                     )}
                 </div>
@@ -272,7 +278,7 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
 
                             <div className="p-4 bg-amber-500/5 border border-amber-500/20 rounded text-amber-300 text-xs mt-4">
                                 <div className="flex items-center gap-2 font-bold mb-1 uppercase tracking-wider text-[10px]">
-                                    <span className="material-symbols-outlined text-sm">warning</span>
+                                    <AppIcon name="warning" className="text-sm" />
                                     Drive Reservation Notice
                                 </div>
                                 Reading embedded LTFS catalogs locks Drive 0 for the duration of the scan. Cleaning tapes and empty drive slots are excluded automatically.
@@ -282,7 +288,7 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
 
                     {step === 'scan' && (
                         <div className="flex flex-col items-center justify-center h-full py-12 space-y-6">
-                            <span className="material-symbols-outlined text-5xl text-primary animate-spin">sync</span>
+                            <AppIcon name="sync" className="text-5xl text-primary animate-spin" />
                             <div className="text-center">
                                 <h3 className="text-lg font-bold text-white">Scanning Cartridge{scanMode === 'all' ? 's' : ''}...</h3>
                                 <p className="text-xs text-[#a1a1aa] font-mono mt-2">
@@ -372,7 +378,7 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
 
                     {step === 'rebuild' && (
                         <div className="flex flex-col items-center justify-center h-full py-12 space-y-6">
-                            <span className="material-symbols-outlined text-5xl text-primary animate-spin">sync</span>
+                            <AppIcon name="sync" className="text-5xl text-primary animate-spin" />
                             <div className="text-center">
                                 <h3 className="text-lg font-bold text-white">Importing Discovered Catalogs...</h3>
                                 <p className="text-xs text-[#a1a1aa] font-mono mt-2">Writing verified metadata records into appliance catalog DB</p>
@@ -383,7 +389,7 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
                     {step === 'success' && (
                         <div className="flex flex-col items-center justify-center h-full py-12 space-y-6">
                             <div className="size-20 rounded-full bg-primary/10 flex items-center justify-center border border-primary/20">
-                                <span className="material-symbols-outlined text-5xl text-primary">check_circle</span>
+                                <AppIcon name="check_circle" className="text-5xl text-primary" />
                             </div>
                             <div className="text-center">
                                 <h3 className="text-xl font-bold text-white">Rebuild Complete</h3>
@@ -436,7 +442,6 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
                         )}
                     </div>
                 </div>
-            </div>
-        </div>
+        </Modal>
     )
 }

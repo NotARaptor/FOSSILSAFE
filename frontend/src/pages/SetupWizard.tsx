@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react"
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
 import { QRCodeSVG } from "qrcode.react"
+import { AppIcon } from "@/components/ui/AppIcon"
 
 type SetupStep = 'welcome' | 'secure-check' | 'admin' | '2fa' | 'tape-init' | 'complete'
 
@@ -299,7 +300,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                 </div>
                                 <div className="py-6 space-y-4">
                                     <div className="flex items-center gap-4 text-left p-4 rounded bg-black/20 border border-[#27272a]">
-                                        <span className="material-symbols-outlined text-primary text-2xl">security</span>
+                                        <AppIcon name="security" className="text-primary text-2xl" />
                                         <div>
                                             <div className="text-xs font-bold text-white uppercase tracking-wider">Secure Setup</div>
                                             <div className="text-[10px] text-[#71717a]">
@@ -308,16 +309,16 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                         </div>
                                     </div>
 
-                                    <div onClick={() => setIsRecoveryMode(!isRecoveryMode)} className={cn("flex items-center gap-4 text-left p-4 rounded border cursor-pointer transition-all", isRecoveryMode ? "bg-red-500/10 border-red-500/50" : "bg-black/20 border-[#27272a] hover:border-[#3f3f46]")}>
-                                        <span className={cn("material-symbols-outlined text-2xl", isRecoveryMode ? "text-red-500" : "text-[#71717a]")}>warning</span>
+                                    <button type="button" onClick={() => setIsRecoveryMode(!isRecoveryMode)} className={cn("w-full flex items-center gap-4 text-left p-4 rounded border cursor-pointer transition-all", isRecoveryMode ? "bg-red-500/10 border-red-500/50" : "bg-black/20 border-[#27272a] hover:border-[#3f3f46]")}>
+                                        <AppIcon name="warning" className={cn("text-2xl", isRecoveryMode ? "text-red-500" : "text-[#71717a]")} />
                                         <div>
                                             <div className={cn("text-xs font-bold uppercase tracking-wider", isRecoveryMode ? "text-red-400" : "text-[#71717a]")}>Disaster Recovery</div>
                                             <div className="text-[10px] text-[#71717a]">I am restoring a lost system from tape</div>
                                         </div>
                                         <div className={cn("ml-auto size-4 rounded-full border flex items-center justify-center", isRecoveryMode ? "border-red-500 bg-red-500" : "border-[#71717a]")}>
-                                            {isRecoveryMode && <span className="material-symbols-outlined text-[10px] text-white">check</span>}
+                                            {isRecoveryMode && <AppIcon name="check" className="text-[10px] text-white" />}
                                         </div>
-                                    </div>
+                                    </button>
                                 </div>
                                 <button
                                     onClick={handleBegin}
@@ -356,7 +357,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                     {isRecoveryMode && (
                                         <div className="mt-4 p-3 bg-blue-500/10 border border-blue-500/20 rounded text-left">
                                             <div className="flex items-center gap-2 mb-1">
-                                                <span className="material-symbols-outlined text-blue-400 text-sm">info</span>
+                                                <AppIcon name="info" className="text-blue-400 text-sm" />
                                                 <span className="text-[10px] font-bold text-blue-400 uppercase tracking-wider">Recovery Mode</span>
                                             </div>
                                             <p className="text-[10px] text-[#a1a1aa] leading-relaxed">
@@ -470,7 +471,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
                                 <div className="p-4 bg-yellow-500/10 border border-yellow-500/30 rounded-lg text-left space-y-3">
                                     <div className="flex items-center gap-2 text-yellow-500">
-                                        <span className="material-symbols-outlined text-lg">warning</span>
+                                        <AppIcon name="warning" className="text-lg" />
                                         <span className="text-[10px] font-bold uppercase tracking-wider">Warning: Data Wipe</span>
                                     </div>
                                     <p className="text-xs text-[#a1a1aa] leading-relaxed">
@@ -501,7 +502,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                         <div className="text-[10px] font-mono text-[#71717a] flex items-center justify-center gap-2">
                                             {initProgress.complete ? (
                                                 <span className="text-primary flex items-center gap-1">
-                                                    <span className="material-symbols-outlined text-sm">check_circle</span>
+                                                    <AppIcon name="check_circle" className="text-sm" />
                                                     All tapes ready
                                                 </span>
                                             ) : (
@@ -538,7 +539,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                         {step === 'complete' && (
                             <div className="text-center space-y-6">
                                 <div className="size-16 mx-auto rounded-full bg-primary/10 border border-primary/20 flex items-center justify-center">
-                                    <span className="material-symbols-outlined text-primary text-3xl">check_circle</span>
+                                    <AppIcon name="check_circle" className="text-primary text-3xl" />
                                 </div>
                                 <div>
                                     <h2 className="text-lg font-bold text-white uppercase tracking-tight">Setup Complete</h2>

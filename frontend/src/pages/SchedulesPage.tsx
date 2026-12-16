@@ -6,6 +6,7 @@ import CreateScheduleModal from "@/components/schedules/CreateScheduleModal"
 import EditScheduleModal from "@/components/schedules/EditScheduleModal"
 import { ErrorState } from "@/components/ui/ErrorState"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
+import { AppIcon } from "@/components/ui/AppIcon"
 
 export default function SchedulesPage() {
     const { isDemoMode } = useDemoMode()
@@ -81,7 +82,7 @@ export default function SchedulesPage() {
                         onClick={() => setShowCreateModal(true)}
                         className="px-4 py-2 text-xs font-bold uppercase tracking-wider rounded transition-all flex items-center gap-2 bg-primary hover:bg-green-400 text-black shadow-[0_4px_12px_rgba(25,230,100,0.2)]"
                     >
-                        <span className="material-symbols-outlined text-sm">add</span>
+                        <AppIcon name="add" className="text-sm" />
                         Create Schedule
                     </button>
             </header>
@@ -140,7 +141,7 @@ export default function SchedulesPage() {
                                                 className="p-1.5 rounded text-[#a1a1aa] hover:text-primary hover:bg-white/5 transition-colors"
                                                 title="Edit Schedule"
                                             >
-                                                <span className="material-symbols-outlined text-lg">edit</span>
+                                                <AppIcon name="edit" className="text-lg" />
                                             </button>
                                             <button
                                                 type="button"
@@ -149,7 +150,7 @@ export default function SchedulesPage() {
                                                 className="p-1.5 rounded text-[#a1a1aa] hover:text-destructive-text hover:bg-destructive/10 transition-colors"
                                                 title="Delete Schedule"
                                             >
-                                                <span className="material-symbols-outlined text-lg">delete</span>
+                                                <AppIcon name="delete" className="text-lg" />
                                             </button>
                                         </div>
                                     </td>

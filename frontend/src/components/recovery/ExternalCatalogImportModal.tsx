@@ -3,6 +3,8 @@ import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { useDemoMode } from "@/lib/demoMode"
 import { isEligibleDataTape } from "@/lib/media"
+import { AppIcon } from "@/components/ui/AppIcon"
+import { Modal } from "@/components/ui/Modal"
 
 interface ExternalCatalogImportModalProps {
     isOpen: boolean
@@ -99,25 +101,28 @@ export default function ExternalCatalogImportModal({ isOpen, onClose, tapes = []
         }
     }
 
-    if (!isOpen) return null
-
     const submitDisabled =
         importType === 'tape'
             ? !selectedTape
             : !isDemoMode && !parsedCatalog
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="external-import-title">
-            <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={step === 'scan' ? undefined : onClose} />
-            <div className="relative w-full max-w-lg bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden">
+        <Modal
+            isOpen={isOpen}
+            onClose={onClose}
+            titleId="external-import-title"
+            closeOnBackdrop={step !== 'scan'}
+            closeOnEscape={step !== 'scan'}
+            panelClassName="w-full max-w-lg bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden"
+        >
                 <div className="flex items-center justify-between px-6 py-4 border-b border-[#27272a]">
                     <div className="flex items-center gap-3">
-                        <span className="material-symbols-outlined text-primary">input</span>
+                        <AppIcon name="input" className="text-primary text-lg" />
                         <h2 id="external-import-title" className="text-sm font-bold text-white uppercase tracking-wider">Import External Catalog</h2>
                     </div>
                     {step !== 'scan' && (
                         <button type="button" onClick={onClose} aria-label="Close import modal" className="text-[#a1a1aa] hover:text-white transition-colors">
-                            <span className="material-symbols-outlined">close</span>
+                            <AppIcon name="close" className="text-lg" />
                         </button>
                     )}
                 </div>
@@ -171,7 +176,7 @@ export default function ExternalCatalogImportModal({ isOpen, onClose, tapes = []
                                         onClick={() => fileInputRef.current?.click()}
                                         className="w-full border-2 border-dashed border-[#27272a] rounded-lg p-8 flex flex-col items-center justify-center hover:border-primary/50 transition-colors bg-black/20"
                                     >
-                                        <span className="material-symbols-outlined text-4xl text-[#a1a1aa] mb-2">upload_file</span>
+                                        <AppIcon name="upload_file" className="text-4xl text-[#a1a1aa] mb-2" />
                                         <p className="text-sm font-bold text-white">
                                             {selectedFileName || 'Choose Catalog JSON File'}
                                         </p>
@@ -224,7 +229,7 @@ export default function ExternalCatalogImportModal({ isOpen, onClose, tapes = []
 
                     {step === 'scan' && (
                         <div className="space-y-4 text-center py-8">
-                            <span className="material-symbols-outlined text-4xl text-primary animate-spin">sync</span>
+                            <AppIcon name="sync" className="text-4xl text-primary animate-spin mx-auto" />
                             <div>
                                 <h3 className="text-white font-bold uppercase tracking-wider">Importing Catalog...</h3>
                                 <p className="text-xs text-[#a1a1aa] mt-1">Verifying signature and importing records</p>
@@ -234,7 +239,7 @@ export default function ExternalCatalogImportModal({ isOpen, onClose, tapes = []
 
                     {step === 'success' && (
                         <div className="space-y-4 text-center py-8">
-                            <span className="material-symbols-outlined text-5xl text-primary">check_circle</span>
+                            <AppIcon name="check_circle" className="text-5xl text-primary mx-auto" />
                             <div>
                                 <h3 className="text-white font-bold uppercase tracking-wider">Import Complete</h3>
                                 <p className="text-xs text-[#a1a1aa] mt-2">{resultSummary || 'External catalog merged successfully.'}</p>
@@ -249,7 +254,6 @@ export default function ExternalCatalogImportModal({ isOpen, onClose, tapes = []
                         </div>
                     )}
                 </div>
-            </div>
-        </div>
+        </Modal>
     )
 }
