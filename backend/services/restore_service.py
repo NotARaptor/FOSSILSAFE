@@ -2,6 +2,7 @@ import threading
 from typing import Dict, List, Optional, Tuple, Any
 from backend.utils.responses import success_response, error_response
 from backend.utils.datetime import now_utc_iso
+from backend.utils.validation import validate_data_tape_eligibility
 
 class RestoreService:
     def __init__(self, db, backup_engine, advanced_restore_engine, tape_controller):
@@ -114,12 +115,24 @@ class RestoreService:
                     'tape_position': record.get('tape_position')
                 })
 
+        if simulation_mode and not self.advanced_restore_engine:
+            return False, {"code": "simulation_unavailable", "message": "Simulation mode requires AdvancedRestoreEngine"}
+
+        required_tapes = list(dict.fromkeys(
+            f.get('tape_barcode') for f in restore_files if f.get('tape_barcode') and f.get('tape_barcode') != 'SYSTEM'
+        ))
+        if required_tapes:
+            tapes_ok, tape_err = validate_data_tape_eligibility(required_tapes, db=self.db, operation='restore')
+            if not tapes_ok:
+                return False, {"code": "ineligible_media", "message": tape_err}
+
         restore_id = self.db.create_restore_job(
             files=restore_files,
             destination=destination,
             file_ids=[f.get('id') for f in restore_files if f.get('id') is not None],
             metadata={
-                'allow_overwrite': bool(allow_overwrite)
+                'allow_overwrite': bool(allow_overwrite),
+                'simulation_mode': bool(simulation_mode),
             }
         )
 
@@ -130,9 +143,6 @@ class RestoreService:
                 self.backup_engine.start_restore_job(restore_id, encryption_password=encryption_password)
 
         threading.Thread(target=run_restore, daemon=True).start()
-        required_tapes = list(dict.fromkeys(
-            f.get('tape_barcode') for f in restore_files if f.get('tape_barcode') and f.get('tape_barcode') != 'SYSTEM'
-        ))
         return True, {"restore_id": restore_id, "required_tapes": required_tapes}
 
     def get_restore_jobs(self, limit: int = 50) -> List[Dict]:
@@ -160,6 +170,9 @@ class RestoreService:
 
     def verify_backup_tape(self, barcode: str, encryption_password: Optional[str] = None) -> Dict:
         """Trigger deep integrity verification of a tape."""
+        ok, err = validate_data_tape_eligibility([barcode], db=self.db, operation='verification')
+        if not ok:
+            raise ValueError(err)
         if not self.advanced_restore_engine:
             raise Exception("Advanced Restore Engine required for deep verification")
         

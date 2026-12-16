@@ -1,6 +1,8 @@
 import { useState, useEffect } from "react"
 import { cn } from "@/lib/utils"
 import { api, type Tape } from "@/lib/api"
+import { formatStorageBytes, formatLocalTimestamp } from "@/lib/format"
+import { isCleaningTape, isPlaceholderTape } from "@/lib/media"
 import {
     ArchiveRestore,
     X,
@@ -24,14 +26,14 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
     const [step, setStep] = useState<WizardStep>('SOURCE')
     const [tapes, setTapes] = useState<Tape[]>([])
     const [selectedTape, setSelectedTape] = useState<Tape | null>(null)
-    const [selectedFiles, setSelectedFiles] = useState<string[]>([])
-    const [destinationPath, setDestinationPath] = useState('/mnt/restore')
+    const [selectedFileIds, setSelectedFileIds] = useState<number[]>([])
+    const [destinationPath, setDestinationPath] = useState('/var/lib/fossilsafe/restore')
+    const [simulationMode, setSimulationMode] = useState(false)
+    const [allowOverwrite, setAllowOverwrite] = useState(false)
     const [isLoading, setIsLoading] = useState(false)
     const [error, setError] = useState('')
     const [hardwarePrompt, setHardwarePrompt] = useState<{ barcode: string, isOpen: boolean }>({ barcode: '', isOpen: false })
     const [pollingInterval, setPollingInterval] = useState<NodeJS.Timeout | null>(null)
-    const [randomVerification, setRandomVerification] = useState(false)
-    const [randomSampleSize, setRandomSampleSize] = useState(10)
 
     // Browse step state
     const [searchQuery, setSearchQuery] = useState('')
@@ -42,6 +44,15 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
     useEffect(() => {
         if (isOpen) {
             fetchTapes()
+        } else {
+            setStep('SOURCE')
+            setSelectedTape(null)
+            setSelectedFileIds([])
+            setAvailableFiles([])
+            setSearchQuery('')
+            setSimulationMode(false)
+            setAllowOverwrite(false)
+            setError('')
         }
         return () => stopPolling()
     }, [isOpen])
@@ -75,8 +86,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
         try {
             const res = await api.getTapes()
             if (res.success && res.data) {
-                // Show ALL tapes, including offline
-                setTapes(res.data.tapes)
+                setTapes(res.data.tapes.filter(t => !isPlaceholderTape(t) && !isCleaningTape(t)))
             }
         } catch (err) {
             console.error("Failed to fetch tapes", err)
@@ -120,22 +130,19 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
         else if (step === 'CONFIRM') setStep('DESTINATION')
     }
 
-    const selectedBytes = selectedFiles.reduce((total, pathKey) => {
-        const match = availableFiles.find((f) => (f.file_path_on_tape || f.file_path || f.name) === pathKey)
+    const selectedFileObjects = availableFiles.filter((f) => selectedFileIds.includes(Number(f.id)))
+    const selectedBytes = selectedFileObjects.reduce((total, match) => {
         return total + Number(match?.file_size ?? match?.size ?? 0)
     }, 0)
 
     const formatApproxBytes = (bytes: number) => {
-        if (!bytes) return `${selectedFiles.length} selected file(s)`
-        if (bytes >= 1024 ** 4) return `${(bytes / 1024 ** 4).toFixed(2)} TB`
-        if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`
-        if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
-        return `${Math.max(1, Math.round(bytes / 1024))} KB`
+        if (!bytes) return `${selectedFileIds.length} selected file(s)`
+        return formatStorageBytes(bytes)
     }
 
     const handleRestore = async () => {
         if (!selectedTape) return
-        if (selectedFiles.length === 0) {
+        if (selectedFileIds.length === 0) {
             setError('Please select at least one file to restore')
             return
         }
@@ -144,13 +151,10 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
         setError('')
 
         try {
-            const payloadFiles = selectedFiles.map((pathKey) => {
-                const match = availableFiles.find((f) => (f.file_path_on_tape || f.file_path || f.name) === pathKey)
-                return {
-                    ...(match?.id != null ? { id: match.id } : {}),
-                    file_path: match?.file_path_on_tape || match?.file_path || pathKey,
-                }
-            })
+            const payloadFiles = selectedFileObjects.map((match) => ({
+                id: match.id,
+                file_path: match.file_path_on_tape || match.file_path,
+            }))
 
             const res = await api.initiateRestore({
                 files: payloadFiles,
@@ -158,7 +162,8 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                 tape_barcode: selectedTape.barcode,
                 restoreType: 'file',
                 confirm: true,
-                overwrite: false,
+                overwrite: allowOverwrite,
+                simulation_mode: simulationMode,
             })
 
             if (res.success) {
@@ -318,35 +323,43 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                                     </div>
                                 ) : availableFiles.length > 0 ? (
                                     <div className="flex-1 overflow-y-auto p-2 space-y-1">
-                                        {availableFiles.map((file) => (
-                                            <div
+                                        {availableFiles.map((file) => {
+                                            const fid = Number(file.id)
+                                            const isChecked = selectedFileIds.includes(fid)
+                                            return (
+                                            <button
+                                                type="button"
                                                 key={file.id}
                                                 className={cn(
-                                                    "flex items-center gap-3 p-2 rounded cursor-pointer transition-colors group",
-                                                    selectedFiles.includes(file.file_path)
+                                                    "w-full text-left flex items-center gap-3 p-2 rounded cursor-pointer transition-colors group",
+                                                    isChecked
                                                         ? "bg-primary/10 text-white"
                                                         : "hover:bg-[#27272a] text-[#a1a1aa]"
                                                 )}
                                                 onClick={() => {
-                                                    if (selectedFiles.includes(file.file_path)) setSelectedFiles(f => f.filter(x => x !== file.file_path))
-                                                    else setSelectedFiles(f => [...f, file.file_path])
+                                                    setSelectedFileIds((prev) =>
+                                                        prev.includes(fid) ? prev.filter(x => x !== fid) : [...prev, fid]
+                                                    )
                                                 }}
                                             >
                                                 <div className={cn(
                                                     "size-4 rounded-sm border flex items-center justify-center transition-all flex-shrink-0",
-                                                    selectedFiles.includes(file.file_path) ? "bg-primary border-primary text-black" : "border-[#3f3f46] group-hover:border-[#52525b]"
+                                                    isChecked ? "bg-primary border-primary text-black" : "border-[#3f3f46] group-hover:border-[#52525b]"
                                                 )}>
-                                                    {selectedFiles.includes(file.file_path) && <CheckSquare className="size-3" />}
+                                                    {isChecked && <CheckSquare className="size-3" />}
                                                 </div>
                                                 <div className="flex-1 min-w-0">
                                                     <div className="text-[10px] font-mono truncate">{file.file_path}</div>
-                                                    <div className="flex items-center gap-3 mt-0.5">
-                                                        <span className="text-[9px] text-[#52525b] uppercase tracking-wider">{file.file_size ? (file.file_size / 1024 / 1024).toFixed(2) + ' MB' : '0 B'}</span>
-                                                        <span className="text-[9px] text-[#52525b] uppercase tracking-wider">{new Date(file.file_mtime || file.archived_at).toLocaleDateString()}</span>
+                                                    <div className="flex items-center gap-3 mt-0.5 text-[10px] text-[#a1a1aa] font-mono">
+                                                        <span>{formatStorageBytes(Number(file.file_size ?? 0))}</span>
+                                                        <span>{formatLocalTimestamp(file.file_mtime || file.archived_at, 'datetime')}</span>
+                                                        {file.job_id != null && <span>JOB-{file.job_id}</span>}
+                                                        <span>ID #{file.id}</span>
                                                     </div>
                                                 </div>
-                                            </div>
-                                        ))}
+                                            </button>
+                                            )
+                                        })}
                                     </div>
                                 ) : (
                                     <div className="flex-1 flex flex-col items-center justify-center p-4 text-center">
@@ -358,7 +371,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
 
                             <div className="flex justify-between items-center px-1">
                                 <p className="text-[9px] text-[#52525b] font-mono uppercase tracking-wider">
-                                    {selectedFiles.length} Selected
+                                    {selectedFileIds.length} Selected
                                 </p>
                                 <p className="text-[9px] text-[#52525b] font-mono uppercase tracking-wider">
                                     {availableFiles.length} Available (Limit 1000)
@@ -385,40 +398,31 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                                     />
                                 </div>
 
-                                {/* Random Verification Option */}
                                 <div className="space-y-3 p-4 rounded bg-black/40 border border-[#27272a]">
                                     <div className="flex items-center gap-3">
                                         <input
                                             type="checkbox"
-                                            id="random-verification"
-                                            checked={randomVerification}
-                                            onChange={(e) => setRandomVerification(e.target.checked)}
+                                            id="wizard-simulation-mode"
+                                            checked={simulationMode}
+                                            onChange={(e) => setSimulationMode(e.target.checked)}
                                             className="size-4 rounded border-[#27272a] bg-black/60 text-primary focus:ring-primary/50"
                                         />
-                                        <label htmlFor="random-verification" className="text-xs font-bold text-white uppercase tracking-wider cursor-pointer">
-                                            Enable Random Verification Sampling
+                                        <label htmlFor="wizard-simulation-mode" className="text-xs font-bold text-white uppercase tracking-wider cursor-pointer">
+                                            Simulation Mode (Verify without writing to destination)
                                         </label>
                                     </div>
-
-                                    {randomVerification && (
-                                        <div className="pl-7 space-y-2 animate-in slide-in-from-top-2">
-                                            <p className="text-[10px] text-[#71717a] leading-relaxed">
-                                                Randomly select and verify a subset of files to ensure restore integrity without processing the entire archive.
-                                            </p>
-                                            <div className="flex items-center gap-3">
-                                                <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-wider">Sample Size:</label>
-                                                <input
-                                                    type="number"
-                                                    min="1"
-                                                    max="100"
-                                                    value={randomSampleSize}
-                                                    onChange={(e) => setRandomSampleSize(parseInt(e.target.value) || 10)}
-                                                    className="w-20 bg-black/60 border border-[#27272a] rounded px-3 py-1.5 text-xs font-mono text-white outline-none focus:border-primary/50 transition-all"
-                                                />
-                                                <span className="text-[10px] text-[#71717a]">files</span>
-                                            </div>
-                                        </div>
-                                    )}
+                                    <div className="flex items-center gap-3">
+                                        <input
+                                            type="checkbox"
+                                            id="wizard-overwrite-existing"
+                                            checked={allowOverwrite}
+                                            onChange={(e) => setAllowOverwrite(e.target.checked)}
+                                            className="size-4 rounded border-[#27272a] bg-black/60 text-primary focus:ring-primary/50"
+                                        />
+                                        <label htmlFor="wizard-overwrite-existing" className="text-xs font-bold text-white uppercase tracking-wider cursor-pointer">
+                                            Overwrite Existing Files at Destination
+                                        </label>
+                                    </div>
                                 </div>
 
                                 <div className="p-4 rounded bg-primary/5 border border-primary/20 flex gap-4 items-start">
@@ -446,16 +450,26 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                                     </div>
                                     <div className="p-4 space-y-4">
                                         <div className="flex justify-between items-center">
-                                            <span className="text-[10px] text-[#71717a] uppercase font-bold tracking-widest">Source Volume</span>
+                                            <span className="text-[10px] text-[#a1a1aa] uppercase font-bold tracking-widest">Execution Mode</span>
+                                            <span className="text-[11px] text-white font-mono">
+                                                {simulationMode ? 'Simulation (No Disk Writes)' : 'Live Restore (Writes to Disk)'}
+                                            </span>
+                                        </div>
+                                        <div className="flex justify-between items-center">
+                                            <span className="text-[10px] text-[#a1a1aa] uppercase font-bold tracking-widest">Source Volume</span>
                                             <span className="text-[11px] text-white font-mono">{selectedTape?.barcode}</span>
                                         </div>
-                                        <div className="flex justify-between items-center">
-                                            <span className="text-[10px] text-[#71717a] uppercase font-bold tracking-widest">Deployment Target</span>
-                                            <span className="text-[11px] text-white font-mono">{destinationPath}</span>
+                                        <div className="flex justify-between items-center gap-4">
+                                            <span className="text-[10px] text-[#a1a1aa] uppercase font-bold tracking-widest">Deployment Target</span>
+                                            <span className="text-[11px] text-white font-mono break-all text-right">{destinationPath}</span>
                                         </div>
                                         <div className="flex justify-between items-center">
-                                            <span className="text-[10px] text-[#71717a] uppercase font-bold tracking-widest">Asset Count</span>
-                                            <span className="text-[11px] text-white font-mono">{selectedFiles.length} Selections</span>
+                                            <span className="text-[10px] text-[#a1a1aa] uppercase font-bold tracking-widest">Conflict Policy</span>
+                                            <span className="text-[11px] text-white font-mono">{allowOverwrite ? 'Overwrite existing' : 'Preserve existing'}</span>
+                                        </div>
+                                        <div className="flex justify-between items-center">
+                                            <span className="text-[10px] text-[#a1a1aa] uppercase font-bold tracking-widest">Asset Count</span>
+                                            <span className="text-[11px] text-white font-mono">{selectedFileIds.length} Selections ({formatApproxBytes(selectedBytes)})</span>
                                         </div>
                                     </div>
 
@@ -489,14 +503,15 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                     </button>
 
                     <button
+                        type="button"
                         onClick={step === 'CONFIRM' ? handleRestore : handleNext}
-                        disabled={isLoading || (step === 'SOURCE' && !selectedTape) || (step === 'BROWSE' && selectedFiles.length === 0)}
+                        disabled={isLoading || (step === 'SOURCE' && !selectedTape) || (step === 'BROWSE' && selectedFileIds.length === 0) || (step === 'CONFIRM' && selectedFileIds.length === 0)}
                         className={cn(
                             "px-8 py-2.5 bg-primary hover:bg-green-400 text-black text-[10px] font-bold uppercase tracking-widest rounded transition-all flex items-center gap-2",
-                            (isLoading || (step === 'SOURCE' && !selectedTape) || (step === 'BROWSE' && selectedFiles.length === 0)) && "opacity-50 cursor-not-allowed"
+                            (isLoading || (step === 'SOURCE' && !selectedTape) || (step === 'BROWSE' && selectedFileIds.length === 0) || (step === 'CONFIRM' && selectedFileIds.length === 0)) && "opacity-50 cursor-not-allowed"
                         )}
                     >
-                        {isLoading ? 'Processing...' : step === 'CONFIRM' ? 'Initiate Extraction' : 'Proceed to Next Phase'}
+                        {isLoading ? 'Processing...' : step === 'CONFIRM' ? (simulationMode ? 'Run Simulation' : 'Initiate Restore') : 'Proceed to Next Phase'}
                         {!isLoading && <ArrowRight className="size-3.5" />}
                     </button>
                 </div>

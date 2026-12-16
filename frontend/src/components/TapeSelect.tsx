@@ -1,6 +1,7 @@
 import { useState, useMemo } from "react"
 import { cn } from "@/lib/utils"
 import { Tape } from "@/lib/api"
+import { isPlaceholderTape } from "@/lib/media"
 import { Search, Inbox, Check, Disc, CassetteTape, ShieldAlert } from "lucide-react"
 
 interface TapeSelectProps {
@@ -15,7 +16,7 @@ export function TapeSelect({ tapes, selectedBarcode, onSelect, filter, className
     const [search, setSearch] = useState("")
 
     const filteredTapes = useMemo(() => {
-        let result = tapes || []
+        let result = (tapes || []).filter(t => !isPlaceholderTape(t))
 
         if (filter) {
             result = result.filter(filter)
@@ -67,6 +68,7 @@ export function TapeSelect({ tapes, selectedBarcode, onSelect, filter, className
                         return (
                             <button
                                 key={tape.barcode}
+                                type="button"
                                 onClick={() => onSelect(tape.barcode)}
                                 className={cn(
                                     "relative flex items-center gap-4 p-4 rounded-md border text-left transition-all group overflow-hidden w-full shrink-0",

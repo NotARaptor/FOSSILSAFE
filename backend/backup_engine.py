@@ -814,7 +814,7 @@ class BackupEngine:
         if tape.get('status') not in ('available', 'in_use'):
             return False, f"Tape {barcode} not available (status: {tape.get('status')})"
         
-        if tape.get('type') == 'cleaning':
+        if tape.get('type') == 'cleaning' or tape.get('is_cleaning_tape') or barcode.upper().startswith('CLN') or barcode.upper().endswith('CU'):
             return False, f"Tape {barcode} is a cleaning tape"
         
         return True, "OK"
@@ -829,7 +829,7 @@ class BackupEngine:
         # Check job type
         job_type = job_config.get('job_type', 'backup')
         
-        if job_type == 'backup':
+        if job_type in ('backup', 'archive'):
             source_id = job_config.get('source_id')
             if not source_id:
                 issues.append("No source selected")

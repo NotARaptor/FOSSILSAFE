@@ -1,0 +1,60 @@
+import type { Tape } from './api';
+
+export function isCleaningBarcode(barcode: string | null | undefined): boolean {
+    const clean = String(barcode || '').trim().toUpperCase();
+    if (!clean) return false;
+    return clean.startsWith('CLN') || clean.endsWith('CU');
+}
+
+export function isCleaningTape(tape: Partial<Tape> & { is_cleaning?: boolean } | null | undefined): boolean {
+    if (!tape) return false;
+    return Boolean(tape.is_cleaning_tape || tape.is_cleaning || isCleaningBarcode(tape.barcode));
+}
+
+export function isPlaceholderTape(
+    tape: Partial<Tape> & { is_placeholder?: boolean } | null | undefined
+): boolean {
+    if (!tape) return true;
+    const barcode = String(tape.barcode || '').trim();
+    return Boolean(tape.is_placeholder || !barcode || String(tape.status || '').toLowerCase() === 'empty');
+}
+
+export function isEligibleDataTape(
+    tape: Partial<Tape> & { is_placeholder?: boolean; is_cleaning?: boolean } | null | undefined,
+    mode: 'write' | 'read' = 'read'
+): boolean {
+    if (isPlaceholderTape(tape) || isCleaningTape(tape)) return false;
+    const status = String(tape?.status || '').toLowerCase();
+    if (status === 'error' || status === 'offline' || status === 'empty') return false;
+    if (mode === 'read') {
+        const hasData = (tape?.used_bytes || 0) > 0 || Boolean(tape?.ltfs_formatted);
+        return hasData && (status === 'available' || status === 'in_use' || status === 'full' || status === 'online' || status === 'busy' || status.startsWith('drive'));
+    }
+    return status === 'available' || status === 'in_use' || status === 'full' || status === 'online';
+}
+
+export function validateTapeForOperation(
+    barcode: string,
+    tapes: Array<Partial<Tape> & { is_placeholder?: boolean; is_cleaning?: boolean }>,
+    mode: 'write' | 'read'
+): string | null {
+    const clean = barcode.trim();
+    if (!clean) return 'Tape barcode is required.';
+    if (isCleaningBarcode(clean)) {
+        return `Cleaning cartridge ${clean} cannot be used for ${mode === 'read' ? 'verify or restore' : 'backup or archive'} operations.`;
+    }
+    const found = tapes.find((t) => String(t.barcode || '').trim().toUpperCase() === clean.toUpperCase());
+    if (found) {
+        if (isPlaceholderTape(found)) {
+            return 'Empty drive placeholders cannot be selected as media.';
+        }
+        if (isCleaningTape(found)) {
+            return `Cleaning cartridge ${found.barcode} cannot be used for ${mode === 'read' ? 'verify or restore' : 'backup or archive'} operations.`;
+        }
+        const status = String(found.status || '').toLowerCase();
+        if (status === 'offline' || status === 'error') {
+            return `Tape ${found.barcode} is currently ${status} and cannot be selected.`;
+        }
+    }
+    return null;
+}

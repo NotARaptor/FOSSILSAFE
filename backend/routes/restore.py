@@ -93,5 +93,7 @@ def verify_tape():
             
         results = restore_service.verify_backup_tape(barcode, encryption_password=password)
         return success_response(data=results)
+    except ValueError as e:
+        return error_response(str(e), status_code=400)
     except Exception as e:
         return error_response(str(e))

@@ -185,3 +185,40 @@ def validate_drive(drive: object) -> Tuple[bool, Optional[str]]:
         return True, None
     except (TypeError, ValueError):
         return False, f"Invalid drive: {drive}"
+
+
+def is_cleaning_barcode(barcode: str) -> bool:
+    """Return True when a barcode identifies a universal/LTO cleaning cartridge."""
+    cleaned = str(barcode or "").strip().upper()
+    if not cleaned:
+        return False
+    return cleaned.startswith("CLN") or cleaned.endswith("CU")
+
+
+def validate_data_tape_eligibility(
+    barcodes: list,
+    db=None,
+    operation: str = "data",
+) -> Tuple[bool, Optional[str]]:
+    """Ensure every tape barcode in a data/read operation is a non-cleaning, non-placeholder cartridge."""
+    if not isinstance(barcodes, list):
+        return False, "tapes must be a list of barcodes"
+
+    for raw in barcodes:
+        barcode = str(raw or "").strip()
+        if not barcode:
+            return False, "Empty tape barcode or drive placeholder is not eligible"
+        if is_cleaning_barcode(barcode):
+            return False, f"Cleaning cartridge {barcode} is not eligible for {operation} operations"
+        if db is not None:
+            try:
+                tape = db.get_tape(barcode)
+            except Exception:
+                tape = None
+            if tape:
+                if tape.get("is_cleaning_tape"):
+                    return False, f"Cleaning cartridge {barcode} is not eligible for {operation} operations"
+                if tape.get("is_placeholder") or tape.get("status") in ("empty", "error", "offline"):
+                    return False, f"Tape {barcode} is in ineligible status '{tape.get('status')}'"
+
+    return True, None

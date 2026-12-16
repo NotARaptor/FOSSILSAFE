@@ -4,7 +4,7 @@ import os
 import threading
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple, Any
-from backend.utils.validation import validate_job_name, validate_smb_path
+from backend.utils.validation import validate_job_name, validate_smb_path, validate_data_tape_eligibility
 from backend.utils.datetime import now_utc_iso
 from backend.utils.formatting import format_bytes, format_duration
 from backend.smb_client import SMBScanError
@@ -118,8 +118,12 @@ class JobService:
 
     def create_job(self, data: Dict) -> Tuple[bool, Any]:
         """Validate and create a backup or health check job."""
-        job_type = data.get('job_type', 'backup')
-        
+        job_type = (data.get('job_type') or 'backup').strip().lower()
+        if job_type in ('verify', 'verification'):
+            return False, "Verification jobs must be initiated via /api/verification/start"
+        if job_type == 'restore':
+            return False, "Restore jobs must be initiated via /api/restore/start"
+
         # Validation
         valid, error = validate_job_name(data.get('name'))
         if not valid:
@@ -132,9 +136,9 @@ class JobService:
         source_id = str(data.get('source_id') or '').strip()
         source_path = str(data.get('source_path') or '').strip()
 
-        if job_type == 'backup':
+        if job_type in ('backup', 'archive'):
             if not source_id and not source_path:
-                return False, 'source_id or source_path is required for backups'
+                return False, f'source_id or source_path is required for {job_type}s'
             
             if source_id:
                 source = self.source_manager.get_source(source_id, include_password=False)
@@ -174,6 +178,12 @@ class JobService:
         if not compression:
             compression = 'zstd' if data.get('compress') else 'none'
         
+        tapes_list = data.get('tapes', [])
+        if tapes_list:
+            tapes_ok, tape_err = validate_data_tape_eligibility(tapes_list, db=self.db, operation=job_type)
+            if not tapes_ok:
+                return False, tape_err
+
         drive = int(data.get('drive', 0) or 0)
         drive_count = int(self.db.get_setting('drive_count', 1))
         

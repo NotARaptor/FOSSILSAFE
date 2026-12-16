@@ -4,6 +4,7 @@ from backend.services.verification_service import VerificationService
 from backend.database import Database
 from backend.auth import require_role
 from backend.utils.responses import success_response, error_response
+from backend.utils.validation import validate_data_tape_eligibility
 
 verification_bp = Blueprint('verification', __name__)
 
@@ -24,6 +25,9 @@ def start_verification():
         return error_response('No tapes specified', status_code=400)
         
     db = get_db()
+    ok, err = validate_data_tape_eligibility(tapes, db=db, operation='verification')
+    if not ok:
+        return error_response(err, status_code=400)
     service = get_verification_service()
     
     job_id = db.create_job(

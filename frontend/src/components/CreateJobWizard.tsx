@@ -4,6 +4,7 @@ import { Link } from "react-router-dom"
 import { cn, format_bytes } from "@/lib/utils"
 import { api, type Tape } from "@/lib/api"
 import { useDemoMode } from "@/lib/demoMode"
+import { isEligibleDataTape, validateTapeForOperation } from "@/lib/media"
 import BrowserUploadStep from "./BrowserUploadStep"
 import { TapeSelect } from "./TapeSelect"
 
@@ -150,13 +151,15 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
         runCheck()
     }, [estimatedSize, selectedTape, jobType])
 
-    const steps: WizardStep[] = ['type', 'source', 'destination', 'hooks', 'preflight', 'confirm']
-    const currentStepIndex = steps.indexOf(step)
+    const steps: WizardStep[] = jobType === 'verify'
+        ? ['type', 'source', 'confirm']
+        : jobType === 'restore'
+            ? ['type', 'source', 'destination', 'confirm']
+            : ['type', 'source', 'destination', 'hooks', 'preflight', 'confirm']
+    const currentStepIndex = Math.max(0, steps.indexOf(step))
     const progress = ((currentStepIndex + 1) / steps.length) * 100
 
-    const resetWizard = () => {
-        setStep('type')
-        setJobType(null)
+    const resetOperationState = () => {
         setSourcePath('')
         setSelectedSourceId(null)
         setSourceTab('managed')
@@ -169,28 +172,60 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
         setIsPreflighting(false)
         setPreHook('')
         setPostHook('')
+        setEstimatedSize(null)
+        setCapacityResult(null)
         setError('')
     }
+
+    const resetWizard = () => {
+        setStep('type')
+        setJobType(null)
+        resetOperationState()
+    }
+
+    const handleSelectJobType = (nextType: JobType) => {
+        if (jobType !== nextType) {
+            resetOperationState()
+        }
+        setJobType(nextType)
+    }
+
+    useEffect(() => {
+        if (!isOpen) {
+            resetWizard()
+        }
+    }, [isOpen])
 
     const handleClose = () => {
         resetWizard()
         onClose()
     }
 
+    const manualTapeError = (jobType === 'restore' || jobType === 'verify') && selectedTape.trim()
+        ? validateTapeForOperation(selectedTape, tapes, 'read')
+        : (jobType === 'backup' || jobType === 'archive') && step === 'destination' && selectedTape.trim()
+            ? validateTapeForOperation(selectedTape, tapes, 'write')
+            : null
+
     const canProceed = (): boolean => {
         switch (step) {
             case 'type': return jobType !== null
             case 'source':
-                if (jobType === 'restore' || jobType === 'verify') return selectedTape.length > 0
+                if (jobType === 'restore' || jobType === 'verify') {
+                    return selectedTape.trim().length > 0 && !manualTapeError
+                }
                 return sourcePath.trim().length > 0
             case 'destination':
                 if (jobType === 'restore') return sourcePath.trim().length > 0
-                return selectedTape.length > 0
+                if (jobType === 'verify') return false
+                return selectedTape.trim().length > 0 && !manualTapeError
             case 'hooks':
                 return true
             case 'preflight':
                 return preflightResults !== null
             case 'confirm':
+                if (jobType === 'verify') return selectedTape.trim().length > 0 && !manualTapeError
+                if (jobType === 'restore') return selectedTape.trim().length > 0 && sourcePath.trim().length > 0 && !manualTapeError
                 if (encryption === 'software' && !encryptionPassword) return false
                 return jobType === 'archive' ? confirmArchive : true
             default: return false
@@ -206,7 +241,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                 // Use dry-run as a lightweight pre-flight for source validation
                 const res = await api.runPreflight({
                     source_path: sourcePath,
-                    type: jobType
+                    job_type: jobType
                 })
 
                 if (!res.success) {
@@ -234,9 +269,17 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
         } else if (step === 'hooks') {
             // Run Dry Run / Preflight
             handleRunPreflight()
+        } else if (step === 'source' && jobType === 'verify') {
+            if (manualTapeError) {
+                setError(manualTapeError)
+                return
+            }
+            setStep('confirm')
         } else if (step === 'source' && jobType === 'restore') {
-            // Optimization: If it's a restore, we might want to pre-check tape availability
-            // But for now just proceed to destination picker
+            if (manualTapeError) {
+                setError(manualTapeError)
+                return
+            }
             handleChangeStep(1)
         } else {
             handleChangeStep(1)
@@ -292,7 +335,13 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
         const idx = steps.indexOf(step)
         const newIdx = idx + direction
         if (newIdx >= 0 && newIdx < steps.length) {
-            setStep(steps[newIdx])
+            const targetStep = steps[newIdx]
+            if (direction < 0 && targetStep === 'type') {
+                resetOperationState()
+            } else if (direction < 0 && step === 'preflight') {
+                setPreflightResults(null)
+            }
+            setStep(targetStep)
         }
     }
 
@@ -309,7 +358,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
         try {
             const res = await api.getDriveHealth()
             if (res.success && res.data?.drives) {
-                const drive0 = res.data.drives.find(d => d.id === '0' || d.id === '0') // Ensure string comparison
+                const drive0 = res.data.drives.find((d, i) => String(d.id) === '0' || i === 0)
                 if (drive0 && (drive0.status === 'busy' || drive0.status === 'reading' || drive0.status === 'writing')) {
                     setDriveBusy(true)
                 } else {
@@ -322,6 +371,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
     }
 
     const handleFormatTape = async (barcode: string) => {
+        if (jobType === 'verify' || jobType === 'restore') return
         if (!confirm(`Are you sure you want to format tape ${barcode}? This will erase all data.`)) return
 
         setIsLoading(true)
@@ -348,7 +398,19 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
         setError('')
 
         try {
-            if (jobType === 'restore') {
+            if (jobType === 'verify') {
+                const tapeErr = validateTapeForOperation(selectedTape, tapes, 'read')
+                if (tapeErr) throw new Error(tapeErr)
+                const res = await api.post<{ job_id: number }>('/api/verification/start', {
+                    tapes: [selectedTape.trim()]
+                })
+                if (res.success && res.data) {
+                    onSuccess?.(res.data.job_id)
+                    handleClose()
+                } else {
+                    throw new Error(res.error || 'Failed to start verification job')
+                }
+            } else if (jobType === 'restore') {
                 const filesRes = await api.getFilesByTape(selectedTape)
                 const tapeFiles = (filesRes.success && filesRes.data?.files) ? filesRes.data.files : []
                 if (tapeFiles.length === 0) {
@@ -457,7 +519,8 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                 {JOB_TYPES.map((type) => (
                                     <button
                                         key={type.id}
-                                        onClick={() => setJobType(type.id)}
+                                        type="button"
+                                        onClick={() => handleSelectJobType(type.id)}
                                         className={cn(
                                             "p-4 rounded-lg border text-left transition-all group relative overflow-hidden",
                                             jobType === type.id
@@ -521,20 +584,26 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                     <TapeSelect
                                         tapes={tapes}
                                         selectedBarcode={selectedTape}
-                                        onSelect={(barcode) => setSelectedTape(barcode)}
-                                        filter={(t) => (t.status === 'full' || t.status === 'in_use' || t.status === 'available') && (t.used_bytes || 0) > 0 && !t.is_cleaning_tape}
+                                        onSelect={(barcode) => { setSelectedTape(barcode); setError(''); }}
+                                        filter={(t) => isEligibleDataTape(t, 'read')}
                                         className="h-[320px]"
                                     />
                                     {/* Fallback Input just in case */}
                                     <div className="flex gap-2 mt-2">
                                         <input
                                             type="text"
+                                            aria-label="Enter tape barcode manually"
                                             value={selectedTape}
-                                            onChange={(e) => setSelectedTape(e.target.value)}
+                                            onChange={(e) => { setSelectedTape(e.target.value.toUpperCase()); setError(''); }}
                                             className="flex-1 bg-black/40 border border-[#27272a] rounded px-4 py-2 text-xs font-mono text-white focus:border-primary/50 outline-none transition-all"
                                             placeholder="Or enter barcode manually..."
                                         />
                                     </div>
+                                    {manualTapeError && (
+                                        <p role="alert" className="text-xs text-red-400 font-medium px-1">
+                                            {manualTapeError}
+                                        </p>
+                                    )}
                                 </div>
                             ) : (
                                 <div className="space-y-4">
@@ -751,7 +820,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                         tapes={tapes}
                                         selectedBarcode={selectedTape}
                                         onSelect={(barcode) => setSelectedTape(barcode)}
-                                        filter={(t) => t.status === 'available' || t.status === 'in_use' || t.status === 'full'}
+                                        filter={(t) => isEligibleDataTape(t, 'write')}
                                         className="h-[320px]"
                                     />
 
@@ -962,19 +1031,35 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                             <div className="bg-[#09090b] border border-[#27272a] rounded-lg p-4 space-y-3">
                                 <div className="flex justify-between items-center py-2 border-b border-[#27272a]">
                                     <span className="text-[10px] text-[#71717a] uppercase tracking-wider">Job Type</span>
-                                    <span className="text-sm font-mono text-primary uppercase font-bold">{jobType}</span>
+                                    <span className="text-sm font-mono text-primary uppercase font-bold">
+                                        {jobType === 'verify' ? 'Verify (Read-Only)' : jobType}
+                                    </span>
                                 </div>
-                                <div className="flex justify-between items-center py-2 border-b border-[#27272a]">
-                                    <span className="text-[10px] text-[#71717a] uppercase tracking-wider">Source</span>
-                                    <span className="text-xs font-mono text-white truncate max-w-[200px]">{sourcePath}</span>
-                                </div>
+                                {jobType !== 'verify' && (
+                                    <div className="flex justify-between items-center py-2 border-b border-[#27272a]">
+                                        <span className="text-[10px] text-[#71717a] uppercase tracking-wider">
+                                            {jobType === 'restore' ? 'Destination Path' : 'Source'}
+                                        </span>
+                                        <span className="text-xs font-mono text-white truncate max-w-[300px]">{sourcePath}</span>
+                                    </div>
+                                )}
                                 <div className="flex justify-between items-center py-2">
-                                    <span className="text-[10px] text-[#71717a] uppercase tracking-wider">Target Tape</span>
+                                    <span className="text-[10px] text-[#71717a] uppercase tracking-wider">
+                                        {jobType === 'verify' || jobType === 'restore' ? 'Source Tape' : 'Target Tape'}
+                                    </span>
                                     <span className="text-sm font-mono text-white">{selectedTape}</span>
                                 </div>
                             </div>
 
-                            {/* Advanced Options */}
+                            {jobType === 'verify' && (
+                                <div className="p-3 bg-primary/5 border border-primary/20 rounded-lg text-xs text-primary/90">
+                                    Read-only integrity check: reads cataloged files and verifies checksums without modifying or initializing tape media.
+                                </div>
+                            )}
+
+                            {/* Advanced Options (Backup/Archive only) */}
+                            {(jobType === 'backup' || jobType === 'archive') && (
+                            <>
                             <div className="grid grid-cols-2 gap-4">
                                 <div className={cn(
                                     "flex items-center justify-between p-3 rounded border transition-all",
@@ -1085,6 +1170,8 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                     </label>
                                 </div>
                             )}
+                            </>
+                            )}
                         </div>
                     )}
                 </div>
@@ -1092,14 +1179,13 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                 {/* Footer */}
                 <div className="flex items-center justify-between px-6 py-4 border-t border-[#27272a] bg-[#09090b]">
                     <div className="flex items-center gap-2">
-                        <button onClick={handleClose} className="px-4 py-2 text-[#71717a] hover:text-white text-xs font-bold uppercase tracking-wider">
+                        <button type="button" onClick={handleClose} className="px-4 py-2 text-[#71717a] hover:text-white text-xs font-bold uppercase tracking-wider">
                             Cancel
                         </button>
-                        {step === 'destination' && selectedTape && (
-                            // Inline Format Option if tape is blank/unformatted
-                            // Checking if tape needs formatting (simplified check)
+                        {(jobType === 'backup' || jobType === 'archive') && step === 'destination' && selectedTape && (
                             tapes.find(t => t.barcode === selectedTape && !t.ltfs_formatted) && (
                                 <button
+                                    type="button"
                                     onClick={() => handleFormatTape(selectedTape)}
                                     className="text-[10px] text-orange-400 hover:text-orange-300 font-bold uppercase tracking-widest flex items-center gap-1"
                                 >
@@ -1111,11 +1197,12 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                     </div>
                     <div className="flex gap-2">
                         {currentStepIndex > 0 && (
-                            <button onClick={() => handleChangeStep(-1)} className="px-4 py-2 bg-[#27272a] hover:bg-[#3f3f46] text-white text-xs font-bold uppercase rounded">
+                            <button type="button" onClick={() => handleChangeStep(-1)} className="px-4 py-2 bg-[#27272a] hover:bg-[#3f3f46] text-white text-xs font-bold uppercase rounded">
                                 Back
                             </button>
                         )}
                         <button
+                            type="button"
                             onClick={step === 'confirm' ? handleCreateJob : handleNextStep}
                             disabled={!canProceed() || isLoading || isPreflighting}
                             className={cn(
@@ -1123,7 +1210,9 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                 (!canProceed() || isLoading || isPreflighting) && "opacity-50 cursor-not-allowed"
                             )}
                         >
-                            {step === 'confirm' ? (isLoading ? 'Creating...' : 'Create Job') : (isPreflighting ? 'Preflighting...' : 'Next')}
+                            {step === 'confirm'
+                                ? (isLoading ? 'Starting...' : jobType === 'verify' ? 'Run Verification' : jobType === 'restore' ? 'Start Restore' : 'Create Job')
+                                : (isPreflighting ? 'Preflighting...' : 'Next')}
                         </button>
                     </div>
                 </div>

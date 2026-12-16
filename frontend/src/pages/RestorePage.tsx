@@ -4,6 +4,8 @@ import { useDemoMode } from '../lib/demoMode';
 import { useSocket } from '../contexts/SocketProvider';
 import { Checkbox } from '../components/ui/Checkbox';
 import { cn } from '../lib/utils';
+import { formatStorageBytes, formatLocalTimestamp } from '../lib/format';
+import { isCleaningTape, isPlaceholderTape } from '../lib/media';
 
 const MOCK_FILES = [
     { name: 'database_backup_2023.sql', size: '450.0 GB', date: 'Oct 15, 2023', tapeId: 'LTO-8-0042', icon: 'database', selected: true, isEncrypted: true },
@@ -40,6 +42,7 @@ export default function RestorePage() {
     const [mounts, setMounts] = useState<any[]>([]);
     const [decryptionPassword, setDecryptionPassword] = useState('');
     const [simulationMode, setSimulationMode] = useState(false);
+    const [overwriteExisting, setOverwriteExisting] = useState(false);
 
     const [totalSlots, setTotalSlots] = useState<number>(0);
     const [showModal, setShowModal] = useState(false);
@@ -67,7 +70,11 @@ export default function RestorePage() {
             // Tapes for filter
             api.getTapes().then(res => {
                 if (res.success && res.data) {
-                    setAvailableTapes(res.data.tapes.map((t: any) => t.barcode));
+                    setAvailableTapes(
+                        res.data.tapes
+                            .filter((t: any) => !isPlaceholderTape(t) && !isCleaningTape(t))
+                            .map((t: any) => t.barcode)
+                    );
                 }
             });
 
@@ -128,25 +135,34 @@ export default function RestorePage() {
                 const fetchedFiles = res.data.files;
                 setTotalFiles(res.data.total ?? res.data.count ?? fetchedFiles.length);
                 
-                // Track seen checksums to only label subsequent ones as duplicates
-                const seenChecksums = new Set<string>();
+                // Track seen file paths/checksums to label multiple versions clearly
+                const pathCounts = new Map<string, number>();
+                fetchedFiles.forEach((f: any) => {
+                    const fp = f.file_path || f.filename || f.file_name || '';
+                    pathCounts.set(fp, (pathCounts.get(fp) || 0) + 1);
+                });
 
                 setFiles(fetchedFiles.map((f: any) => {
-                    const isDuplicate = f.checksum ? seenChecksums.has(f.checksum) : false;
-                    if (f.checksum) seenChecksums.add(f.checksum);
-
-                    const rawSize = f.file_size ?? f.size;
-                    const archivedDate = new Date(f.created_at || f.archived_at || Date.now());
+                    const fp = f.file_path || f.filename || f.file_name || f.name || '';
+                    const isDuplicate = (pathCounts.get(fp) || 0) > 1;
+                    const rawSize = Number(f.file_size ?? f.size ?? 0) || 0;
+                    const rawTs = f.created_at || f.archived_at;
+                    const archivedDate = new Date(rawTs || Date.now());
                     return {
                         id: f.id,
                         name: f.filename || f.file_name || f.name || f.file_path,
-                        size: f.size_readable || (typeof rawSize === 'number' ? `${(rawSize / (1024 * 1024 * 1024)).toFixed(2)} GB` : '0.0 GB'),
-                        date: archivedDate.toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' }),
+                        filePath: fp,
+                        rawBytes: rawSize,
+                        size: formatStorageBytes(rawSize),
+                        date: rawTs ? formatLocalTimestamp(rawTs, 'date') : archivedDate.toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' }),
+                        archivedAt: rawTs ? formatLocalTimestamp(rawTs, 'datetime') : '—',
                         rawTimestamp: archivedDate.getTime(),
+                        jobId: f.job_id ?? f.backup_job_id ?? null,
+                        snapshotId: f.snapshot_id ?? null,
                         tapeId: f.tape_barcode || f.barcode || 'UNK',
-                        isEncrypted: f.is_encrypted,
+                        isEncrypted: Boolean(f.is_encrypted),
                         checksum: f.checksum,
-                        isDuplicate: isDuplicate,
+                        isDuplicate,
                         icon: (f.filename || f.file_name || '')?.endsWith('.sql') ? 'database' : (f.filename || f.file_name || '')?.endsWith('.zip') || (f.filename || f.file_name || '')?.endsWith('.gz') ? 'folder_zip' : 'description',
                     };
                 }));
@@ -169,15 +185,17 @@ export default function RestorePage() {
     }, [searchQuery, selectedTape, selectedExtension, pageOffset, fetchFiles]);
 
     const totalSizeBytes = selectedFiles.reduce((acc, f) => {
-        const val = parseFloat(f.size);
-        const unit = f.size.split(' ')[1];
-        if (unit === 'GB') return acc + val * 1024 * 1024 * 1024;
-        if (unit === 'MB') return acc + val * 1024 * 1024;
-        return acc + val;
+        if (typeof f.rawBytes === 'number') return acc + f.rawBytes;
+        const val = parseFloat(String(f.size || '0'));
+        return acc + (Number.isFinite(val) ? val : 0);
     }, 0);
-    const totalSize = `${(totalSizeBytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+    const totalSize = formatStorageBytes(totalSizeBytes);
 
     const toggleFile = (file: any) => {
+        if (wizardStep === 'confirm') {
+            setWizardStep('selection');
+            setRestoreFeedback({ type: 'error', message: 'Selection changed; please review your restore summary again.' });
+        }
         setSelectedFiles(prev => {
             const exists = prev.find(f => f.id === file.id);
             if (exists) {
@@ -189,6 +207,10 @@ export default function RestorePage() {
     };
 
     const handleToggleAll = (checked: boolean) => {
+        if (wizardStep === 'confirm') {
+            setWizardStep('selection');
+            setRestoreFeedback({ type: 'error', message: 'Selection changed; please review your restore summary again.' });
+        }
         if (checked) {
             setSelectedFiles(prev => {
                 const newItems = files.filter(f => !prev.some(p => p.id === f.id));
@@ -297,13 +319,18 @@ export default function RestorePage() {
                                                     <span className="material-symbols-outlined text-[#71717a] text-[18px]">{file.icon}</span>
                                                     <div className="flex flex-col min-w-0">
                                                         <div className="flex items-center gap-2">
-                                                            <span className="font-bold tracking-tight truncate max-w-xs">{file.name}</span>
+                                                            <span className="font-bold tracking-tight truncate max-w-xs" title={file.filePath || file.name}>{file.name}</span>
                                                             {file.isDuplicate && (
-                                                                <span className="px-1.5 py-0.5 rounded-[2px] bg-orange-500/10 border border-orange-500/20 text-orange-400 text-[8px] font-bold uppercase tracking-widest whitespace-nowrap">Duplicate</span>
+                                                                <span className="px-1.5 py-0.5 rounded-[2px] bg-orange-500/10 border border-orange-500/20 text-orange-400 text-[9px] font-bold uppercase tracking-widest whitespace-nowrap">Multi-Version</span>
                                                             )}
                                                         </div>
+                                                        <div className="text-[10px] text-[#a1a1aa] font-mono truncate max-w-md">
+                                                            {file.filePath || file.name}
+                                                            {file.jobId != null ? ` • JOB-${file.jobId}` : ''}
+                                                            {` • ID #${file.id}`}
+                                                        </div>
                                                         {file.checksum && (
-                                                            <span className="text-[8px] text-[#3f3f46] font-mono truncate">{file.checksum.substring(0, 32)}...</span>
+                                                            <span className="text-[9px] text-[#71717a] font-mono truncate">SHA-256: {file.checksum.substring(0, 16)}…</span>
                                                         )}
                                                     </div>
                                                 </td>
@@ -471,38 +498,78 @@ export default function RestorePage() {
                                         <span className="material-symbols-outlined text-blue-400 text-lg">verified_user</span>
                                         <div>
                                             <p className="text-[10px] font-bold text-blue-400 uppercase tracking-widest">Simulation Mode</p>
-                                            <p className="text-[8px] text-blue-400/60 font-medium">Verify without disk writes</p>
+                                            <p className="text-[10px] text-blue-300/80 font-medium">Verify tape read & checksums without writing to destination</p>
                                         </div>
                                     </div>
                                     <Checkbox checked={simulationMode} onChange={setSimulationMode} />
+                                </div>
+
+                                <div className="flex items-center justify-between p-4 rounded bg-[#18181b] border border-[#27272a]">
+                                    <div className="flex items-center gap-3">
+                                        <span className="material-symbols-outlined text-[#a1a1aa] text-lg">file_copy</span>
+                                        <div>
+                                            <p className="text-[10px] font-bold text-white uppercase tracking-widest">Conflict Policy</p>
+                                            <p className="text-[10px] text-[#a1a1aa] font-medium">
+                                                {overwriteExisting ? 'Overwrite existing files at destination' : 'Preserve existing files (fail if destination exists)'}
+                                            </p>
+                                        </div>
+                                    </div>
+                                    <Checkbox checked={overwriteExisting} onChange={setOverwriteExisting} />
                                 </div>
                             </div>
                         )}
 
                         {wizardStep === 'confirm' && (
-                            <div className="flex flex-col gap-6">
+                            <div className="flex flex-col gap-5">
+                                <div className={cn(
+                                    "p-3 rounded border flex items-center justify-between",
+                                    simulationMode ? "bg-blue-500/10 border-blue-500/30 text-blue-300" : "bg-amber-500/10 border-amber-500/30 text-amber-300"
+                                )}>
+                                    <div>
+                                        <p className="text-[10px] font-bold uppercase tracking-widest">Execution Mode</p>
+                                        <p className="text-xs font-semibold mt-0.5">
+                                            {simulationMode ? 'Simulation (Dry-Run — No Disk Writes)' : 'Live Restore (Writes Files to Destination)'}
+                                        </p>
+                                    </div>
+                                </div>
                                 <div className="grid grid-cols-2 gap-4">
                                     <div className="p-3 bg-[#18181b] rounded border border-[#27272a]">
-                                        <p className="text-[8px] text-[#71717a] uppercase tracking-widest mb-1">Total Files</p>
+                                        <p className="text-[10px] text-[#a1a1aa] uppercase tracking-widest mb-1">Total Files</p>
                                         <p className="text-xl font-bold font-mono text-white tracking-tighter">{selectedFiles.length}</p>
                                     </div>
                                     <div className="p-3 bg-[#18181b] rounded border border-[#27272a]">
-                                        <p className="text-[8px] text-[#71717a] uppercase tracking-widest mb-1">Aggregate Size</p>
+                                        <p className="text-[10px] text-[#a1a1aa] uppercase tracking-widest mb-1">Aggregate Size</p>
                                         <p className="text-xl font-bold font-mono text-white tracking-tighter">{totalSize}</p>
                                     </div>
                                 </div>
                                 <div>
-                                    <p className="text-[8px] text-[#71717a] uppercase tracking-widest mb-2">Target Destination</p>
+                                    <p className="text-[10px] text-[#a1a1aa] uppercase tracking-widest mb-2">Target Destination (Exact Path)</p>
                                     <div className="p-3 bg-[#18181b] rounded border border-primary/20 flex gap-3 items-center">
                                         <span className="material-symbols-outlined text-primary text-sm">hard_drive</span>
-                                        <span className="text-[10px] font-mono text-white truncate font-bold uppercase tracking-wider">
+                                        <span className="text-xs font-mono text-white break-all font-bold">
                                             {selectedDestination ? selectedDestination.path : customDestination}
+                                        </span>
+                                    </div>
+                                </div>
+                                <div className="p-3 bg-[#18181b] rounded border border-[#27272a] space-y-2 text-xs">
+                                    <div className="flex justify-between">
+                                        <span className="text-[#a1a1aa]">Source Tape(s)</span>
+                                        <span className="font-mono text-white">{Array.from(new Set(selectedFiles.map(f => f.tapeId))).join(', ') || '—'}</span>
+                                    </div>
+                                    <div className="flex justify-between">
+                                        <span className="text-[#a1a1aa]">Conflict Policy</span>
+                                        <span className="font-mono text-white">{overwriteExisting ? 'Overwrite existing' : 'Preserve existing'}</span>
+                                    </div>
+                                    <div className="flex justify-between gap-4">
+                                        <span className="text-[#a1a1aa] shrink-0">Selected Versions</span>
+                                        <span className="font-mono text-white text-right truncate">
+                                            {selectedFiles.map(f => `#${f.id}${f.jobId != null ? ` (JOB-${f.jobId})` : ''}`).join(', ')}
                                         </span>
                                     </div>
                                 </div>
                                 <div className="p-3 bg-primary/5 border border-primary/20 rounded-lg flex gap-3 text-primary">
                                     <span className="material-symbols-outlined text-sm mt-0.5">info</span>
-                                    <p className="text-[9px] leading-relaxed font-bold uppercase tracking-wider">
+                                    <p className="text-[10px] leading-relaxed font-semibold">
                                         System will automatically request tape mounts if required files are currently offline.
                                     </p>
                                 </div>
@@ -541,20 +608,25 @@ export default function RestorePage() {
                                 </button>
                             ) : (
                                 <button
+                                    type="button"
                                     onClick={async () => {
+                                        if (selectedFiles.length === 0) return;
                                         setRestoring(true);
                                         setRestoreFeedback(null);
                                         const res = await api.initiateRestore({
-                                            files: selectedFiles.map(f => ({ id: f.id, file_path: f.name })),
+                                            files: selectedFiles.map(f => ({ id: f.id, file_path: f.filePath || f.name })),
                                             destination: selectedDestination ? selectedDestination.path : customDestination,
                                             encryption_password: decryptionPassword,
                                             simulation_mode: simulationMode,
+                                            overwrite: overwriteExisting,
                                             confirm: true
                                         });
                                         if (res.success) {
                                             setRestoreFeedback({
                                                 type: 'success',
-                                                message: `Restore job #${res.data?.restore_id ?? ''} initiated successfully`
+                                                message: simulationMode
+                                                    ? `Simulation job #${res.data?.restore_id ?? ''} initiated successfully (no disk writes)`
+                                                    : `Restore job #${res.data?.restore_id ?? ''} initiated successfully`
                                             });
                                             if (totalSlots <= 1) {
                                                 const req = res.data?.required_tapes || [];
@@ -575,11 +647,11 @@ export default function RestorePage() {
                                         }
                                         setRestoring(false);
                                     }}
-                                    disabled={restoring}
-                                    className="flex-[2] py-3 rounded bg-primary text-black hover:bg-green-400 transition-all text-[10px] font-bold uppercase tracking-[0.2em] shadow-[0_4px_12px_rgba(25,230,100,0.25)] flex items-center justify-center gap-2"
+                                    disabled={restoring || selectedFiles.length === 0}
+                                    className="flex-[2] py-3 rounded bg-primary text-black hover:bg-green-400 disabled:opacity-40 disabled:cursor-not-allowed transition-all text-[10px] font-bold uppercase tracking-[0.2em] shadow-[0_4px_12px_rgba(25,230,100,0.25)] flex items-center justify-center gap-2"
                                 >
                                     <span className="material-symbols-outlined text-lg">{restoring ? 'sync' : 'play_arrow'}</span>
-                                    {restoring ? 'Starting...' : 'Initiate Restore'}
+                                    {restoring ? 'Starting...' : simulationMode ? 'Run Simulation' : 'Initiate Restore'}
                                 </button>
                             )}
                         </div>
