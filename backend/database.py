@@ -588,6 +588,14 @@ class Database:
             cursor.execute("ALTER TABLE schedules ADD COLUMN encryption TEXT DEFAULT 'none'")
         except sqlite3.Error:
             pass
+        try:
+            cursor.execute("ALTER TABLE schedules ADD COLUMN archival_policy TEXT DEFAULT 'none'")
+        except sqlite3.Error:
+            pass
+        try:
+            cursor.execute("ALTER TABLE schedules ADD COLUMN confirm_archive_delete BOOLEAN DEFAULT 0")
+        except sqlite3.Error:
+            pass
         
         # Health check results table
         cursor.execute('''
@@ -849,6 +857,14 @@ class Database:
 
         try:
             cursor.execute("ALTER TABLE schedules ADD COLUMN encryption TEXT DEFAULT 'none'")
+        except sqlite3.Error:
+            pass
+        try:
+            cursor.execute("ALTER TABLE schedules ADD COLUMN archival_policy TEXT DEFAULT 'none'")
+        except sqlite3.Error:
+            pass
+        try:
+            cursor.execute("ALTER TABLE schedules ADD COLUMN confirm_archive_delete BOOLEAN DEFAULT 0")
         except sqlite3.Error:
             pass
             
@@ -2488,7 +2504,8 @@ class Database:
                        compression: str = 'none', duplicate: bool = False,
                        enabled: bool = True, source_config: Dict = None,
                        drive: int = 0, backup_mode: str = 'full',
-                       job_type: str = 'backup') -> int:
+                       job_type: str = 'backup', archival_policy: str = 'none',
+                       confirm_archive_delete: bool = False) -> int:
         """
         Create a new backup or archive schedule.
         """
@@ -2497,12 +2514,13 @@ class Database:
         norm_job_type = (job_type or 'backup').strip().lower()
         if norm_job_type not in ('backup', 'archive'):
             norm_job_type = 'backup'
+        norm_policy = 'delete_source' if (norm_job_type == 'archive' and archival_policy == 'delete_source' and bool(confirm_archive_delete)) else 'none'
         
         cursor.execute('''
             INSERT INTO schedules
             (name, smb_path, credential_name, cron, tapes, verify, compression, duplicate, enabled, source_config,
-             drive, backup_mode, source_id, job_type, schedule_type)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             drive, backup_mode, source_id, job_type, schedule_type, archival_policy, confirm_archive_delete)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             name,
             (source_config.get('source_path') or '') if source_config else '',
@@ -2519,6 +2537,8 @@ class Database:
             source_id,
             norm_job_type,
             norm_job_type,
+            norm_policy,
+            1 if (norm_policy == 'delete_source' and confirm_archive_delete) else 0,
         ))
         
         conn.commit()
@@ -2536,6 +2556,8 @@ class Database:
         for row in rows:
             schedule = dict(row)
             schedule['job_type'] = schedule.get('job_type') or schedule.get('schedule_type') or 'backup'
+            schedule['archival_policy'] = schedule.get('archival_policy') or 'none'
+            schedule['confirm_archive_delete'] = bool(schedule.get('confirm_archive_delete'))
             schedule['tapes'] = json.loads(schedule['tapes']) if schedule['tapes'] else []
             if schedule.get('source_config'):
                 try:
@@ -4246,7 +4268,8 @@ class Database:
         valid_fields = (
             'name', 'cron', 'tapes', 'verify', 'compression', 
             'duplicate', 'drive', 'backup_mode', 'enabled', 
-            'source_id', 'source_config', 'job_type', 'schedule_type'
+            'source_id', 'source_config', 'job_type', 'schedule_type',
+            'archival_policy', 'confirm_archive_delete',
         )
         
         for key, value in kwargs.items():

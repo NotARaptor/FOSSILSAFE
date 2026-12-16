@@ -96,6 +96,8 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
                 name: name.trim(),
                 cron,
                 job_type: jobType,
+                archival_policy: jobType === 'archive' ? 'delete_source' : 'none',
+                confirm_archive_delete: jobType === 'archive' ? confirmArchiveDelete : false,
                 backup_mode: 'full',
                 source_id: selectedSourceId,
                 compression,

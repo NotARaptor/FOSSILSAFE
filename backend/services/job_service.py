@@ -206,12 +206,27 @@ class JobService:
         if is_first_run and not data.get('preflight_passed'):
              return False, 'Mandatory preflight required for first-time job execution.'
 
+        from backend.archival_policy import resolve_job_archival_policy, normalize_archival_policy
+
+        verify_enabled = self.db.get_bool_setting('verification_enabled', True)
+        try:
+            requested_norm = normalize_archival_policy(data.get('archival_policy'))
+            archival_policy = resolve_job_archival_policy(
+                job_type,
+                data.get('archival_policy'),
+                verify_enabled=verify_enabled,
+                confirm_archive_delete=data.get('confirm_archive_delete'),
+                require_confirmation=(requested_norm == 'delete_source' or data.get('confirm_archive_delete') is not None),
+            )
+        except ValueError as policy_err:
+            return False, str(policy_err)
+
         # Persistence
         job_id = self.db.create_job(
             name=data['name'],
             source_id=source_id,
             tapes=data.get('tapes', []),
-            verify=self.db.get_bool_setting('verification_enabled', True),
+            verify=True if archival_policy == 'delete_source' else verify_enabled,
             duplicate=data.get('duplicate', False),
             scheduled_time=data.get('scheduled_time'),
             drive=drive,
@@ -220,7 +235,7 @@ class JobService:
             compression=compression,
             encryption=encryption,
             backup_mode=backup_mode,
-            archival_policy=data.get('archival_policy', 'none'),
+            archival_policy=archival_policy,
             pre_job_hook=data.get('pre_job_hook'),
             post_job_hook=data.get('post_job_hook'),
             source_path=source_path

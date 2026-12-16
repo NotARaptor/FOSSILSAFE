@@ -93,6 +93,8 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
                 name: name.trim(),
                 cron,
                 job_type: jobType,
+                archival_policy: jobType === 'archive' ? 'delete_source' : 'none',
+                confirm_archive_delete: jobType === 'archive' ? confirmArchiveDelete : false,
                 backup_mode: schedule?.backup_mode || 'full',
                 source_id: selectedSourceId,
                 compression,
@@ -177,7 +179,13 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
                             <select
                                 id="edit-sched-source"
                                 value={selectedSourceId}
-                                onChange={(e) => setSelectedSourceId(e.target.value)}
+                                onChange={(e) => {
+                                    const nextId = e.target.value
+                                    setSelectedSourceId(nextId)
+                                    if (jobType === 'archive' && String(nextId) !== String(schedule?.source_id || '')) {
+                                        setConfirmArchiveDelete(false)
+                                    }
+                                }}
                                 className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-sm text-white focus:border-primary/50 outline-none"
                             >
                                 <option value="" disabled>Select an SMB source</option>

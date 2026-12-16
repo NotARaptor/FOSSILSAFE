@@ -667,51 +667,102 @@ class BackupEngine:
 
     def execute_archival_policy(self, job_id: int) -> None:
         """
-        Execute archival policy for a completed job.
-        Strict Safety Checks:
-        1. Job status must be 'completed' (no errors).
-        2. Job must have 'archival_policy' set to 'delete_source'.
-        3. Verify must be enabled and passed (implied by 'completed' status if verify=True).
+        Execute archival source deletion strictly after verified archival completion.
+
+        Refuses deletion when:
+        - archival policy is unsupported/ambiguous or non-destructive
+        - job_type is not 'archive'
+        - job was cancelled, failed, or did not reach 'completed'
+        - verification was disabled or file checksum is missing
+        - source file size or mtime changed since backup
         """
+        from backend.archival_policy import normalize_archival_policy, ARCHIVAL_POLICY_DELETE_SOURCE
+
         job = self.db.get_job(job_id)
         if not job:
             return
 
-        policy = job.get('archival_policy')
-        if policy != 'delete_source':
+        raw_policy = job.get('archival_policy')
+        try:
+            policy = normalize_archival_policy(raw_policy)
+        except ValueError as err:
+            msg = f"Refusing archival deletion for job {job_id}: {err}"
+            self.db.log_entry('error', 'archival', msg)
+            self.db.add_job_log(job_id, 'error', msg)
+            self.db.add_audit_log('archival_policy_rejected', 'system', msg, level='error', category='archival', detail={'job_id': job_id, 'policy': raw_policy})
+            self.db.update_job_status(job_id, 'warning', msg)
             return
-        
+
+        if policy != ARCHIVAL_POLICY_DELETE_SOURCE:
+            return
+
+        job_type = str(job.get('job_type') or 'backup').strip().lower()
+        if job_type != 'archive':
+            msg = f"Refusing archival deletion for job {job_id}: job_type is '{job_type}', not 'archive'"
+            self.db.log_entry('warning', 'archival', msg)
+            self.db.add_job_log(job_id, 'warning', msg)
+            self.db.add_audit_log('archival_policy_refused', 'system', msg, level='warning', category='archival', detail={'job_id': job_id, 'job_type': job_type})
+            return
+
+        cancel_flag = self.cancel_flags.get(job_id)
         status = job.get('status')
-        if status != 'completed':
-            self.db.log_entry('warning', 'archival', f"Skipping archival deletion for job {job_id}: status is {status}")
+        if (cancel_flag and cancel_flag.is_set()) or status != 'completed':
+            msg = f"Skipping archival deletion for job {job_id}: status is {status}"
+            self.db.log_entry('warning', 'archival', msg)
+            self.db.add_job_log(job_id, 'warning', msg)
+            self.db.add_audit_log('archival_policy_skipped', 'system', msg, level='warning', category='archival', detail={'job_id': job_id, 'status': status})
             return
-            
-        # Double check verification was enabled
+
         if not job.get('verify'):
-             self.db.log_entry('warning', 'archival', f"Skipping archival deletion for job {job_id}: verification was disabled")
-             return
+            msg = f"Skipping archival deletion for job {job_id}: verification was disabled"
+            self.db.log_entry('warning', 'archival', msg)
+            self.db.add_job_log(job_id, 'warning', msg)
+            self.db.add_audit_log('archival_policy_skipped', 'system', msg, level='warning', category='archival', detail={'job_id': job_id, 'reason': 'verify_disabled'})
+            return
 
         self.db.log_entry('info', 'archival', f"Executing archival deletion for job {job_id}")
+        self.db.add_job_log(job_id, 'info', f"Starting verified archival source cleanup for job {job_id}")
 
         source_id = job.get('source_id')
-        source = self.source_manager.get_source(source_id, include_password=True) if self.source_manager else None
-        if not source:
-            self.db.log_entry('error', 'archival', "Source not found for archival deletion")
+        source = self.source_manager.get_source(source_id, include_password=True) if (self.source_manager and source_id) else None
+        source_path = (source.get('source_path') if source else None) or job.get('smb_path') or ''
+        if not source_path:
+            msg = f"Archival deletion aborted for job {job_id}: source path not found"
+            self.db.log_entry('error', 'archival', msg)
+            self.db.add_job_log(job_id, 'error', msg)
+            self.db.add_audit_log('archival_policy_failed', 'system', msg, level='error', category='archival', detail={'job_id': job_id})
+            self.db.update_job_status(job_id, 'warning', msg)
             return
 
-        source_path = source.get('source_path') or job.get('smb_path') or ''
+        if source:
+            source_type = (source.get('source_type') or ('smb' if source_path.startswith('//') else 'local')).lower()
+        else:
+            source_type = 'smb' if source_path.startswith('//') else 'local'
+
+        if source_type == 'local' and source_path.startswith('//browser/'):
+            source_path = source_path.replace('//browser/', '', 1)
+
+        if source_type not in ('smb', 'local'):
+            msg = f"Archival source deletion is not implemented for source type '{source_type}'"
+            self.db.log_entry('warning', 'archival', msg)
+            self.db.add_job_log(job_id, 'warning', msg)
+            self.db.add_audit_log('archival_policy_unsupported_source', 'system', msg, level='warning', category='archival', detail={'job_id': job_id, 'source_type': source_type})
+            self.db.update_job_status(job_id, 'warning', msg)
+            return
+
         job_files = self.db.get_files_by_job(job_id) or []
-        source_type = source.get('source_type', 'smb')
         deleted_count = 0
         failed_count = 0
-        
+        skipped_modified = 0
+        skipped_unverified = 0
+
         if source_type == 'smb':
             credentials = {
-                'username': source.get('username'),
-                'password': source.get('password'),
-                'domain': source.get('domain', '')
+                'username': (source or {}).get('username', ''),
+                'password': (source or {}).get('password', ''),
+                'domain': (source or {}).get('domain', ''),
             }
-            
+
             for file_entry in job_files:
                 rel_path = file_entry.get('file_path_on_tape')
                 if not rel_path and file_entry.get('file_path'):
@@ -719,21 +770,122 @@ class BackupEngine:
                     rel_path = os.path.relpath(fp, source_path) if source_path and fp.startswith(source_path) else fp
                 if not rel_path:
                     continue
-                
-                success = self.smb_client.delete_file(source_path, credentials['username'], credentials['password'], rel_path, credentials['domain'])
+
+                if not file_entry.get('checksum'):
+                    skipped_unverified += 1
+                    self.db.add_job_log(job_id, 'warning', f"Skipped deletion of {rel_path}: missing verified checksum")
+                    continue
+
+                if self.smb_client and hasattr(self.smb_client, 'stat_file'):
+                    stat_info = self.smb_client.stat_file(
+                        source_path,
+                        credentials['username'],
+                        credentials['password'],
+                        rel_path,
+                        credentials['domain'],
+                    )
+                    if isinstance(stat_info, dict):
+                        if stat_info.get('missing'):
+                            failed_count += 1
+                            self.db.add_job_log(job_id, 'warning', f"Source file already missing during archival cleanup: {rel_path}")
+                            continue
+                        rec_size = file_entry.get('file_size')
+                        rec_mtime = file_entry.get('file_mtime')
+                        if rec_size is not None and stat_info.get('size') is not None and int(stat_info['size']) != int(rec_size):
+                            skipped_modified += 1
+                            self.db.add_job_log(job_id, 'warning', f"Skipped deletion of {rel_path}: source size changed after backup ({stat_info['size']} != {rec_size})")
+                            continue
+                        if rec_mtime is not None and stat_info.get('mtime') is not None and float(stat_info['mtime']) > float(rec_mtime) + 1.0:
+                            skipped_modified += 1
+                            self.db.add_job_log(job_id, 'warning', f"Skipped deletion of {rel_path}: source mtime newer than backup snapshot")
+                            continue
+
+                success = self.smb_client.delete_file(
+                    source_path,
+                    credentials['username'],
+                    credentials['password'],
+                    rel_path,
+                    credentials['domain'],
+                )
                 if success:
                     deleted_count += 1
                 else:
                     failed_count += 1
-                    
-        elif source_type == 'local' or source_type == 'nfs': # NFS mounted locally
-             # Warning: NFS mounting logic is complex here as it might be unmounted.
-             # Ideally we should remount or keep mounted. 
-             # For now, implemented only for SMB as per plan.
-             self.db.log_entry('warning', 'archival', f"Archival deletion not fully implemented for {source_type} yet")
-             return
+                    self.db.add_job_log(job_id, 'error', f"Failed deleting source file after archive: {rel_path}")
 
-        self.db.log_entry('info', 'archival', f"Archival complete: {deleted_count} deleted, {failed_count} failed")
+        elif source_type == 'local':
+            abs_root = os.path.realpath(source_path)
+            for file_entry in job_files:
+                rel_path = file_entry.get('file_path_on_tape')
+                if not rel_path and file_entry.get('file_path'):
+                    fp = file_entry['file_path']
+                    rel_path = os.path.relpath(fp, source_path) if fp.startswith(source_path) else os.path.basename(fp)
+                if not rel_path:
+                    continue
+
+                if not file_entry.get('checksum'):
+                    skipped_unverified += 1
+                    self.db.add_job_log(job_id, 'warning', f"Skipped deletion of {rel_path}: missing verified checksum")
+                    continue
+
+                abs_target = os.path.realpath(os.path.join(abs_root, rel_path))
+                try:
+                    if os.path.commonpath([abs_root, abs_target]) != abs_root or abs_target == abs_root:
+                        failed_count += 1
+                        self.db.add_job_log(job_id, 'error', f"Refused deletion outside source root: {rel_path}")
+                        continue
+                except ValueError:
+                    failed_count += 1
+                    continue
+
+                if not os.path.exists(abs_target):
+                    failed_count += 1
+                    self.db.add_job_log(job_id, 'warning', f"Source file missing during archival cleanup: {rel_path}")
+                    continue
+
+                try:
+                    st = os.stat(abs_target)
+                    rec_size = file_entry.get('file_size')
+                    rec_mtime = file_entry.get('file_mtime')
+                    if rec_size is not None and st.st_size != int(rec_size):
+                        skipped_modified += 1
+                        self.db.add_job_log(job_id, 'warning', f"Skipped deletion of {rel_path}: source size changed after backup ({st.st_size} != {rec_size})")
+                        continue
+                    if rec_mtime is not None and st.st_mtime > float(rec_mtime) + 1.0:
+                        skipped_modified += 1
+                        self.db.add_job_log(job_id, 'warning', f"Skipped deletion of {rel_path}: source mtime newer than backup snapshot")
+                        continue
+                    os.remove(abs_target)
+                    deleted_count += 1
+                except OSError as del_err:
+                    failed_count += 1
+                    self.db.add_job_log(job_id, 'error', f"Failed removing local source file {rel_path}: {del_err}")
+
+        summary = (
+            f"Archival complete for job {job_id}: {deleted_count} deleted, "
+            f"{skipped_modified} skipped (modified), {skipped_unverified} skipped (unverified), {failed_count} failed"
+        )
+        has_partial_issues = (failed_count > 0 or skipped_modified > 0 or skipped_unverified > 0)
+        log_level = 'warning' if has_partial_issues else 'info'
+        self.db.log_entry(log_level, 'archival', summary)
+        self.db.add_job_log(job_id, log_level, summary)
+        self.db.add_audit_log(
+            'archival_source_cleanup',
+            'system',
+            summary,
+            level=log_level,
+            category='archival',
+            detail={
+                'job_id': job_id,
+                'deleted': deleted_count,
+                'skipped_modified': skipped_modified,
+                'skipped_unverified': skipped_unverified,
+                'failed': failed_count,
+            },
+        )
+        if has_partial_issues:
+            self.db.update_job_status(job_id, 'warning', summary)
+            self._emit_job_update(job_id, 'warning', summary)
         
     # =========================================================================
     # Sanity Checks
@@ -2427,7 +2579,9 @@ class BackupEngine:
             files_to_restore = json.loads(files_to_restore or '[]')
         destination = job.get('destination')
         verify = job.get('verify', True)
-        allow_overwrite = job.get('metadata', {}).get('allow_overwrite', False)
+        metadata = job.get('metadata') or {}
+        allow_overwrite = bool(metadata.get('allow_overwrite', False))
+        simulation_mode = bool(metadata.get('simulation_mode', False))
         
         progress = self.active_jobs[restore_id]['progress']
         progress.total_files = len(files_to_restore)
@@ -2499,7 +2653,8 @@ class BackupEngine:
                     success, msg = self._restore_single_file(
                         mount_point, tape_path, destination, 
                         expected_checksum, compression, verify, allow_overwrite,
-                        encryption_password=encryption_password
+                        encryption_password=encryption_password,
+                        simulation_mode=simulation_mode,
                     )
                     
                     if success:
@@ -2529,26 +2684,29 @@ class BackupEngine:
         # Final status - use restore-specific status update
         if self.cancel_flags[restore_id].is_set():
             self.db.update_restore_status(restore_id, 'cancelled')
+            self._emit_job_update(restore_id, 'cancelled', 'Restore cancelled')
         elif progress.errors:
+            err_msg = f"Restore failed for {len(progress.errors)} file(s)"
             self.db.update_restore_status(
                 restore_id,
                 'failed',
-                error=f"Restore failed for {len(progress.errors)} file(s)"
+                error=err_msg
             )
             self.db.log_entry('warning', 'restore', 
                 f"Restore {restore_id} failed with {len(progress.errors)} errors")
+            self._emit_job_update(restore_id, 'failed', err_msg)
         else:
             self.db.update_restore_status(restore_id, 'completed')
             self.db.log_entry('success', 'restore', 
                 f"Restore {restore_id} completed: {progress.processed_files} files")
-        
-        self._emit_job_update(restore_id, 'completed')
+            self._emit_job_update(restore_id, 'completed')
     
     def _restore_single_file(self, mount_point: str, tape_path: str, 
                             destination: str, expected_checksum: str,
                             compression: str, verify: bool,
                             allow_overwrite: bool,
-                            encryption_password: Optional[str] = None) -> Tuple[bool, str]:
+                            encryption_password: Optional[str] = None,
+                            simulation_mode: bool = False) -> Tuple[bool, str]:
         """Restore a single file with integrity verification"""
         source_path = os.path.join(mount_point, tape_path)
         
@@ -2561,12 +2719,11 @@ class BackupEngine:
         except ValueError as e:
             return False, str(e)
         
-        # Create destination directory
         dest_dir = os.path.dirname(dest_path)
-        os.makedirs(dest_dir, exist_ok=True)
-
-        if os.path.exists(dest_path) and not allow_overwrite:
-            return False, "Destination already exists (overwrite disabled)"
+        if not simulation_mode:
+            os.makedirs(dest_dir, exist_ok=True)
+            if os.path.exists(dest_path) and not allow_overwrite:
+                return False, "Destination already exists (overwrite disabled)"
         
         # Copy from tape
         with tempfile.TemporaryDirectory() as staging_dir:
@@ -2614,7 +2771,10 @@ class BackupEngine:
                 except Exception as e:
                     return False, f"Verification failed: {e}"
             
-            # Copy to final destination (atomic write)
+            # Copy to final destination (atomic write) unless simulating
+            if simulation_mode:
+                return True, "OK"
+
             temp_path = None
             try:
                 temp_handle, temp_path = tempfile.mkstemp(

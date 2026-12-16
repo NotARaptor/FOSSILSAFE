@@ -680,7 +680,10 @@ export default function DashboardPage() {
                                     {/* Predictive Drive Health & Readiness */}
                                     {(() => {
                                         const healthEntry = driveHealth[String(drive.id)] || driveHealth[String(i)] || Object.values(driveHealth)[i];
-                                        const alertTotal = healthEntry?.alert_stats?.total ?? 0;
+                                        const stats = healthEntry?.alert_stats;
+                                        const critCount = stats?.critical ?? 0;
+                                        const warnCount = stats?.warning ?? 0;
+                                        const alertTotal = stats?.total ?? 0;
                                         return (
                                             <div className="mb-3 px-2 py-1.5 bg-black/25 rounded flex flex-col gap-1">
                                                 <div className="flex items-center justify-between gap-2">
@@ -700,7 +703,7 @@ export default function DashboardPage() {
                                                                 healthEntry.status === 'degraded' ? "text-amber-300" : "text-destructive-text"
                                                         )}>
                                                             {healthEntry.score}% {healthEntry.status}
-                                                            {alertTotal > 0 ? ` · ${alertTotal} alerts` : ''}
+                                                            {alertTotal > 0 ? ` · ${critCount} crit / ${warnCount} warn` : ' · 0 alerts'}
                                                         </span>
                                                     ) : (
                                                         <span className="font-mono text-[9px] text-[#a1a1aa]">No Telemetry</span>
@@ -945,12 +948,12 @@ export default function DashboardPage() {
                                                 const res = await api.post('/api/library/bulk-format', { barcodes: selectedBarcodes, confirmation: 'BULK_FORMAT' })
                                                 if (res.success) {
                                                     setSelectedBarcodes([])
-                                                    alert("Bulk format started.")
+                                                    showToast("Bulk format started.", "success")
                                                 } else {
-                                                    alert(res.error || "Bulk format failed")
+                                                    showToast(res.error || "Bulk format failed", "error")
                                                 }
                                             } catch (e: any) {
-                                                alert("Action failed: " + e.message)
+                                                showToast("Action failed: " + (e.message || "Unknown error"), "error")
                                             }
                                         }
                                     })
@@ -1055,19 +1058,21 @@ export default function DashboardPage() {
                                         if (res.success) {
                                             setSelectedBarcodes([]);
                                             setEraseModal(prev => ({ ...prev, isOpen: false }));
+                                            showToast('Bulk erase started.', 'success');
                                         } else {
-                                            alert(res.error || 'Bulk erase failed');
+                                            showToast(res.error || 'Bulk erase failed', 'error');
                                         }
                                     } else {
                                         const res = await api.wipeTape(eraseModal.barcode, eraseModal.drive, eraseModal.mode);
                                         if (res.success) {
                                             setEraseModal(prev => ({ ...prev, isOpen: false }));
+                                            showToast(`Erase started for tape ${eraseModal.barcode}.`, 'success');
                                         } else {
-                                            alert(res.error || 'Erase failed');
+                                            showToast(res.error || 'Erase failed', 'error');
                                         }
                                     }
                                 } catch (err: any) {
-                                    alert('Erase failed: ' + err.message);
+                                    showToast('Erase failed: ' + (err.message || 'Unknown error'), 'error');
                                 } finally {
                                     setSubmittingErase(false);
                                 }

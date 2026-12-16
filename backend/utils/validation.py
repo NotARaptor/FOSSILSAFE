@@ -1,5 +1,6 @@
 import re
 import os
+from collections.abc import Mapping
 from typing import Tuple, Optional
 
 def validate_job_name(name: str) -> Tuple[bool, Optional[str]]:
@@ -215,7 +216,7 @@ def validate_data_tape_eligibility(
                 tape = db.get_tape(barcode)
             except Exception:
                 tape = None
-            if tape:
+            if isinstance(tape, Mapping):
                 if tape.get("is_cleaning_tape"):
                     return False, f"Cleaning cartridge {barcode} is not eligible for {operation} operations"
                 if tape.get("is_placeholder") or tape.get("status") in ("empty", "error", "offline"):

@@ -1900,6 +1900,22 @@ def create_schedule():
         if raw_job_type not in ('backup', 'archive'):
             return error_response(message=f"Unsupported schedule job_type '{raw_job_type}'", code="invalid_job_type", status_code=400)
 
+        from backend.archival_policy import resolve_job_archival_policy
+        requested_policy = data.get('archival_policy')
+        if raw_job_type == 'archive' and requested_policy is None:
+            requested_policy = 'delete_source'
+        confirm_delete = data.get('confirm_archive_delete') is True
+        try:
+            archival_policy = resolve_job_archival_policy(
+                raw_job_type,
+                requested_policy,
+                verify_enabled=True,
+                confirm_archive_delete=confirm_delete,
+                require_confirmation=(raw_job_type == 'archive'),
+            )
+        except ValueError as policy_err:
+            return error_response(message=str(policy_err), code="invalid_archival_policy", status_code=400)
+
         compression = data.get('compression')
         if not compression:
             compression = 'zstd' if data.get('compress') else 'none'
@@ -1909,7 +1925,7 @@ def create_schedule():
             source_id=source_id,
             cron=cron_expr,
             tapes=data.get('tapes', []),
-            verify=is_verification_enabled(),
+            verify=True if archival_policy == 'delete_source' else is_verification_enabled(),
             duplicate=data.get('duplicate', False),
             compression=compression,
             enabled=data.get('enabled', True),
@@ -1917,6 +1933,8 @@ def create_schedule():
             drive=drive,
             backup_mode=backup_mode,
             job_type=raw_job_type,
+            archival_policy=archival_policy,
+            confirm_archive_delete=confirm_delete and archival_policy == 'delete_source',
         )
         scheduler.reload_schedules()
         log_success(f"Created schedule #{schedule_id}: {data['name']}", 'schedule')
@@ -1981,6 +1999,10 @@ def update_schedule_route(schedule_id):
                 'source_type': source.get('source_type', 'smb')
             }
 
+        existing_schedule = db.get_schedule(schedule_id)
+        if not existing_schedule:
+            return error_response(message="Schedule not found", status_code=404)
+
         if 'job_type' in data:
             jt = str(data['job_type'] or 'backup').strip().lower()
             if jt not in ('backup', 'archive'):
@@ -1988,9 +2010,47 @@ def update_schedule_route(schedule_id):
             updates['job_type'] = jt
             updates['schedule_type'] = jt
 
+        target_job_type = updates.get('job_type') or existing_schedule.get('job_type') or 'backup'
+        source_changed = ('source_id' in updates and str(updates['source_id']) != str(existing_schedule.get('source_id') or ''))
+        switched_to_archive = (target_job_type == 'archive' and (existing_schedule.get('job_type') or 'backup') != 'archive')
+
+        from backend.archival_policy import resolve_job_archival_policy
+        if target_job_type == 'archive':
+            req_policy = data.get('archival_policy')
+            if req_policy is None:
+                req_policy = 'delete_source'
+            needs_reconfirm = switched_to_archive or source_changed or ('archival_policy' in data) or ('job_type' in data)
+            confirm_flag = data.get('confirm_archive_delete') is True
+            if not needs_reconfirm and existing_schedule.get('confirm_archive_delete'):
+                confirm_flag = True
+            try:
+                resolved_policy = resolve_job_archival_policy(
+                    'archive',
+                    req_policy,
+                    verify_enabled=True,
+                    confirm_archive_delete=confirm_flag,
+                    require_confirmation=True,
+                )
+            except ValueError as policy_err:
+                return error_response(message=str(policy_err), code="confirmation_required", status_code=400)
+            updates['archival_policy'] = resolved_policy
+            updates['confirm_archive_delete'] = (resolved_policy == 'delete_source' and confirm_flag)
+            if resolved_policy == 'delete_source':
+                updates['verify'] = True
+        else:
+            try:
+                resolve_job_archival_policy('backup', data.get('archival_policy'))
+            except ValueError as policy_err:
+                return error_response(message=str(policy_err), code="invalid_archival_policy", status_code=400)
+            updates['archival_policy'] = 'none'
+            updates['confirm_archive_delete'] = False
+
         for field in ('tapes', 'verify', 'duplicate', 'drive', 'backup_mode', 'enabled'):
             if field in data:
-                updates[field] = data[field]
+                if field == 'verify' and updates.get('archival_policy') == 'delete_source':
+                    updates['verify'] = True
+                else:
+                    updates[field] = data[field]
         
         if 'compression' in data:
             comp = data['compression']

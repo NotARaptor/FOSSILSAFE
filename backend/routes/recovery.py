@@ -172,11 +172,6 @@ def emergency_dump():
         if not barcode or not destination:
             return error_response("Barcode and destination path required", status_code=400)
 
-        db = getattr(current_app, 'db', None)
-        eligible, err_msg = validate_data_tape_eligibility([barcode], db=db, operation="emergency dump")
-        if not eligible:
-            return error_response(err_msg, code="invalid_tape", status_code=400)
-
         import os
         from pathlib import Path
         try:
@@ -202,6 +197,11 @@ def emergency_dump():
                         )
         except Exception as exc:
             return error_response(f"Invalid destination path: {exc}", status_code=400)
+
+        db = getattr(current_app, 'db', None)
+        eligible, err_msg = validate_data_tape_eligibility([barcode], db=db, operation="emergency dump")
+        if not eligible:
+            return error_response(err_msg, code="invalid_tape", status_code=400)
 
         import time
         from backend.drive_reservations import drive_reservations

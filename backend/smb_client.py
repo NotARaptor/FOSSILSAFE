@@ -540,6 +540,38 @@ class SMBClient:
             if 'creds_file' in locals():
                 self._cleanup_credentials_file(creds_file)
 
+    def stat_file(self, share_path: str, username: str, password: str,
+                  remote_path: str, domain: str = None):
+        """Return {'size': int, 'mtime': float | None} for a remote SMB file, or None if missing/unavailable."""
+        share_path = self._normalize_path(share_path)
+        if not remote_path:
+            return None
+        try:
+            creds_file = self._write_credentials_file(username, password, domain)
+            escaped_path = self._escape_smb_path(remote_path)
+            cmd = ['smbclient', share_path, '-A', creds_file, '-c', f'ls {escaped_path}']
+            result = subprocess.run(cmd, capture_output=True, timeout=20, text=True)
+            if result.returncode != 0:
+                if "NT_STATUS_NO_SUCH_FILE" in result.stdout or "NT_STATUS_OBJECT_NAME_NOT_FOUND" in result.stdout:
+                    return {'missing': True}
+                return None
+            target_name = os.path.basename(remote_path)
+            for line in result.stdout.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith('blocks of size'):
+                    continue
+                if stripped.startswith(target_name + ' '):
+                    parts = stripped[len(target_name):].split()
+                    for tok in parts:
+                        if tok.isdigit():
+                            return {'size': int(tok), 'mtime': None}
+            return None
+        except Exception:
+            return None
+        finally:
+            if 'creds_file' in locals():
+                self._cleanup_credentials_file(creds_file)
+
     def delete_empty_dirs(self, share_path: str, username: str, password: str,
                          remote_path: str, domain: str = None) -> bool:
         """

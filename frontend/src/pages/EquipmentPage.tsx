@@ -92,6 +92,8 @@ export default function EquipmentPage() {
                         health: score,
                         predStatus,
                         alertTotal,
+                        alertCritical: pred?.alert_stats?.critical ?? 0,
+                        alertWarning: pred?.alert_stats?.warning ?? 0,
                     };
                 }));
                 setError(null);
@@ -267,7 +269,7 @@ export default function EquipmentPage() {
                                                             className="text-[10px] font-bold uppercase tracking-widest hover:underline text-primary cursor-pointer"
                                                         >
                                                             {drive.health !== null
-                                                                ? `30d Health: ${drive.health}% ${drive.predStatus || ''}${drive.alertTotal ? ` · ${drive.alertTotal} alerts` : ''}`
+                                                                ? `30d Health: ${drive.health}% ${drive.predStatus || ''}${drive.alertTotal ? ` · ${drive.alertCritical || 0} crit / ${drive.alertWarning || 0} warn` : ' · 0 alerts'}`
                                                                 : 'Inspect Mounted Tape'}
                                                         </button>
                                                     ) : (
@@ -278,7 +280,7 @@ export default function EquipmentPage() {
                                                                     drive.predStatus === 'degraded' ? "text-amber-300" : "text-destructive-text"
                                                         )}>
                                                             {drive.health !== null
-                                                                ? `30d Health: ${drive.health}% ${drive.predStatus || ''}${drive.alertTotal ? ` · ${drive.alertTotal} alerts` : ''}`
+                                                                ? `30d Health: ${drive.health}% ${drive.predStatus || ''}${drive.alertTotal ? ` · ${drive.alertCritical || 0} crit / ${drive.alertWarning || 0} warn` : ' · 0 alerts'}`
                                                                 : 'No Telemetry'}
                                                         </span>
                                                     )}

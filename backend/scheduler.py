@@ -291,19 +291,28 @@ class BackupScheduler:
                 sched_job_type = (schedule.get('job_type') or schedule.get('schedule_type') or 'backup').strip().lower()
                 if sched_job_type not in ('backup', 'archive'):
                     sched_job_type = 'backup'
+                # Upgraded/legacy archive rows without explicit confirm+delete_source policy stay non-destructive ('none')
+                raw_sched_policy = (schedule.get('archival_policy') or 'none').strip().lower()
+                has_explicit_delete = (
+                    sched_job_type == 'archive'
+                    and raw_sched_policy in ('delete_source', 'delete_source_after_verify')
+                    and bool(schedule.get('confirm_archive_delete'))
+                )
+                effective_policy = 'delete_source' if has_explicit_delete else 'none'
+                effective_verify = True if effective_policy == 'delete_source' else verify_enabled
                 job_id = self.db.create_job(
                     name=job_name,
                     job_type=sched_job_type,
                     source_id=source_id,
                     tapes=tapes,
-                    verify=verify_enabled,
+                    verify=effective_verify,
                     duplicate=schedule.get('duplicate', False),
                     schedule_id=schedule_id,
                     drive=target_drive,
                     compression=schedule.get('compression', 'none'),
                     encryption=schedule.get('encryption', 'none'),
                     backup_mode=schedule.get('backup_mode', 'full'),
-                    archival_policy='delete_source_after_verify' if sched_job_type == 'archive' else 'standard',
+                    archival_policy=effective_policy,
                 )
                 self.db.update_schedule_last_run(schedule_id)
             

@@ -34,6 +34,7 @@ export interface Job {
     encryption_password?: string
     job_type?: string
     archival_policy?: string
+    confirm_archive_delete?: boolean
     eta_seconds?: number
     feeder_rate_bps?: number
     ingest_rate_bps?: number

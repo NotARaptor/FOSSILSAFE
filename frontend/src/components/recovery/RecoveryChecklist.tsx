@@ -159,7 +159,11 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
                         }
                         if (pred && typeof pred.score === 'number') {
                             const alertTotal = pred.alert_stats?.total ?? 0
-                            parts.push(`30d health ${pred.score}% (${pred.status}${alertTotal ? `, ${alertTotal} alerts` : ''})`)
+                            const critCount = pred.alert_stats?.critical ?? 0
+                            const warnCount = pred.alert_stats?.warning ?? 0
+                            parts.push(
+                                `30d health ${pred.score}% (${pred.status}${alertTotal ? `, ${critCount} critical / ${warnCount} warning` : ', 0 alerts'})`
+                            )
                             if (pred.status === 'critical' || pred.status === 'degraded') {
                                 if (status !== 'error') status = 'warning'
                             }

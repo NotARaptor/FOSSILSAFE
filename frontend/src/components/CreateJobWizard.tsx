@@ -9,6 +9,7 @@ import BrowserUploadStep from "./BrowserUploadStep"
 import { TapeSelect } from "./TapeSelect"
 import { AppIcon } from "./ui/AppIcon"
 import { Modal } from "./ui/Modal"
+import ConfirmationModal from "./ui/ConfirmationModal"
 
 type JobType = 'archive' | 'backup' | 'restore' | 'verify'
 type WizardStep = 'type' | 'source' | 'destination' | 'hooks' | 'preflight' | 'confirm'
@@ -68,6 +69,8 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
     const [encryptionPassword, setEncryptionPassword] = useState('')
     const [isLoading, setIsLoading] = useState(false)
     const [error, setError] = useState('')
+    const [statusNotice, setStatusNotice] = useState('')
+    const [formatConfirmBarcode, setFormatConfirmBarcode] = useState<string | null>(null)
     const [confirmArchive, setConfirmArchive] = useState(false)
     const [preflightResults, setPreflightResults] = useState<any>(null)
     const [isPreflighting, setIsPreflighting] = useState(false)
@@ -372,22 +375,29 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
         }
     }
 
-    const handleFormatTape = async (barcode: string) => {
+    const handleFormatTape = (barcode: string) => {
         if (jobType === 'verify' || jobType === 'restore') return
-        if (!confirm(`Are you sure you want to format tape ${barcode}? This will erase all data.`)) return
+        setError('')
+        setStatusNotice('')
+        setFormatConfirmBarcode(barcode)
+    }
 
+    const executeFormatTape = async () => {
+        if (!formatConfirmBarcode) return
+        const barcode = formatConfirmBarcode
+        setFormatConfirmBarcode(null)
         setIsLoading(true)
+        setError('')
+        setStatusNotice('')
         try {
             const res = await api.formatTape(barcode)
             if (res.success) {
-                // Refresh tapes? relying on parent to refresh or just optimistic update?
-                // For now just show success
-                alert("Format started. Tape will be available shortly.")
+                setStatusNotice(`Format started for tape ${barcode}. It will become available once initialization completes.`)
             } else {
                 throw new Error(res.error || "Format failed")
             }
         } catch (e: any) {
-            alert(e.message)
+            setError(e.message || "Format failed")
         } finally {
             setIsLoading(false)
         }
@@ -446,6 +456,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                     encryption: encryption,
                     encryption_password: encryptionPassword,
                     archival_policy: jobType === 'archive' ? 'delete_source' : 'none',
+                    confirm_archive_delete: jobType === 'archive' ? confirmArchive : false,
                     preflight_passed: true,
                     pre_job_hook: preHook,
                     post_job_hook: postHook
@@ -466,6 +477,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
     }
 
     return (
+        <>
         <Modal
             isOpen={isOpen}
             onClose={handleClose}
@@ -503,8 +515,13 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                 {/* Content */}
                 <div className="p-6 min-h-[320px] overflow-y-auto max-h-[70vh]">
                     {error && (
-                        <div className="mb-4 p-3 rounded bg-destructive/10 border border-destructive/20 text-destructive text-xs">
+                        <div role="alert" className="mb-4 p-3 rounded bg-destructive/10 border border-destructive/20 text-destructive text-xs">
                             {error}
+                        </div>
+                    )}
+                    {statusNotice && (
+                        <div role="status" className="mb-4 p-3 rounded bg-primary/10 border border-primary/20 text-primary text-xs">
+                            {statusNotice}
                         </div>
                     )}
 
@@ -1220,5 +1237,15 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                     </div>
                 </div>
         </Modal>
+        <ConfirmationModal
+            isOpen={Boolean(formatConfirmBarcode)}
+            onClose={() => setFormatConfirmBarcode(null)}
+            onConfirm={executeFormatTape}
+            title="Initialize LTFS Tape"
+            message={`Are you sure you want to format tape ${formatConfirmBarcode || ''}? This will erase all existing data on the cartridge.`}
+            confirmText="Format Tape"
+            variant="danger"
+        />
+        </>
     )
 }

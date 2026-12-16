@@ -17,9 +17,15 @@ def get_jobs():
         offset = max(0, int(request.args.get('offset', 0)))
         raw_status = (request.args.get('status') or 'all').strip().lower()
         status_group = 'active' if raw_status in ('active', 'running') else ('history' if raw_status == 'history' else None)
-        jobs = job_service.get_jobs(limit=limit, offset=offset, status_group=status_group)
-        counts = job_service.get_job_counts() if hasattr(job_service, 'get_job_counts') else {'active': 0, 'history': 0, 'all': len(jobs)}
-        total = counts.get(status_group, counts['all']) if status_group else counts['all']
+        jobs = (
+            job_service.get_jobs(limit=limit, offset=offset, status_group=status_group)
+            if status_group is not None
+            else job_service.get_jobs(limit=limit, offset=offset)
+        )
+        counts = job_service.get_job_counts() if hasattr(job_service, 'get_job_counts') else None
+        if not isinstance(counts, dict):
+            counts = {'active': 0, 'history': 0, 'all': len(jobs)}
+        total = counts.get(status_group, counts.get('all', len(jobs))) if status_group else counts.get('all', len(jobs))
         return success_response(data={
             'jobs': jobs,
             'total': total,
