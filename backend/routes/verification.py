@@ -3,6 +3,7 @@ from flask import Blueprint, request, jsonify, current_app
 from backend.services.verification_service import VerificationService
 from backend.database import Database
 from backend.auth import require_role
+from backend.utils.responses import success_response, error_response
 
 verification_bp = Blueprint('verification', __name__)
 
@@ -16,11 +17,11 @@ def get_verification_service() -> VerificationService:
 @require_role('operator')
 def start_verification():
     """Start a manual verification job."""
-    data = request.json
+    data = request.json or {}
     tapes = data.get('tapes', [])
     
     if not tapes:
-        return jsonify({'error': 'No tapes specified'}), 400
+        return error_response('No tapes specified', status_code=400)
         
     db = get_db()
     service = get_verification_service()
@@ -33,13 +34,13 @@ def start_verification():
     )
     
     service.start_verification_job(tapes, job_id)
-    return jsonify({'job_id': job_id, 'status': 'started'})
+    return success_response(data={'job_id': job_id, 'status': 'started'})
 
 @verification_bp.route('/reports', methods=['GET'])
 @require_role('viewer')
 def get_reports():
     """Get recent verification reports."""
-    limit = int(request.args.get('limit', 50))
+    limit = max(1, min(int(request.args.get('limit', 50)), 500))
     db = get_db()
     reports = db.get_verification_reports(limit)
     return jsonify(reports)

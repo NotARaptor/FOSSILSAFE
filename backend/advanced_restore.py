@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from backend.drive_reservations import drive_reservations
-from backend.utils.encryption import EncryptionManager, HEADER_v1
+from backend.utils.encryption import EncryptionManager, HEADER_v1, HEADER_v2, is_encrypted_header
 
 logger = logging.getLogger(__name__)
 
@@ -176,16 +176,27 @@ class AdvancedRestoreEngine:
             )
             return False
         
-        # Update job with plan
+        existing_meta = job.get('metadata') or {}
+        if isinstance(existing_meta, str):
+            try:
+                existing_meta = json.loads(existing_meta)
+            except (ValueError, TypeError, json.JSONDecodeError):
+                existing_meta = {}
+        if not isinstance(existing_meta, dict):
+            existing_meta = {}
+
+        # Update job with plan while preserving caller metadata
+        merged_meta = dict(existing_meta)
+        merged_meta['plan'] = {
+            'tapes_needed': plan.tapes_needed,
+            'tape_order': plan.tape_order,
+            'estimated_time': plan.estimated_time_seconds,
+            'total_files': len(plan.files),
+            'simulation_mode': simulation_mode
+        }
         self.db.update_restore_job(
             restore_job_id,
-            metadata={'plan': {
-                'tapes_needed': plan.tapes_needed,
-                'tape_order': plan.tape_order,
-                'estimated_time': plan.estimated_time_seconds,
-                'total_files': len(plan.files),
-                'simulation_mode': simulation_mode
-            }}
+            metadata=merged_meta,
         )
         
         self.db.update_restore_job_status(restore_job_id, 'running')
@@ -209,11 +220,13 @@ class AdvancedRestoreEngine:
             for tape_barcode in plan.tape_order:
                 # Check if tape is loaded
                 if not self._ensure_tape_loaded(restore_job_id, tape_barcode):
+                    wait_meta = dict(merged_meta)
+                    wait_meta['required_tape'] = tape_barcode
                     # Set waiting_for_tape status
                     self.db.update_restore_job_status(
                         restore_job_id,
                         'waiting_for_tape',
-                        metadata={'required_tape': tape_barcode}
+                        metadata=wait_meta,
                     )
                     
                     # Emit socket event for UI prompt
@@ -233,9 +246,10 @@ class AdvancedRestoreEngine:
                     tape_barcode,
                     files_on_tape,
                     job.get('destination') or '/restore',
-                    job.get('metadata', {}).get('allow_overwrite', False),
+                    existing_meta.get('allow_overwrite', False),
                     encryption_password=encryption_password,
-                    simulation_mode=simulation_mode
+                    simulation_mode=simulation_mode,
+                    restored_offset=total_restored,
                 )
                 total_restored += restored_cnt
                 total_failed += failed_cnt
@@ -268,6 +282,8 @@ class AdvancedRestoreEngine:
         finally:
             if drive_reserved:
                 drive_reservations.release(0, restore_job_id)
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
     
     def _ensure_tape_loaded(self, restore_job_id: int, tape_barcode: str) -> bool:
         """
@@ -398,9 +414,10 @@ class AdvancedRestoreEngine:
                                  tape_barcode: str,
                                  files: List[Dict],
                                  destination: str,
-                                 allow_overwrite: bool,
+                                 allow_overwrite: bool = False,
                                  encryption_password: Optional[str] = None,
-                                 simulation_mode: bool = False) -> Tuple[int, int]:
+                                 simulation_mode: bool = False,
+                                 restored_offset: int = 0) -> Tuple[int, int]:
         """Restore files from a single tape and return (restored_count, failed_count)."""
         # Mount tape (LTFS)
         try:
@@ -419,20 +436,22 @@ class AdvancedRestoreEngine:
             if not simulation_mode:
                 os.makedirs(destination, exist_ok=True)
             
-            # Verify on-tape catalog signatures
+            # Verify on-tape catalog signatures and index per-job compression metadata
             catalog_entries = self._load_tape_catalogs(mount_point)
+            catalog_compression_by_job: Dict[int, str] = {}
             for cat_name, catalog_data in catalog_entries:
                 try:
                     from backend.catalog_security import verify_catalog
                     is_valid, msg = verify_catalog(catalog_data)
                     logger.info(f"Catalog verification ({cat_name}): {is_valid}, {msg}")
-                    self.db.add_job_log(
-                        restore_job_id,
-                        'info' if is_valid else 'warning',
-                        f"Catalog Signature ({cat_name}): {msg}"
-                    )
                 except Exception as e:
                     logger.warning(f"Catalog verification failed ({cat_name}): {e}")
+                cat_comp = str(catalog_data.get('compression') or '').lower()
+                if cat_comp in ('zstd', 'gzip', 'lz4') and catalog_data.get('job_id') is not None:
+                    try:
+                        catalog_compression_by_job[int(catalog_data['job_id'])] = cat_comp
+                    except (TypeError, ValueError):
+                        pass
 
             latest_job = self.db.get_restore_job(restore_job_id) or {}
             job_meta = latest_job.get('metadata') or {}
@@ -469,14 +488,13 @@ class AdvancedRestoreEngine:
                     if source_real != mount_real and not source_real.startswith(mount_real + os.sep):
                         raise ValueError(f"Path traversal or symlink escape on tape: {file_path_on_tape}")
                     dest_dir = os.path.dirname(dest_path)
-                    os.makedirs(dest_dir, exist_ok=True)
-                    if not simulation_mode and os.path.exists(dest_path) and not allow_overwrite:
-                        raise FileExistsError("Destination already exists (overwrite disabled)")
-                    temp_handle, temp_path = tempfile.mkstemp(
-                        prefix=".restore_tmp_", dir=dest_dir
-                    )
-                    os.close(temp_handle)
-                    try:
+                    if not simulation_mode:
+                        os.makedirs(dest_dir, exist_ok=True)
+                        if os.path.exists(dest_path) and not allow_overwrite:
+                            raise FileExistsError("Destination already exists (overwrite disabled)")
+                    stage_parent = dest_dir if not simulation_mode else None
+                    with tempfile.TemporaryDirectory(prefix=".restore_stage_", dir=stage_parent) as stage_dir:
+                        temp_path = os.path.join(stage_dir, "payload")
                         # Copy from tape to temp first
                         shutil.copy2(source_path, temp_path)
 
@@ -484,8 +502,8 @@ class AdvancedRestoreEngine:
                         is_encrypted = False
                         try:
                             with open(temp_path, 'rb') as f:
-                                header = f.read(len(HEADER_v1))
-                                if header == HEADER_v1:
+                                header = f.read(max(len(HEADER_v1), len(HEADER_v2)))
+                                if is_encrypted_header(header):
                                     is_encrypted = True
                         except Exception:
                             pass
@@ -513,13 +531,16 @@ class AdvancedRestoreEngine:
                             except Exception as e:
                                 raise Exception(f"Decryption failed for {file_path_on_tape}: {e}")
 
-                        # Decompress if backup job used software compression
+                        # Decompress if backup job or rebuilt on-tape catalog used software compression
                         compression = (file_record.get('compression') or '').lower()
                         if not compression and file_record.get('job_id') is not None:
                             jid = int(file_record['job_id'])
                             if jid not in job_compression_cache:
                                 src_job = self.db.get_job(jid) or {}
-                                job_compression_cache[jid] = (src_job.get('compression') or 'none').lower()
+                                job_comp = (src_job.get('compression') or '').lower()
+                                if not job_comp or job_comp == 'none':
+                                    job_comp = catalog_compression_by_job.get(jid, 'none')
+                                job_compression_cache[jid] = job_comp
                             compression = job_compression_cache[jid]
 
                         if compression in ('zstd', 'gzip', 'lz4'):
@@ -558,22 +579,16 @@ class AdvancedRestoreEngine:
 
                         if not simulation_mode:
                             if not allow_overwrite and os.path.exists(dest_path):
-                                os.remove(temp_path)
                                 raise FileExistsError("Destination already exists (overwrite disabled)")
                             os.replace(temp_path, dest_path)
                         else:
                             logger.info(f"Simulation Verified: {file_path_on_tape}")
-                            os.remove(temp_path)
-                    except Exception:
-                        if os.path.exists(temp_path):
-                            os.remove(temp_path)
-                        raise
                     restored_count += 1
                     
-                    # Update progress
+                    # Update cumulative progress across tapes
                     self.db.update_restore_job(
                         restore_job_id,
-                        files_restored=restored_count
+                        files_restored=restored_offset + restored_count
                     )
                     
                 except Exception as e:
@@ -674,7 +689,8 @@ class AdvancedRestoreEngine:
                 found = self.library_manager.find_controller_for_tape(tape_barcode)
                 if found: controller = found
 
-            # Mount tape
+            # Load and mount tape
+            controller.load_tape(tape_barcode)
             mount_point = controller.mount_ltfs(tape_barcode)
             
             try:
@@ -707,13 +723,16 @@ class AdvancedRestoreEngine:
                     for file_info in catalog_data.get('files', []):
                         fp = file_info.get('file_path_on_tape') or file_info.get('path')
                         if fp:
-                            latest_by_path[fp] = file_info
+                            entry_copy = dict(file_info)
+                            if not entry_copy.get('compression') and catalog_data.get('compression'):
+                                entry_copy['compression'] = catalog_data.get('compression')
+                            latest_by_path[fp] = entry_copy
                 all_files = list(latest_by_path.values())
 
                 results['catalog_verified'] = all_valid
                 results['catalog_message'] = '; '.join(messages)
                 
-                # 2. Iterate through files and verify
+                # 2. Iterate through files and verify (decrypting / decompressing in temp staging if needed)
                 for file_info in all_files:
                     file_path_on_tape = file_info.get('file_path_on_tape') or file_info.get('path')
                     if not file_path_on_tape:
@@ -726,13 +745,44 @@ class AdvancedRestoreEngine:
                         continue
                         
                     try:
-                        # Verify hash
-                        hasher = hashlib.sha256()
-                        with open(full_tape_path, 'rb') as f:
-                            for chunk in iter(lambda: f.read(1024*1024), b""):
-                                hasher.update(chunk)
-                        
-                        actual_hash = hasher.hexdigest()
+                        with open(full_tape_path, 'rb') as tf:
+                            magic_hdr = tf.read(max(len(HEADER_v1), len(HEADER_v2)))
+                        is_encrypted = is_encrypted_header(magic_hdr)
+                        compression = (file_info.get('compression') or '').lower()
+
+                        if is_encrypted or compression in ('zstd', 'gzip', 'lz4'):
+                            with tempfile.TemporaryDirectory(prefix='fossilsafe_verify_') as stage_dir:
+                                staged_path = os.path.join(stage_dir, 'payload')
+                                shutil.copy2(full_tape_path, staged_path)
+                                if is_encrypted:
+                                    if not encryption_password:
+                                        raise ValueError(f"Encrypted file {file_path_on_tape} requires encryption_password")
+                                    dec_path = staged_path + '.dec'
+                                    salt = EncryptionManager.read_salt(staged_path)
+                                    key, _ = EncryptionManager.derive_key(encryption_password, salt)
+                                    EncryptionManager(key).decrypt_file(staged_path, dec_path)
+                                    staged_path = dec_path
+                                if compression in ('zstd', 'gzip', 'lz4'):
+                                    decomp_path = staged_path + '.decomp'
+                                    if compression == 'zstd':
+                                        subprocess.run(['zstd', '-d', '-f', '-q', staged_path, '-o', decomp_path], check=True)
+                                    elif compression == 'gzip':
+                                        with open(decomp_path, 'wb') as out_f:
+                                            subprocess.run(['gzip', '-d', '-c', staged_path], stdout=out_f, check=True)
+                                    elif compression == 'lz4':
+                                        subprocess.run(['lz4', '-d', '-f', '-q', staged_path, decomp_path], check=True)
+                                    staged_path = decomp_path
+                                hasher = hashlib.sha256()
+                                with open(staged_path, 'rb') as sf:
+                                    for chunk in iter(lambda: sf.read(1024 * 1024), b""):
+                                        hasher.update(chunk)
+                                actual_hash = hasher.hexdigest()
+                        else:
+                            hasher = hashlib.sha256()
+                            with open(full_tape_path, 'rb') as f:
+                                for chunk in iter(lambda: f.read(1024*1024), b""):
+                                    hasher.update(chunk)
+                            actual_hash = hasher.hexdigest()
                         expected_hash = file_info.get('checksum')
                         
                         if expected_hash and actual_hash != expected_hash:
@@ -778,3 +828,5 @@ class AdvancedRestoreEngine:
         finally:
             if reserved:
                 drive_reservations.release(0, owner_id)
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()

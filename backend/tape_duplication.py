@@ -164,6 +164,9 @@ class TapeDuplicationEngine:
                 error=f'Duplication error: {str(e)}'
             )
             return False
+        finally:
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
     
     def _execute_backup_to_tape(self, job_id: int, tape_barcode: str,
                                 source_path: str, copy_set_id: str,
@@ -176,19 +179,30 @@ class TapeDuplicationEngine:
         Returns:
             List of file records written
         """
+        from backend.drive_reservations import drive_reservations
         files_written = []
-        
-        try:
-            # Resolve controller
-            controller = self.tape_controller
-            if self.library_manager:
-                found = self.library_manager.find_controller_for_tape(tape_barcode)
-                if found: controller = found
+        controller = self.tape_controller
+        if self.library_manager:
+            found = self.library_manager.find_controller_for_tape(tape_barcode)
+            if found:
+                controller = found
 
+        existing_res = drive_reservations.get_reservation(drive)
+        acquired_here = False
+        if not (existing_res and existing_res.get('owner_id') == job_id):
+            ok_res, busy_reason = drive_reservations.acquire(drive, "duplication", job_id, detail=tape_barcode)
+            if not ok_res:
+                raise RuntimeError(busy_reason or f"Drive {drive} is busy")
+            acquired_here = True
+
+        loaded = False
+        mount_point = None
+        try:
             # Load tape
             logger.info(f"Loading tape {tape_barcode}")
             controller.load_tape(tape_barcode, drive)
-            
+            loaded = True
+
             # Mount LTFS
             logger.info(f"Mounting tape {tape_barcode}")
             mount_point = controller.mount_ltfs(tape_barcode, drive)
@@ -229,31 +243,26 @@ class TapeDuplicationEngine:
                     files_written.append(file_record)
                     
                     logger.debug(f"Wrote file: {file_info['path']}")
-            
-            # Unmount
-            logger.info(f"Unmounting tape {tape_barcode}")
-            controller.unmount_ltfs(mount_point, drive)
-            
-            # Unload tape
-            logger.info(f"Unloading tape {tape_barcode}")
-            controller.unload_tape(drive)
-            
+
             return files_written
-            
         except Exception as e:
             logger.error(f"Failed to backup to {tape_barcode}: {e}")
-            # Try to clean up
-            try:
-                # We need to ensure we use the same controller for cleanup
-                cleanup_controller = self.tape_controller
-                if self.library_manager:
-                     cleanup_found = self.library_manager.find_controller_for_tape(tape_barcode)
-                     if cleanup_found: cleanup_controller = cleanup_found
-                cleanup_controller.unmount_ltfs(drive=drive)
-                cleanup_controller.unload_tape(drive)
-            except Exception:
-                pass
             raise
+        finally:
+            if mount_point:
+                try:
+                    logger.info(f"Unmounting tape {tape_barcode}")
+                    controller.unmount_ltfs(mount_point, drive)
+                except Exception as unmount_err:
+                    logger.warning(f"Failed to unmount {tape_barcode}: {unmount_err}")
+            if loaded:
+                try:
+                    logger.info(f"Unloading tape {tape_barcode}")
+                    controller.unload_tape(drive)
+                except Exception as unload_err:
+                    logger.warning(f"Failed to unload {tape_barcode}: {unload_err}")
+            if acquired_here:
+                drive_reservations.release(drive, job_id)
     
     def _enumerate_local_files(self, source_path: str) -> List[Dict]:
         """Enumerate files in local directory"""

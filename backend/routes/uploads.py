@@ -16,6 +16,23 @@ uploads_bp = Blueprint('uploads', __name__)
 # In a real production app, this might be backed by Redis or DB
 # Here we use a simple in-memory dict + file system
 _upload_sessions = {}
+_SESSION_TTL_SECONDS = 24 * 3600
+
+
+def _prune_expired_sessions(max_age_seconds: int = _SESSION_TTL_SECONDS) -> None:
+    now = time.time()
+    expired_ids = [
+        sid
+        for sid, sess in list(_upload_sessions.items())
+        if now - float(sess.get('last_activity', sess.get('created_at', 0)) or 0) > max_age_seconds
+    ]
+    for sid in expired_ids:
+        sess = _upload_sessions.pop(sid, None)
+        if sess and sess.get('path'):
+            try:
+                shutil.rmtree(Path(sess['path']).parent, ignore_errors=True)
+            except Exception:
+                pass
 
 def _get_staging_path():
     """Get the persistent staging directory from config or default."""
@@ -28,6 +45,7 @@ def _get_staging_path():
 @require_role('operator')
 def create_session():
     """Start a new upload session."""
+    _prune_expired_sessions()
     try:
         data = request.get_json() or {}
         raw_filename = data.get('filename')
@@ -83,6 +101,7 @@ def create_session():
 @require_role('operator')
 def upload_chunk(session_id):
     """Append a chunk to the upload session."""
+    _prune_expired_sessions()
     session = _upload_sessions.get(session_id)
     if not session:
         return error_response("Invalid session", status_code=404)
@@ -100,13 +119,22 @@ def upload_chunk(session_id):
         if offset < 0:
             return error_response("offset must be non-negative", status_code=400)
 
+        chunk_bytes = chunk.stream.read()
+        declared_total = int(session.get('total_size') or 0)
+        if offset + len(chunk_bytes) > declared_total:
+            return error_response(
+                f"Chunk exceeds declared upload total_size ({declared_total} bytes)",
+                status_code=413,
+            )
+
         mode = 'r+b' if os.path.exists(session['path']) else 'wb'
         with open(session['path'], mode) as f:
             f.seek(offset)
-            f.write(chunk.stream.read())
+            f.write(chunk_bytes)
 
         session['uploaded_size'] = os.path.getsize(session['path'])
         session['chunks_received'] += 1
+        session['last_activity'] = time.time()
         
         return success_response(data={'uploaded_size': session['uploaded_size']})
     except Exception as e:

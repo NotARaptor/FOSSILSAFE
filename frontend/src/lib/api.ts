@@ -175,8 +175,14 @@ export class ApiClient {
             if (!res.ok) {
                 // Determine if this is an auth failure
                 if (res.status === 401) {
-                    localStorage.removeItem('token');
-                    return { success: false, error: 'Session expired' };
+                    const isAuthEntry = endpoint.startsWith('/api/auth/login') || endpoint.startsWith('/api/auth/setup');
+                    if (!isAuthEntry) {
+                        localStorage.removeItem('token');
+                        if (typeof window !== 'undefined') {
+                            window.dispatchEvent(new CustomEvent('fossilsafe:unauthorized'));
+                        }
+                    }
+                    return { success: false, error: data.error?.message || data.error || 'Session expired' };
                 }
 
                 return {
@@ -857,6 +863,48 @@ export class ApiClient {
 
     async generateSupportBundle() {
         return this.request<{ message: string; bundle_path: string }>('/api/diagnostics/bundle', { method: 'POST' })
+    }
+
+    async downloadBlob(endpoint: string, fallbackFilename: string): Promise<{ success: boolean; error?: string }> {
+        const token = localStorage.getItem('token')
+        try {
+            const url = endpoint.startsWith('http') ? endpoint : `${this.baseUrl}${endpoint}`
+            const res = await fetch(url, {
+                method: 'GET',
+                credentials: 'include',
+                headers: token ? { 'Authorization': `Bearer ${token}` } : {},
+            })
+            if (res.status === 401) {
+                localStorage.removeItem('token')
+                window.dispatchEvent(new CustomEvent('fossilsafe:unauthorized'))
+                return { success: false, error: 'Session expired' }
+            }
+            if (!res.ok) {
+                let errMsg = `Download failed (${res.status})`
+                try {
+                    const errJson = await res.json()
+                    errMsg = errJson.error?.message || errJson.error || errMsg
+                } catch {
+                    // Non-JSON error body
+                }
+                return { success: false, error: errMsg }
+            }
+            const blob = await res.blob()
+            const disp = res.headers.get('content-disposition') || ''
+            const match = disp.match(/filename="?([^";]+)"?/i)
+            const filename = match?.[1] || fallbackFilename
+            const objectUrl = URL.createObjectURL(blob)
+            const a = document.createElement('a')
+            a.href = objectUrl
+            a.download = filename
+            document.body.appendChild(a)
+            a.click()
+            a.remove()
+            setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+            return { success: true }
+        } catch (err) {
+            return { success: false, error: err instanceof Error ? err.message : 'Download failed' }
+        }
     }
 
     getSupportBundleUrl(path: string) {

@@ -313,11 +313,10 @@ def sso_callback():
     # We set a cookie because the frontend is SPA and we came from a full redirect
     # Or we redirect to /?token=XVZ... and let frontend grab it
     
+    is_https = request.is_secure or request.headers.get('X-Forwarded-Proto') == 'https'
     resp = redirect("/")
-    # Set a short-lived cookie for the frontend to consume. 
-    # Secure=True is required for modern browsers over HTTPS.
-    # HttpOnly=False allows the frontend JS to read the token and store it in localStorage.
-    resp.set_cookie('sso_token', session_token, max_age=60, secure=True, httponly=False, samesite='Lax')
+    resp.set_cookie('sso_token', session_token, max_age=60, secure=is_https, httponly=False, samesite='Lax')
+    resp.set_cookie('session_token', session_token, max_age=86400, secure=is_https, httponly=True, samesite='Lax')
     # NOTE: Secure=False for local dev ease, should be True in prod. 
     # HttpOnly=False so JS can read and put it in localStorage/headers for API calls? 
     # Actually, better to use standard session cookie if we switched to that, but current arch usage is header-based 'Authorization: Bearer'
@@ -377,13 +376,16 @@ def login():
         if not token:
              return error_response("Login failed", status_code=401)
              
-        return success_response(data={
+        resp, status = success_response(data={
             'token': token,
             'username': user.username,
             'role': user.role,
             'id': user.id,
             'has_2fa': bool(user.totp_secret)
         })
+        is_https = request.is_secure or request.headers.get('X-Forwarded-Proto') == 'https'
+        resp.set_cookie('session_token', token, max_age=86400, secure=is_https, httponly=True, samesite='Lax')
+        return resp, status
         
     except Exception as e:
         return error_response(str(e))
@@ -396,11 +398,16 @@ def logout():
     token = None
     if auth_header.startswith('Bearer '):
         token = auth_header[7:]
+    elif request.cookies.get('session_token'):
+        token = request.cookies.get('session_token')
     
-    if token:
+    if token and auth_mgr:
         auth_mgr.logout(token)
         
-    return success_response(message="Logged out")
+    resp, status = success_response(message="Logged out")
+    resp.delete_cookie('session_token', samesite='Lax')
+    resp.delete_cookie('sso_token', samesite='Lax')
+    return resp, status
 
 @auth_bp.route('/api/auth/me', methods=['GET'])
 @require_auth

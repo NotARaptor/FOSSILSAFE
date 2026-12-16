@@ -48,7 +48,7 @@ class ConnectionPool:
         self._pool = queue.Queue(maxsize=pool_size)
         self._all_connections = []
         self._checked_out: Dict[int, tuple] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._local = threading.local()
         self._closed = False
         
@@ -108,12 +108,11 @@ class ConnectionPool:
         except queue.Empty:
             pass
 
-        # Create new if needed and possible
+        # Create new if needed and possible (atomic under RLock so pool_size and WAL init cannot race)
         if conn is None:
             with self._lock:
-                can_create = len(self._all_connections) < self.pool_size
-            if can_create:
-                conn = self._create_connection()
+                if len(self._all_connections) < self.pool_size:
+                    conn = self._create_connection()
 
         # Reclaim connections leaked by dead background threads before blocking
         if conn is None:
@@ -259,7 +258,8 @@ class Database:
     def __init__(self, db_path: str = 'lto_backup.db', pool_size: int = 30, pool_timeout: int = 5):
         self.db_path = db_path
         self.pool = ConnectionPool(db_path, pool_size, pool_timeout)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._audit_lock = threading.RLock()
         self._initialize_database()
     
     def _get_conn(self):
@@ -821,6 +821,7 @@ class Database:
                 tapes TEXT,
                 verify BOOLEAN DEFAULT 1,
                 compression TEXT DEFAULT 'none',
+                encryption TEXT DEFAULT 'none',
                 duplicate BOOLEAN DEFAULT 0,
                 drive INTEGER DEFAULT 0,
                 backup_mode TEXT DEFAULT 'full',
@@ -838,6 +839,11 @@ class Database:
 
         try:
             cursor.execute("ALTER TABLE schedules ADD COLUMN schedule_type TEXT DEFAULT 'backup'")
+        except sqlite3.Error:
+            pass
+
+        try:
+            cursor.execute("ALTER TABLE schedules ADD COLUMN encryption TEXT DEFAULT 'none'")
         except sqlite3.Error:
             pass
             
@@ -980,6 +986,10 @@ class Database:
         
         conn.commit()
 
+        self._ensure_audit_table()
+        self._migrate_credential_sources()
+        self._migrate_job_source_ids()
+
     def delete_diagnostics_report(self, report_id: int):
         """Delete a diagnostics report record."""
         conn = self._get_conn()
@@ -1120,10 +1130,6 @@ class Database:
             'details': details,
             'timestamp': now_utc_iso()
         })
-
-        self._ensure_sources_table()
-        self._migrate_credential_sources()
-        self._migrate_job_source_ids()
 
     def _migrate_logs_schema(self, conn):
         """Ensure logs table has new columns."""
@@ -1591,6 +1597,7 @@ class Database:
         archived_at: str = None,
         backup_set_id: str = None,
         file_mtime=None,
+        is_encrypted: bool = False,
     ):
         """Add an archived file record with full indexing"""
         conn = self._get_conn()
@@ -1614,21 +1621,22 @@ class Database:
             copy_type,
             backup_set_id,
             file_mtime,
+            1 if is_encrypted else 0,
         ]
 
         if archived_at:
             cursor.execute('''
                 INSERT INTO archived_files 
                 (job_id, tape_barcode, file_path, file_name, file_extension, file_size, checksum,
-                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime, archived_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime, is_encrypted, archived_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (*base_fields, archived_at))
         else:
             cursor.execute('''
                 INSERT INTO archived_files 
                 (job_id, tape_barcode, file_path, file_name, file_extension, file_size, checksum,
-                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime, is_encrypted)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', base_fields)
 
         conn.commit()
@@ -1695,12 +1703,10 @@ class Database:
         """Rebuild the archived_files FTS index."""
         conn = self._get_conn()
         cursor = conn.cursor()
-        cursor.execute('DELETE FROM archived_files_fts')
-        cursor.execute('''
-            INSERT INTO archived_files_fts(rowid, file_path, file_name)
-            SELECT id, file_path, file_name FROM archived_files
-        ''')
+        cursor.execute("INSERT INTO archived_files_fts(archived_files_fts) VALUES('rebuild')")
         conn.commit()
+
+    rebuild_fts_index = rebuild_archived_files_fts
     
     def _build_archived_files_filter(
         self,
@@ -2461,7 +2467,7 @@ class Database:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             name,
-            source_config.get('source_path') if source_config else None,
+            (source_config.get('source_path') or '') if source_config else '',
             source_config.get('credential_name') if source_config else None,
             cron,
             json.dumps(tapes),
@@ -2833,7 +2839,7 @@ class Database:
                 j.backup_set_id,
                 t.alias as tape_alias
             FROM archived_files af
-            JOIN jobs j ON af.job_id = j.id
+            LEFT JOIN jobs j ON af.job_id = j.id
             LEFT JOIN tapes t ON af.tape_barcode = t.barcode
             WHERE af.file_path LIKE ? OR af.file_name LIKE ?
             ORDER BY af.archived_at DESC
@@ -3046,13 +3052,9 @@ class Database:
     def add_audit_log(self, action: str, username: str = 'system', message: str = '', 
                       level: str = 'info', category: str = 'system', detail: Dict = None) -> str:
         """Add an audit log entry with hash chain integrity."""
-        self._ensure_audit_table()
-        conn = self._get_conn()
-        cursor = conn.cursor()
-        
         # Support both argument-based and dict-based (for backward compatibility with lto_backend_main)
         if isinstance(action, dict):
-            entry = action
+            entry = dict(action)
             action_str = entry.get('action')
             details = entry.get('details')
             user = entry.get('user') or entry.get('username') or 'system'
@@ -3078,9 +3080,6 @@ class Database:
                 'ip': ip
             }
 
-        # Get previous hash for chain
-        previous_hash = self._get_last_audit_hash()
-        
         # Set timestamp
         timestamp = entry.get('timestamp', now_utc_iso())
         entry['timestamp'] = timestamp
@@ -3088,34 +3087,47 @@ class Database:
         details_json = json.dumps(details) if isinstance(details, dict) else details
         entry['details'] = details_json
 
-        # Compute entry hash
-        entry_hash = self._compute_audit_hash(entry, previous_hash)
-        
-        # Sign audit entry for tamper detection
-        signature = None
-        try:
-            from .utils.hashing import AuditSigner
-            signer = AuditSigner()
-            signature = signer.sign(entry_hash)
-        except (ImportError, AttributeError):
-            pass
+        with self._audit_lock:
+            conn = self._get_conn()
+            try:
+                if not conn.in_transaction:
+                    conn.execute('BEGIN IMMEDIATE')
+                cursor = conn.cursor()
 
-        cursor.execute('''
-            INSERT INTO audit_log (
-                action, details, username, message, level, category, ip, 
-                timestamp, previous_hash, entry_hash, signature
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            action_str, details_json, user, msg, lvl, cat, ip,
-            timestamp, previous_hash, entry_hash, signature
-        ))
-        conn.commit()
-        return entry_hash
+                # Get previous hash for chain atomically inside IMMEDIATE transaction
+                previous_hash = self._get_last_audit_hash()
+
+                # Compute entry hash
+                entry_hash = self._compute_audit_hash(entry, previous_hash)
+
+                # Sign audit entry for tamper detection
+                signature = None
+                try:
+                    from .utils.hashing import AuditSigner
+                    signer = AuditSigner()
+                    signature = signer.sign(entry_hash)
+                except (ImportError, AttributeError):
+                    pass
+
+                cursor.execute('''
+                    INSERT INTO audit_log (
+                        action, details, username, message, level, category, ip, 
+                        timestamp, previous_hash, entry_hash, signature
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    action_str, details_json, user, msg, lvl, cat, ip,
+                    timestamp, previous_hash, entry_hash, signature
+                ))
+                conn.commit()
+                return entry_hash
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
     
     def get_audit_log(self, limit: int = 100, offset: int = 0) -> List[Dict]:
         """Get audit log entries with pagination."""
-        self._ensure_audit_table()
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
@@ -3793,21 +3805,22 @@ class Database:
         cursor.execute('SELECT * FROM jobs WHERE status = ? ORDER BY created_at DESC', (status,))
         return [dict(row) for row in cursor.fetchall()]
     
-    def update_job_status(self, job_id: int, status: str, message: str = None):
-        """Update job status with timestamps and optional message."""
+    def update_job_status(self, job_id: int, status: str, message: str = None, error: str = None, metadata: Dict = None):
+        """Update job status with timestamps and optional message/error."""
         conn = self._get_conn()
         cursor = conn.cursor()
 
         fields = ['status = ?', 'updated_at = ?']
         values = [status, now_utc_iso()]
 
-        if message:
+        effective_msg = message if message is not None else error
+        if effective_msg:
             fields.append('status_message = ?')
-            values.append(message)
+            values.append(effective_msg)
 
-            if status in ('error', 'failed', 'completed_with_errors'):
-                fields.append('error = ?')
-                values.append(message)
+        if error or (message and status in ('error', 'failed', 'completed_with_errors')):
+            fields.append('error = ?')
+            values.append(error or message)
 
         timestamp_field = None
         if status == 'running':
@@ -4136,13 +4149,19 @@ class Database:
             except (TypeError, ValueError, json.JSONDecodeError):
                 source_config = {}
 
+        smb_path = ''
+        if isinstance(source_config, dict):
+            smb_path = source_config.get('source_path') or ''
+        elif schedule.get('smb_path'):
+            smb_path = schedule.get('smb_path')
+
         cursor.execute('''
             INSERT INTO schedules 
             (name, smb_path, credential_name, cron, tapes, verify, compression, duplicate, enabled, source_config, last_run, created_at, backup_mode, source_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             schedule.get('name'),
-            None,
+            smb_path,
             None,
             schedule.get('cron', ''),
             json.dumps(schedule.get('tapes', [])),
@@ -4446,19 +4465,6 @@ class Database:
                     r['failure_details'] = []
             return r
         return None
-
-    def get_files_by_tape(self, tape_barcode: str) -> List[Dict]:
-        """Get all archived files for a specific tape."""
-        conn = self._get_conn()
-        cursor = conn.cursor()
-        
-        cursor.execute('''
-            SELECT file_path, file_path_on_tape, file_size, checksum
-            FROM archived_files
-            WHERE tape_barcode = ?
-        ''', (tape_barcode,))
-        
-        return [dict(row) for row in cursor.fetchall()]
 
     # =========================================================================
     # User Preferences

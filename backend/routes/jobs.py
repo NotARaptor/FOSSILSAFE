@@ -13,8 +13,8 @@ def get_jobs():
         return error_response("Job service unavailable", status_code=503)
         
     try:
-        limit = min(int(request.args.get('limit', 100)), 500)
-        offset = int(request.args.get('offset', 0))
+        limit = max(1, min(int(request.args.get('limit', 100)), 500))
+        offset = max(0, int(request.args.get('offset', 0)))
         jobs = job_service.get_jobs(limit=limit, offset=offset)
         return success_response(data={'jobs': jobs, 'total': len(jobs)})
     except Exception as e:

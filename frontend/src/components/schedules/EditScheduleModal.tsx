@@ -17,7 +17,7 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
     const [name, setName] = useState('')
     const [jobType, setJobType] = useState('backup')
     const [sources, setSources] = useState<any[]>([])
-    const [selectedSourceId, setSelectedSourceId] = useState<number | null>(null)
+    const [selectedSourceId, setSelectedSourceId] = useState<string>('')
     const [compression, setCompression] = useState('none')
     const [frequency, setFrequency] = useState<Frequency>('daily')
     const [time, setTime] = useState('02:00')
@@ -32,7 +32,7 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
             if (schedule) {
                 setName(schedule.name || '')
                 setJobType(schedule.job_type || 'backup')
-                setSelectedSourceId(schedule.source_id || null)
+                setSelectedSourceId(schedule.source_id ? String(schedule.source_id) : '')
                 setCompression(schedule.compression || 'none')
                 parseCron(schedule.cron)
             }
@@ -188,8 +188,8 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
                         <div className="space-y-2">
                             <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest">Source</label>
                             <select
-                                value={selectedSourceId || ''}
-                                onChange={(e) => setSelectedSourceId(parseInt(e.target.value))}
+                                value={selectedSourceId}
+                                onChange={(e) => setSelectedSourceId(e.target.value)}
                                 className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-sm text-white focus:border-primary/50 outline-none"
                             >
                                 <option value="" disabled>Select a source</option>

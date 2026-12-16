@@ -4,6 +4,7 @@ import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
 import HelpSystem from "@/components/HelpSystem"
 import { useDemoMode } from "@/lib/demoMode"
+import { useAuth } from "@/contexts/AuthContext"
 
 const NavLink = ({ to, icon, label }: { to: string; icon: string; label: string }) => {
     const location = useLocation();
@@ -195,10 +196,12 @@ export default function AppLayout() {
         return () => clearInterval(interval);
     }, [isDemoMode]);
 
-    const handleLogout = () => {
-        localStorage.removeItem('token');
+    const { logout } = useAuth();
+
+    const handleLogout = async () => {
+        await logout();
         localStorage.removeItem('csrfToken');
-        navigate('/login');
+        navigate('/');
     };
 
     return (

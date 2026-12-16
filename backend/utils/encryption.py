@@ -1,4 +1,5 @@
 import os
+import struct
 import hashlib
 import json
 import base64
@@ -13,6 +14,14 @@ TAG_SIZE = 16
 CHUNK_SIZE = 1024 * 1024  # 1MB chunks for better throughput
 MAX_CHUNK_SIZE = CHUNK_SIZE + 1024  # Sanity limit for decryption (DoS protection)
 HEADER_v1 = b'FOSSILSAFE_v1:'
+HEADER_v2 = b'FSLTO02\x00'
+
+
+def is_encrypted_header(raw: bytes) -> bool:
+    """Return True if raw header bytes match any supported FossilSafe encryption header."""
+    if not raw:
+        return False
+    return raw.startswith(HEADER_v2) or raw.startswith(HEADER_v1)
 
 class EncryptionManager:
     """
@@ -85,86 +94,121 @@ class EncryptionManager:
             
     def _encrypt_stream_with_len(self, reader: BinaryIO, writer: BinaryIO, salt: bytes = None) -> None:
         """
-        Robust stream encryption with length framing and embedded salt.
-        Structure: [Header][Salt(16)][ChunkLength][Nonce][Ciphertext]...
+        Robust stream encryption with length framing, embedded salt, and AAD chunk binding.
+        Structure v2: [HEADER_v2(8)][Salt(16)][ChunkLength(4)][Nonce(12)][Ciphertext]...
         """
-        writer.write(HEADER_v1)
-        
+        writer.write(HEADER_v2)
+
         if salt is None:
             salt = b'\x00' * SALT_SIZE
-            
+
         if len(salt) != SALT_SIZE:
-             raise ValueError(f"Salt must be {SALT_SIZE} bytes")
-             
+            raise ValueError(f"Salt must be {SALT_SIZE} bytes")
+
         writer.write(salt)
-        
+
+        chunk_index = 0
+        current = reader.read(CHUNK_SIZE)
         while True:
-            chunk = reader.read(CHUNK_SIZE)
-            if not chunk:
-                break
-                
+            nxt = reader.read(CHUNK_SIZE) if current else b''
+            is_final = 0 if nxt else 1
+            aad = struct.pack('>BQI', 2, chunk_index, is_final)
             nonce = os.urandom(NONCE_SIZE)
-            ciphertext = self.aesgcm.encrypt(nonce, chunk, None) # len = chunk + 16
-            
-            # Format: [Length (4 bytes big endian)][Nonce (12)][Ciphertext (N + 16)]
+            ciphertext = self.aesgcm.encrypt(nonce, current, aad)
+
             length = len(ciphertext)
             writer.write(length.to_bytes(4, byteorder='big'))
             writer.write(nonce)
             writer.write(ciphertext)
+            if is_final:
+                break
+            current = nxt
+            chunk_index += 1
 
     def _decrypt_stream_with_len(self, reader: BinaryIO, writer: BinaryIO) -> Optional[bytes]:
         """
-        Robust stream decryption. Returns the salt read from header.
+        Robust stream decryption supporting v2 (AAD-bound) and legacy v1 headers.
+        Returns the salt read from header.
         """
-        # Read Header
-        header = reader.read(len(HEADER_v1))
-        if header != HEADER_v1:
-             # Safety check: if empty, maybe empty file?
-             if not header:
-                 return None
-             raise ValueError(f"Invalid header. Expected {HEADER_v1}, got {header[:20]}")
-             
-        # Read Salt
+        first = reader.read(len(HEADER_v2))
+        if not first:
+            return None
+        if first == HEADER_v2:
+            version = 2
+        else:
+            rest = reader.read(len(HEADER_v1) - len(HEADER_v2))
+            if first + rest != HEADER_v1:
+                raise ValueError(f"Invalid header. Expected {HEADER_v2} or {HEADER_v1}, got {(first + rest)[:20]}")
+            version = 1
+
         file_salt = reader.read(SALT_SIZE)
-        
-        # We process the rest
-        while True:
-            # Read Length
+        if len(file_salt) < SALT_SIZE:
+            raise ValueError("Truncated stream (salt)")
+
+        if version == 2:
             len_bytes = reader.read(4)
             if not len_bytes:
-                break # EOF
+                raise ValueError("Truncated encrypted stream: missing final chunk")
+            chunk_index = 0
+            while True:
+                if len(len_bytes) < 4:
+                    raise ValueError("Truncated stream (length)")
+                length = int.from_bytes(len_bytes, byteorder='big')
+                if length > MAX_CHUNK_SIZE:
+                    raise ValueError(f"Chunk size {length} exceeds maximum allowed {MAX_CHUNK_SIZE}. Possible corrupted file or attack.")
+                nonce = reader.read(NONCE_SIZE)
+                if len(nonce) < NONCE_SIZE:
+                    raise ValueError("Truncated stream (nonce)")
+                ciphertext = reader.read(length)
+                if len(ciphertext) < length:
+                    raise ValueError("Truncated stream (ciphertext)")
+
+                next_len_bytes = reader.read(4)
+                if 0 < len(next_len_bytes) < 4:
+                    raise ValueError("Truncated stream (trailing length)")
+                is_final = 1 if not next_len_bytes else 0
+                aad = struct.pack('>BQI', 2, chunk_index, is_final)
+                plaintext = self.aesgcm.decrypt(nonce, ciphertext, aad)
+                writer.write(plaintext)
+                if is_final:
+                    break
+                len_bytes = next_len_bytes
+                chunk_index += 1
+            return file_salt
+
+        while True:
+            len_bytes = reader.read(4)
+            if not len_bytes:
+                break
             if len(len_bytes) < 4:
                 raise ValueError("Truncated stream (length)")
-                
+
             length = int.from_bytes(len_bytes, byteorder='big')
-            
-            # DoS Protection: Check if length is reasonable
             if length > MAX_CHUNK_SIZE:
                 raise ValueError(f"Chunk size {length} exceeds maximum allowed {MAX_CHUNK_SIZE}. Possible corrupted file or attack.")
-            
-            # Read Nonce
+
             nonce = reader.read(NONCE_SIZE)
             if len(nonce) < NONCE_SIZE:
-                 raise ValueError("Truncated stream (nonce)")
-                 
-            # Read Ciphertext
+                raise ValueError("Truncated stream (nonce)")
+
             ciphertext = reader.read(length)
             if len(ciphertext) < length:
-                 raise ValueError("Truncated stream (ciphertext)")
-                 
-            # Decrypt
+                raise ValueError("Truncated stream (ciphertext)")
+
             plaintext = self.aesgcm.decrypt(nonce, ciphertext, None)
             writer.write(plaintext)
-            
+
         return file_salt
 
     @staticmethod
     def read_salt(input_path: str) -> bytes:
         """Extract salt from encrypted file header."""
         with open(input_path, 'rb') as f:
-            header = f.read(len(HEADER_v1))
-            if header != HEADER_v1:
-                raise ValueError(f"Invalid header. Expected {HEADER_v1}")
+            first = f.read(len(HEADER_v2))
+            if first != HEADER_v2:
+                rest = f.read(len(HEADER_v1) - len(HEADER_v2))
+                if first + rest != HEADER_v1:
+                    raise ValueError(f"Invalid header. Expected {HEADER_v2} or {HEADER_v1}")
             salt = f.read(SALT_SIZE)
             if len(salt) < SALT_SIZE:
                 raise ValueError("File too short")

@@ -12,6 +12,7 @@ from backend.utils.responses import success_response, error_response
 from backend.utils.validation import validate_tape_identifier
 from backend.utils.datetime import now_utc_iso
 from backend.auth import require_role, require_admin
+from backend.tape_controller import is_cleaning_barcode
 from typing import Any, cast, Dict
 
 tapes_bp = Blueprint('tapes', __name__)
@@ -500,7 +501,11 @@ def export_tape(barcode):
         if not empty_mailslot:
             return error_response("No empty mail slots available", status_code=400)
             
-        source = {'type': source_tape['location_type'], 'value': source_tape.get('slot') or source_tape.get('drive_index')}
+        if source_tape['location_type'] == 'drive':
+            drive_idx = source_tape.get('drive_index')
+            source = {'type': 'drive', 'value': int(drive_idx) if drive_idx is not None else 0}
+        else:
+            source = {'type': source_tape['location_type'], 'value': source_tape.get('slot')}
         destination = {'type': 'mailslot', 'value': empty_mailslot.get('slot')}
         
         job_id = job_service.create_internal_job(f"Export {barcode} to mailslot {empty_mailslot['slot']}", "tape_export", [barcode])
@@ -508,7 +513,10 @@ def export_tape(barcode):
         def _do_export():
             try:
                 job_service.update_job_with_log(job_id, "running", f"Exporting {barcode}")
-                tape_controller.move_tape(source=source, destination=destination)
+                if source['type'] == 'drive':
+                    tape_controller.unload_tape(drive=int(source['value']), dest_slot=int(destination['value']))
+                else:
+                    tape_controller.move_tape(source=source, destination=destination)
                 job_service.update_job_with_log(job_id, "completed", f"Export of {barcode} complete", "success")
             except Exception as e:
                 job_service.update_job_with_log(job_id, "error", f"Export failed: {e}", "error")
@@ -658,7 +666,7 @@ def format_tape(barcode=None):
             tape = db.get_tape(b)
             if tape and tape.get('is_cleaning_tape'):
                 cleaning_tapes.append(b)
-            elif b.startswith('CLN'):
+            elif is_cleaning_barcode(b):
                 cleaning_tapes.append(b)
             
             if db.is_tape_locked(b):
@@ -776,7 +784,7 @@ def wipe_tape(barcode=None):
             tape = db.get_tape(b)
             if tape and tape.get('is_cleaning_tape'):
                 cleaning_tapes.append(b)
-            elif b.startswith('CLN'):
+            elif is_cleaning_barcode(b):
                 cleaning_tapes.append(b)
             
             if db.is_tape_locked(b):
@@ -839,7 +847,7 @@ def wipe_tape(barcode=None):
                                 job_service.db.update_job_info(job_id, {"total_size": 100, "bytes_written": 0})
                                 while is_wiping[0]:
                                     try:
-                                        out = subprocess.check_output(['sudo', '/usr/bin/sg_requests', '--progress', target_sg], stderr=subprocess.STDOUT, text=True)
+                                        out = subprocess.check_output(['sudo', '-n', '/usr/bin/sg_requests', '--progress', target_sg], stderr=subprocess.STDOUT, text=True)
                                         match = re.search(r'Progress indication:\s*([\d\.]+)%', out)
                                         if match:
                                             pct = float(match.group(1))
@@ -956,7 +964,7 @@ def get_tape_manifest(barcode):
             return error_response(error, status_code=400)
         
         # 2. Cleaning check
-        is_cleaning = barcode.startswith('CLN')
+        is_cleaning = is_cleaning_barcode(barcode)
         try:
             t_row = db.get_tape(barcode)
             if t_row and dict(t_row).get('is_cleaning_tape'):

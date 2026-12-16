@@ -1025,7 +1025,14 @@ export default function SettingsPage() {
                                         </div>
                                         <div className="flex justify-between">
                                             <span className="text-[#71717a]">Provider</span>
-                                            <span className="text-white">{ssoIssuer ? new URL(ssoIssuer).hostname : '—'}</span>
+                                            <span className="text-white">{(() => {
+                                                if (!ssoIssuer) return '—';
+                                                try {
+                                                    return new URL(ssoIssuer).hostname || ssoIssuer;
+                                                } catch {
+                                                    return ssoIssuer;
+                                                }
+                                            })()}</span>
                                         </div>
                                     </div>
                                 </div>
@@ -1457,15 +1464,14 @@ export default function SettingsPage() {
                                                 </div>
                                             </div>
                                             <div className="grid grid-cols-2 gap-3">
-                                                <a
-                                                    href={api.getSupportBundleUrl(bundleResult.bundle_path)}
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
+                                                <button
+                                                    type="button"
+                                                    onClick={() => api.downloadBlob(`/api/diagnostics/bundle/download?path=${encodeURIComponent(bundleResult.bundle_path)}`, bundleResult.bundle_path.split('/').pop() || 'support-bundle.tar.gz')}
                                                     className="py-3 bg-white text-black font-bold rounded text-[9px] uppercase tracking-widest flex items-center justify-center gap-2 hover:bg-[#71717a] transition-all"
                                                 >
                                                     <span className="material-symbols-outlined text-sm">download</span>
                                                     Download
-                                                </a>
+                                                </button>
                                                 <button
                                                     onClick={() => setBundleResult(null)}
                                                     className="py-3 bg-[#18181b] border border-[#27272a] text-[#71717a] font-bold rounded text-[9px] uppercase tracking-widest hover:text-white transition-all"

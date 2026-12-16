@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react"
+import React, { useState, useEffect, useRef } from "react"
 import { cn } from "@/lib/utils"
 import { useDemoMode } from "@/lib/demoMode"
 import { api, Job, Tape } from "@/lib/api"
@@ -33,6 +33,10 @@ export default function JobsPage() {
     const [showCreateWizard, setShowCreateWizard] = useState(false);
     const [jobLogs, setJobLogs] = useState<Record<number, string[]>>({});
     const [statusFilter, setStatusFilter] = useState<'all' | 'running' | 'history'>('running');
+    const [currentPage, setCurrentPage] = useState(1);
+    const jobsPerPage = 25;
+    const jobsRef = useRef<ExtendedJob[]>([]);
+    jobsRef.current = jobs;
 
     const [confirmModal, setConfirmModal] = useState<{
         isOpen: boolean;
@@ -110,8 +114,9 @@ export default function JobsPage() {
                     }));
                 });
                 // Refresh logs for jobs that are expanded AND running (live trace)
+                const currentJobs = jobsRef.current;
                 const runningExpanded = res.data.jobs.filter((j: Job) =>
-                    j.status === 'running' && jobs.find(ej => ej.id === j.id)?.expanded
+                    j.status === 'running' && currentJobs.find(ej => ej.id === j.id)?.expanded
                 );
                 for (const j of runningExpanded) {
                     api.getJob(j.id).then(logRes => {
@@ -120,7 +125,7 @@ export default function JobsPage() {
                         }
                     });
                 }
-            } else if (!jobs.length) {
+            } else if (!jobsRef.current.length) {
                 setError('Failed to load jobs');
             }
             setLoading(false);
@@ -260,7 +265,7 @@ export default function JobsPage() {
                     {/* Tabs Row */}
                     <div className="flex items-center border-b border-[#27272a] mb-2 px-1">
                         <button
-                            onClick={() => setStatusFilter('running')}
+                            onClick={() => { setStatusFilter('running'); setCurrentPage(1); }}
                             className={cn(
                                 "px-4 py-3 text-[10px] font-bold uppercase tracking-widest border-b-2 transition-colors",
                                 statusFilter === 'running' ? "text-primary border-primary" : "text-[#71717a] hover:text-white border-transparent"
@@ -269,7 +274,7 @@ export default function JobsPage() {
                             Active <span className="ml-2 px-1.5 py-0.5 rounded bg-primary/20 text-primary text-[8px]">{jobs.filter(j => j.status === 'running').length}</span>
                         </button>
                         <button
-                            onClick={() => setStatusFilter('all')}
+                            onClick={() => { setStatusFilter('all'); setCurrentPage(1); }}
                             className={cn(
                                 "px-4 py-3 text-[10px] font-bold uppercase tracking-widest border-b-2 transition-colors",
                                 statusFilter === 'all' ? "text-primary border-primary" : "text-[#71717a] hover:text-white border-transparent"
@@ -278,7 +283,7 @@ export default function JobsPage() {
                             All Jobs <span className="ml-2 px-1.5 py-0.5 rounded bg-[#18181b] text-[#71717a] text-[8px]">{jobs.length}</span>
                         </button>
                         <button
-                            onClick={() => setStatusFilter('history')}
+                            onClick={() => { setStatusFilter('history'); setCurrentPage(1); }}
                             className={cn(
                                 "px-4 py-3 text-[10px] font-bold uppercase tracking-widest border-b-2 transition-colors",
                                 statusFilter === 'history' ? "text-primary border-primary" : "text-[#71717a] hover:text-white border-transparent"
@@ -302,12 +307,15 @@ export default function JobsPage() {
                                 </tr>
                             </thead>
                             <tbody className="divide-y divide-[#27272a] bg-[#09090b]/40">
-                                {jobs.filter(job => {
-                                    if (statusFilter === 'all') return true;
-                                    if (statusFilter === 'running') return job.status === 'running' || job.status === 'pending';
-                                    if (statusFilter === 'history') return ['completed', 'failed', 'cancelled'].includes(job.status);
-                                    return true;
-                                }).map((job) => (
+                                {(() => {
+                                    const filtered = jobs.filter(job => {
+                                        if (statusFilter === 'all') return true;
+                                        if (statusFilter === 'running') return job.status === 'running' || job.status === 'pending';
+                                        if (statusFilter === 'history') return ['completed', 'failed', 'cancelled'].includes(job.status);
+                                        return true;
+                                    });
+                                    return filtered.slice((currentPage - 1) * jobsPerPage, currentPage * jobsPerPage);
+                                })().map((job) => (
                                     <React.Fragment key={job.id}>
                                         <tr
                                             onClick={() => toggleExpand(job.id)}
@@ -386,7 +394,20 @@ export default function JobsPage() {
                                                                     <span className="text-[9px] text-primary/60 font-mono tracking-widest animate-pulse">STREAMING_REALTIME...</span>
                                                                 </div>
                                                                 <div className="flex items-center gap-4">
-                                                                    <button className="text-[9px] text-[#71717a] hover:text-white flex items-center gap-1.5 transition-colors font-bold uppercase tracking-widest">
+                                                                    <button
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation();
+                                                                            const lines = (jobLogs[job.id] || []).map((log: any) => typeof log === 'string' ? log : `${log.timestamp || ''} [${log.level || 'info'}] ${log.message}`);
+                                                                            const blob = new Blob([lines.join('\n') || `Job ${job.id} (${job.status})`], { type: 'text/plain;charset=utf-8' });
+                                                                            const url = URL.createObjectURL(blob);
+                                                                            const a = document.createElement('a');
+                                                                            a.href = url;
+                                                                            a.download = `job-${job.id}-logs.txt`;
+                                                                            a.click();
+                                                                            setTimeout(() => URL.revokeObjectURL(url), 1000);
+                                                                        }}
+                                                                        className="text-[9px] text-[#71717a] hover:text-white flex items-center gap-1.5 transition-colors font-bold uppercase tracking-widest"
+                                                                    >
                                                                         <span className="material-symbols-outlined text-[14px]">download</span>
                                                                         Exp_Log
                                                                     </button>
@@ -464,7 +485,15 @@ export default function JobsPage() {
                                                             <div className="pb-2 flex flex-col gap-3">
                                                                 {job.job_type !== 'tape_wipe' && job.type !== 'tape_wipe' && job.job_type !== 'tape_format' && job.type !== 'tape_format' && (
                                                                     <>
-                                                                        <button className="flex items-center justify-center gap-2 w-full px-4 py-2.5 rounded bg-[#18181b] border border-[#27272a] text-[#71717a] hover:text-white transition-all text-[9px] font-bold uppercase tracking-widest">
+                                                                        <button
+                                                                            onClick={async (e) => {
+                                                                                e.stopPropagation();
+                                                                                const res = await api.post(`/api/jobs/${job.id}/pause`, {});
+                                                                                if (!res.success) alert(res.error || 'Failed to pause job');
+                                                                            }}
+                                                                            disabled={job.status !== 'running'}
+                                                                            className="flex items-center justify-center gap-2 w-full px-4 py-2.5 rounded bg-[#18181b] border border-[#27272a] text-[#71717a] hover:text-white transition-all text-[9px] font-bold uppercase tracking-widest disabled:opacity-30 disabled:cursor-not-allowed"
+                                                                        >
                                                                             <span className="material-symbols-outlined text-[16px]">pause</span>
                                                                             Pause_Job
                                                                         </button>
@@ -494,13 +523,38 @@ export default function JobsPage() {
                     </div>
 
                     {/* Pagination / Footer */}
-                    <div className="flex items-center justify-between mt-2 text-[10px] text-[#71717a] font-mono uppercase tracking-widest px-1">
-                        <div>Showing 1-{jobs.length} of {jobs.length} entries</div>
-                        <div className="flex gap-2">
-                            <button className="px-3 py-1.5 rounded bg-[#121214] border border-[#27272a] hover:bg-[#18181b] hover:text-white disabled:opacity-30 transition-all font-bold" disabled>Prev</button>
-                            <button className="px-3 py-1.5 rounded bg-[#121214] border border-[#27272a] hover:bg-[#18181b] hover:text-white transition-all font-bold">Next</button>
-                        </div>
-                    </div>
+                    {(() => {
+                        const filteredCount = jobs.filter(job => {
+                            if (statusFilter === 'all') return true;
+                            if (statusFilter === 'running') return job.status === 'running' || job.status === 'pending';
+                            if (statusFilter === 'history') return ['completed', 'failed', 'cancelled'].includes(job.status);
+                            return true;
+                        }).length;
+                        const totalPages = Math.max(1, Math.ceil(filteredCount / jobsPerPage));
+                        const startIdx = filteredCount === 0 ? 0 : (currentPage - 1) * jobsPerPage + 1;
+                        const endIdx = Math.min(currentPage * jobsPerPage, filteredCount);
+                        return (
+                            <div className="flex items-center justify-between mt-2 text-[10px] text-[#71717a] font-mono uppercase tracking-widest px-1">
+                                <div>Showing {startIdx}-{endIdx} of {filteredCount} entries</div>
+                                <div className="flex gap-2">
+                                    <button
+                                        onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                                        disabled={currentPage <= 1}
+                                        className="px-3 py-1.5 rounded bg-[#121214] border border-[#27272a] hover:bg-[#18181b] hover:text-white disabled:opacity-30 transition-all font-bold"
+                                    >
+                                        Prev
+                                    </button>
+                                    <button
+                                        onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                                        disabled={currentPage >= totalPages}
+                                        className="px-3 py-1.5 rounded bg-[#121214] border border-[#27272a] hover:bg-[#18181b] hover:text-white disabled:opacity-30 transition-all font-bold"
+                                    >
+                                        Next
+                                    </button>
+                                </div>
+                            </div>
+                        );
+                    })()}
                 </>
             )}
 

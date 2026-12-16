@@ -47,7 +47,7 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
             // Get CSRF Token
             let csrfToken = '';
             try {
-                const csrfRes = await fetch('/api/csrf-token');
+                const csrfRes = await fetch('/api/csrf-token', { credentials: 'include' });
                 const csrfData = await csrfRes.json();
                 csrfToken = csrfData.csrf_token;
             } catch (e) {
@@ -66,6 +66,7 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
             // 1. Create Session
             const sessionRes = await fetch('/api/uploads/session', {
                 method: 'POST',
+                credentials: 'include',
                 headers: getHeaders('application/json'),
                 body: JSON.stringify({
                     filename: fileObj.file.name,
@@ -97,6 +98,7 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
 
                 const chunkRes = await fetch(`/api/uploads/chunk/${sessionId}`, {
                     method: 'POST',
+                    credentials: 'include',
                     headers: getHeaders(), // No Content-Type for FormData (browser sets it)
                     body: formData
                 });
@@ -111,6 +113,7 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
             // 3. Finalize
             const finalizeRes = await fetch(`/api/uploads/finalize/${sessionId}`, {
                 method: 'POST',
+                credentials: 'include',
                 headers: getHeaders('application/json'),
                 body: JSON.stringify({ expected_checksum: '' })
             });
@@ -132,31 +135,39 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
 
     const startUploads = async (retryFiles?: UploadFile[]) => {
         setUploading(true);
-        const allPaths: string[] = [];
+        const completedPaths: string[] = [];
+        let allSucceeded = true;
 
-        // Determine which files to process from the current `files` closure state.
         const filesToProcess = retryFiles || files;
+
+        if (retryFiles) {
+            for (const f of files) {
+                if (f.status === 'completed' && f.stagingPath) {
+                    completedPaths.push(f.stagingPath);
+                }
+            }
+        }
 
         for (const file of filesToProcess) {
             if (file.status === 'completed') {
-                if (file.stagingPath) allPaths.push(file.stagingPath);
+                if (file.stagingPath) completedPaths.push(file.stagingPath);
                 continue;
             }
 
             if (file.status === 'pending' || file.status === 'error') {
-                await uploadFile(file);
+                const uploadedPath = await uploadFile(file);
+                if (uploadedPath) {
+                    completedPaths.push(uploadedPath);
+                } else {
+                    allSucceeded = false;
+                }
             }
         }
 
         setUploading(false);
-        
-        // Safety: only trigger completion if ALL files in the entire set are now completed.
-        // This ensures the wizard doesn't proceed with a partial or broken set.
-        const allCompleted = files.every(f => f.status === 'completed');
-        const paths = files.map(f => f.stagingPath).filter((p): p is string => !!p);
-        
-        if (allCompleted && paths.length > 0) {
-            onUploadComplete(paths);
+
+        if (allSucceeded && completedPaths.length === files.length && completedPaths.length > 0) {
+            onUploadComplete(completedPaths);
         }
     };
 

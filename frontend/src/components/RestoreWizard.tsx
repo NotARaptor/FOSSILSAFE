@@ -120,21 +120,45 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
         else if (step === 'CONFIRM') setStep('DESTINATION')
     }
 
+    const selectedBytes = selectedFiles.reduce((total, pathKey) => {
+        const match = availableFiles.find((f) => (f.file_path_on_tape || f.file_path || f.name) === pathKey)
+        return total + Number(match?.file_size ?? match?.size ?? 0)
+    }, 0)
+
+    const formatApproxBytes = (bytes: number) => {
+        if (!bytes) return `${selectedFiles.length} selected file(s)`
+        if (bytes >= 1024 ** 4) return `${(bytes / 1024 ** 4).toFixed(2)} TB`
+        if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`
+        if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
+        return `${Math.max(1, Math.round(bytes / 1024))} KB`
+    }
+
     const handleRestore = async () => {
         if (!selectedTape) return
+        if (selectedFiles.length === 0) {
+            setError('Please select at least one file to restore')
+            return
+        }
 
         setIsLoading(true)
         setError('')
 
         try {
-            const res = await api.createJob({
-                type: 'restore',
-                name: `RESTORE_${selectedTape.barcode}_${Date.now()}`,
-                target_tape: selectedTape.barcode,
-                source_path: selectedFiles.join(','), // Simplified file list
-                status: 'pending',
-                progress: 0,
-                created_at: new Date().toISOString()
+            const payloadFiles = selectedFiles.map((pathKey) => {
+                const match = availableFiles.find((f) => (f.file_path_on_tape || f.file_path || f.name) === pathKey)
+                return {
+                    ...(match?.id != null ? { id: match.id } : {}),
+                    file_path: match?.file_path_on_tape || match?.file_path || pathKey,
+                }
+            })
+
+            const res = await api.initiateRestore({
+                files: payloadFiles,
+                destination: destinationPath,
+                tape_barcode: selectedTape.barcode,
+                restoreType: 'file',
+                confirm: true,
+                overwrite: false,
             })
 
             if (res.success) {
@@ -144,7 +168,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                 setError(res.error || 'Failed to start restore job')
             }
         } catch (err) {
-            setError('An error occurred during job creation')
+            setError('An error occurred during restore initiation')
         } finally {
             setIsLoading(false)
         }
@@ -400,7 +424,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                                 <div className="p-4 rounded bg-primary/5 border border-primary/20 flex gap-4 items-start">
                                     <Info className="text-primary size-3.5 mt-0.5" />
                                     <p className="text-[10px] text-[#71717a] leading-relaxed">
-                                        Data will be restored with original permissions. Ensure the target filesystem has sufficient capacity for approx. <span className="text-white">4.2 TB</span>.
+                                        Data will be restored with original permissions. Ensure the target filesystem has sufficient capacity for approx. <span className="text-white">{formatApproxBytes(selectedBytes)}</span>.
                                     </p>
                                 </div>
                             </div>

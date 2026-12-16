@@ -25,7 +25,7 @@ from backend.sources.rclone_source import RcloneSource
 from backend.tape_controller import TapeLibraryController as TapeController
 from backend.streaming_pipeline import is_streaming_enabled
 from backend.config_store import get_data_dir
-from backend.utils.encryption import EncryptionManager
+from backend.utils.encryption import EncryptionManager, HEADER_v1, HEADER_v2, is_encrypted_header
 from dataclasses import dataclass, field
 from enum import Enum
 import logging
@@ -184,7 +184,7 @@ class BackupEngine:
     Handles backup and restore operations to/from LTO tape.
     """
     
-    def __init__(self, db, tape_controller, smb_client=None, socketio=None, source_manager=None, library_manager=None, webhook_service=None, spanning_manager=None):
+    def __init__(self, db, tape_controller, smb_client=None, socketio=None, source_manager=None, library_manager=None, webhook_service=None, spanning_manager=None, duplication_engine=None):
         """Initialize backup engine."""
         self.db = db
         self.tape_controller = tape_controller
@@ -194,6 +194,7 @@ class BackupEngine:
         self.source_manager = source_manager
         self.webhook_service = webhook_service
         self.spanning_manager = spanning_manager
+        self.duplication_engine = duplication_engine
         self.stop_requested = False
         self.pause_requested = False
         
@@ -1032,6 +1033,8 @@ class BackupEngine:
         except Exception:
             required_tapes = []
 
+        drive_lock = None
+        drive_lock_acquired = False
         try:
             if drive == -1:
                 # Auto-Queue Mode: Poll for ANY available drive
@@ -1057,10 +1060,13 @@ class BackupEngine:
                         lock = self.drive_locks.get(candidate)
                         if lock and lock.acquire(blocking=False):
                             selected_drive = candidate
+                            drive_lock = lock
+                            drive_lock_acquired = True
                             logger.info(f"Tape-Aware Job {job_id}: Selected optimal drive {selected_drive} (matching media mounted)")
                             break
                     
-                    if selected_drive: break
+                    if selected_drive is not None:
+                        break
 
                     # Progress feedback
                     if iteration % 5 == 0:
@@ -1076,9 +1082,12 @@ class BackupEngine:
                         lock = self.drive_locks.get(candidate)
                         if lock and lock.acquire(blocking=False):
                             selected_drive = candidate
+                            drive_lock = lock
+                            drive_lock_acquired = True
                             break
                     
-                    if selected_drive: break
+                    if selected_drive is not None:
+                        break
 
                     # Wait in short intervals before retrying while staying responsive to cancel
                     for _ in range(50):
@@ -1093,11 +1102,13 @@ class BackupEngine:
                 drive = selected_drive
                 # Update job definition in memory and DB so _execute_backup knows the drive
                 job['drive'] = drive 
-                self.db.update_job_drive(job_id, drive) 
+                self.db.update_job_info(job_id, {'drive': drive})
             else:
                 # Specific Drive Mode
                 drive_lock = self.drive_locks[drive]
-                if not drive_lock.acquire(blocking=False):
+                if drive_lock.acquire(blocking=False):
+                    drive_lock_acquired = True
+                else:
                     self.db.update_job_status(job_id, 'waiting_for_drive')
                     self._emit_job_update(job_id, 'waiting_for_drive', f'Waiting for drive {drive}')
                     while not drive_lock.acquire(timeout=5):
@@ -1105,6 +1116,7 @@ class BackupEngine:
                             self.db.update_job_status(job_id, 'cancelled')
                             self._emit_job_update(job_id, 'cancelled')
                             return
+                    drive_lock_acquired = True
 
             self.db.update_job_status(job_id, 'running')
             self._emit_job_update(job_id, 'started')
@@ -1126,7 +1138,7 @@ class BackupEngine:
             if self.spanning_manager and len(required_tapes) > 1:
                 logger.info(f"Initializing spanning session for job {job_id} with {len(required_tapes)} tapes")
                 initial_tape = required_tapes[0]
-                self.spanning_manager.create_session(job_id, initial_tape)
+                self.spanning_manager.create_session(job_id, initial_tape, drive=drive)
 
             # Run the backup
             self._execute_backup(job_id, job, encryption_password=encryption_password)
@@ -1141,12 +1153,6 @@ class BackupEngine:
                     self.db.add_job_log(job_id, 'warning', f"Post-hook {post_hook} failed: {hook_res.get('stderr')}")
                 else:
                     self.db.add_job_log(job_id, 'info', f"Post-hook {post_hook} completed successfully")
-
-            # Execute archival policy if enabled (delete source files after verified backup)
-            try:
-                self.execute_archival_policy(job_id)
-            except Exception as e:
-                logger.warning(f"Archival policy execution failed for job {job_id}: {e}")
             
         except Exception as e:
             logger.exception(f"Backup job {job_id} failed with exception")
@@ -1163,16 +1169,21 @@ class BackupEngine:
                 self.job_locks.pop(job_id, None)
                 self.pause_flags.pop(job_id, None)
                 self.cancel_flags.pop(job_id, None)
-            drive_lock = self.drive_locks.get(drive)
-            if drive_lock and drive_lock.locked():
+            if drive_lock_acquired and drive_lock is not None:
                 drive_lock.release()
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
     
     def _backup_with_tar(self, job_id: int, source_path: str, tapes: List[str],
                         credential: Optional[Dict], drive: int, file_list: List[Dict],
                         compression: str, encryption: str, encryption_password: Optional[str],
                         backup_set_id: Optional[str] = None) -> bool:
         """Perform a multi-tape backup using tar and TapeSpanningManager"""
+        if encryption == 'software':
+            raise ValueError("Software encryption is not supported with TAR multi-tape spanning")
+
         temp_list = None
+        tar_log_path = None
         try:
             # 1. Prepare file list for tar
             with tempfile.NamedTemporaryFile(mode='w', suffix='.list', delete=False) as f:
@@ -1183,13 +1194,19 @@ class BackupEngine:
             
             # 2. Resolve drive device for tar
             device = "/dev/nst0" # Fallback
-            if hasattr(self.tape_controller, 'get_drive_device'):
+            if hasattr(self.tape_controller, '_get_device'):
+                device = self.tape_controller._get_device(drive)
+            elif hasattr(self.tape_controller, 'get_drive_device'):
                 device = self.tape_controller.get_drive_device(drive)
             
             # 3. Build tar command
             extra_args = []
-            if compression == 'zstd': extra_args.append('-I zstd')
-            elif compression == 'gzip': extra_args.append('-z')
+            if compression == 'zstd':
+                extra_args.extend(['-I', 'zstd'])
+            elif compression == 'lz4':
+                extra_args.extend(['-I', 'lz4'])
+            elif compression == 'gzip':
+                extra_args.append('-z')
             
             cmd = self.spanning_manager.build_tar_command(
                 job_id, device, temp_list, extra_args
@@ -1197,20 +1214,26 @@ class BackupEngine:
             
             self.db.add_job_log(job_id, "info", f"Executing tar spanning command: {' '.join(cmd)}")
             
-            # 4. Execute tar
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                cwd=source_path
-            )
+            # 4. Execute tar with file-backed output to avoid undrained PIPE deadlocks
+            with tempfile.NamedTemporaryFile(mode='w+', prefix=f'fossilsafe_tar_{job_id}_', suffix='.log', delete=False) as log_f:
+                tar_log_path = log_f.name
+                process = subprocess.Popen(
+                    cmd,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    cwd=source_path
+                )
             
             # Monitor progress
             while process.poll() is None:
                 # Check for cancellation
                 if self.cancel_flags.get(job_id) and self.cancel_flags[job_id].is_set():
                     process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
                     self.spanning_manager.fail_session(job_id, "Cancelled by user")
                     return False
                 
@@ -1230,7 +1253,13 @@ class BackupEngine:
                 time.sleep(1)
             
             if process.returncode != 0:
-                stdout, stderr = process.communicate()
+                stderr = ""
+                if tar_log_path and os.path.exists(tar_log_path):
+                    try:
+                        with open(tar_log_path, 'r', errors='replace') as lf:
+                            stderr = lf.read()[-4000:]
+                    except Exception:
+                        pass
                 error_msg = f"tar failed with code {process.returncode}: {stderr}"
                 self.db.add_job_log(job_id, "error", error_msg)
                 self.spanning_manager.fail_session(job_id, error_msg)
@@ -1275,6 +1304,9 @@ class BackupEngine:
         finally:
             if temp_list and os.path.exists(temp_list):
                 try: os.remove(temp_list)
+                except: pass
+            if tar_log_path and os.path.exists(tar_log_path):
+                try: os.remove(tar_log_path)
                 except: pass
 
     def _execute_backup(self, job_id: int, job: dict, resume_state: Optional[dict] = None, encryption_password: Optional[str] = None):
@@ -1784,7 +1816,12 @@ class BackupEngine:
                             break
 
                         while self.pause_flags[job_id].is_set():
+                            if self.cancel_flags[job_id].is_set():
+                                break
                             time.sleep(1)
+
+                        if self.cancel_flags[job_id].is_set():
+                            break
 
                         # Backup the file
                         progress.current_file = file_path
@@ -1813,6 +1850,7 @@ class BackupEngine:
                                     tape_position=tape_position,
                                     backup_set_id=backup_set_id,
                                     file_mtime=file_info.get('mtime'),
+                                    is_encrypted=(encryption == 'software'),
                                 )
 
                                 succeeded_paths.add(file_path)
@@ -1917,6 +1955,17 @@ class BackupEngine:
                             succeeded_paths.difference_update(failed_set)
                             progress.errors.extend(verify_failed)
                             failed_files.extend(verify_failed)
+                            for failed_item in verify_failed:
+                                tape_rel = failed_item.get('file_path_on_tape') or failed_item.get('path')
+                                if tape_rel:
+                                    try:
+                                        self.db.execute(
+                                            "DELETE FROM archived_files WHERE job_id = ? AND tape_barcode = ? AND file_path_on_tape = ?",
+                                            (job_id, tape_barcode, tape_rel),
+                                        )
+                                    except Exception as del_err:
+                                        logger.warning(f"Failed to purge unverified archived_files row for {tape_rel}: {del_err}")
+                            self.db.commit()
 
                     # Write per-job catalog to tape BEFORE unmounting
                     if mount_point and tape_written_files:
@@ -2368,6 +2417,8 @@ class BackupEngine:
                 self.job_locks.pop(restore_id, None)
                 self.pause_flags.pop(restore_id, None)
                 self.cancel_flags.pop(restore_id, None)
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
     
     def _execute_restore(self, restore_id: int, job: dict, encryption_password: Optional[str] = None):
         """Execute restore operation"""
@@ -2467,8 +2518,6 @@ class BackupEngine:
                         'file': file_path,
                         'error': str(e)
                     })
-                
-                self._update_progress(restore_id, force=True)
             
             # Unload tape
             try:
@@ -2481,9 +2530,13 @@ class BackupEngine:
         if self.cancel_flags[restore_id].is_set():
             self.db.update_restore_status(restore_id, 'cancelled')
         elif progress.errors:
-            self.db.update_restore_status(restore_id, 'completed')
+            self.db.update_restore_status(
+                restore_id,
+                'failed',
+                error=f"Restore failed for {len(progress.errors)} file(s)"
+            )
             self.db.log_entry('warning', 'restore', 
-                f"Restore {restore_id} completed with {len(progress.errors)} errors")
+                f"Restore {restore_id} failed with {len(progress.errors)} errors")
         else:
             self.db.update_restore_status(restore_id, 'completed')
             self.db.log_entry('success', 'restore', 
@@ -2528,8 +2581,8 @@ class BackupEngine:
             final_file = staged_file
             try:
                 with open(staged_file, 'rb') as f:
-                    header = f.read(len(HEADER_v1))
-                    if header == HEADER_v1:
+                    header = f.read(max(len(HEADER_v1), len(HEADER_v2)))
+                    if is_encrypted_header(header):
                         if not encryption_password:
                             return False, "File is encrypted but no passphrase provided"
                         
@@ -2620,9 +2673,12 @@ class BackupEngine:
                 'status': JobStatus.RUNNING
             }
 
+        drive_lock = self.drive_locks[drive]
+        drive_lock_acquired = False
         try:
-            drive_lock = self.drive_locks[drive]
-            if not drive_lock.acquire(blocking=False):
+            if drive_lock.acquire(blocking=False):
+                drive_lock_acquired = True
+            else:
                 self.db.update_job_status(job_id, 'waiting_for_drive')
                 self._emit_job_update(
                     job_id,
@@ -2634,6 +2690,7 @@ class BackupEngine:
                         self.db.update_job_status(job_id, 'cancelled')
                         self._emit_job_update(job_id, 'cancelled')
                         return
+                drive_lock_acquired = True
 
             self.db.update_job_status(job_id, 'running')
             self._emit_job_update(job_id, 'resuming', 'Resuming from checkpoint')
@@ -2652,9 +2709,10 @@ class BackupEngine:
                 self.job_locks.pop(job_id, None)
                 self.pause_flags.pop(job_id, None)
                 self.cancel_flags.pop(job_id, None)
-            drive_lock = self.drive_locks.get(drive)
-            if drive_lock and drive_lock.locked():
+            if drive_lock_acquired:
                 drive_lock.release()
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
     
     def get_job_progress(self, job_id: int) -> Optional[dict]:
         """Get current progress of a job"""

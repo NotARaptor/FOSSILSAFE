@@ -253,8 +253,19 @@ class TapeCommandRunner:
                 }
                 self.history.add(entry)
                 self._emit_log(entry)
-                last_result = CommandResult(**entry)
-                if not self._is_retryable(allow_retry, error_type, retryable_errors):
+                last_result = CommandResult(
+                    command=command,
+                    stdout=chaos_result.stdout,
+                    stderr=chaos_result.stderr,
+                    returncode=chaos_result.returncode,
+                    duration=chaos_result.duration,
+                    timed_out=chaos_result.timed_out,
+                    error_type=error_type,
+                    error_message=error_message,
+                )
+                if not allow_retry or error_type not in retryable_errors:
+                    return last_result
+                if chaos_result.timed_out and key in ("mtx_load", "mtx_unload", "mtx_transfer"):
                     return last_result
                 continue
 
@@ -331,6 +342,8 @@ class TapeCommandRunner:
             if success:
                 return last_result
             if not allow_retry or error_type not in retryable_errors:
+                return last_result
+            if timed_out and key in ("mtx_load", "mtx_unload", "mtx_transfer"):
                 return last_result
 
             backoff = min(2 ** attempt, 8)

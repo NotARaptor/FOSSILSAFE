@@ -24,50 +24,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const [token, setToken] = useState<string | null>(() => localStorage.getItem('token'))
     const [isLoading, setIsLoading] = useState(true)
 
-    const login = (newToken: string, newUser: User) => {
-        localStorage.setItem('token', newToken)
-        setToken(newToken)
-        setUser(newUser)
-    }
-
-    const logout = async () => {
-        try {
-            if (token) {
-                let csrfToken: string | null = null
-                try {
-                    const csrfRes = await fetch('/api/csrf-token', { credentials: 'include' })
-                    const csrfData = await csrfRes.json()
-                    csrfToken = csrfData.csrf_token || csrfData.data?.csrf_token || null
-                } catch {
-                    // Proceed with logout request even if CSRF endpoint is unreachable
-                }
-                await fetch('/api/auth/logout', {
-                    method: 'POST',
-                    credentials: 'include',
-                    headers: {
-                        'Authorization': `Bearer ${token}`,
-                        ...(csrfToken ? { 'X-CSRFToken': csrfToken } : {})
-                    }
-                })
-            }
-        } catch {
-            // Ignore errors on logout
-        }
-        localStorage.removeItem('token')
-        setToken(null)
-        setUser(null)
-    }
-
     const checkAuth = async (): Promise<boolean> => {
-        const storedToken = localStorage.getItem('token')
+        let storedToken = localStorage.getItem('token')
         if (!storedToken) {
-            setIsLoading(false)
-            return false
+            const cookieMatch = document.cookie.match(/(?:^|;\s*)sso_token=([^;]+)/)
+            if (cookieMatch?.[1]) {
+                storedToken = decodeURIComponent(cookieMatch[1])
+                localStorage.setItem('token', storedToken)
+                document.cookie = 'sso_token=; Max-Age=0; path=/; SameSite=Lax'
+            }
         }
 
         try {
             const res = await fetch('/api/auth/me', {
-                headers: { 'Authorization': `Bearer ${storedToken}` }
+                credentials: 'include',
+                headers: storedToken ? { 'Authorization': `Bearer ${storedToken}` } : {}
             })
 
             if (!res.ok) {
@@ -83,7 +54,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             const data = await res.json()
             if (data.success && data.data) {
                 setUser(data.data)
-                setToken(storedToken)
+                if (storedToken) {
+                    setToken(storedToken)
+                }
                 setIsLoading(false)
                 return true
             }
@@ -95,15 +68,58 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return false
     }
 
+    const login = (newToken: string, newUser: User) => {
+        localStorage.setItem('token', newToken)
+        setToken(newToken)
+        setUser(newUser)
+        if (!newUser.id) {
+            void checkAuth()
+        }
+    }
+
+    const logout = async () => {
+        try {
+            const activeToken = token || localStorage.getItem('token')
+            let csrfToken: string | null = null
+            try {
+                const csrfRes = await fetch('/api/csrf-token', { credentials: 'include' })
+                const csrfData = await csrfRes.json()
+                csrfToken = csrfData.csrf_token || csrfData.data?.csrf_token || null
+            } catch {
+                // Proceed with logout request even if CSRF endpoint is unreachable
+            }
+            await fetch('/api/auth/logout', {
+                method: 'POST',
+                credentials: 'include',
+                headers: {
+                    ...(activeToken ? { 'Authorization': `Bearer ${activeToken}` } : {}),
+                    ...(csrfToken ? { 'X-CSRFToken': csrfToken } : {})
+                }
+            })
+        } catch {
+            // Ignore errors on logout
+        }
+        localStorage.removeItem('token')
+        setToken(null)
+        setUser(null)
+    }
+
     useEffect(() => {
         checkAuth()
+        const onUnauthorized = () => {
+            localStorage.removeItem('token')
+            setToken(null)
+            setUser(null)
+        }
+        window.addEventListener('fossilsafe:unauthorized', onUnauthorized)
+        return () => window.removeEventListener('fossilsafe:unauthorized', onUnauthorized)
     }, [])
 
     return (
         <AuthContext.Provider value={{
             user,
             token,
-            isAuthenticated: !!user && !!token,
+            isAuthenticated: !!user,
             isLoading,
             login,
             logout,

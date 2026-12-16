@@ -28,51 +28,43 @@ export default function EmergencyDumpModal({ isOpen, onClose, tapes }: Emergency
         }
     }, [isOpen])
 
-    const handleDump = async () => {
-        if (!selectedBarcode || !destinationPath) return; // Changed 'barcode' to 'selectedBarcode' to match component state
-
-        setLoading(true);
-        try {
-            const res = await api.startEmergencyDump(selectedBarcode, destinationPath); // Changed 'barcode' to 'selectedBarcode'
-            if (res.success) {
-                onClose();
-                // Optionally show global toast or notification
-            } else {
-                setError(res.error || 'Failed to start dump');
-            }
-        } catch (err: any) {
-            setError(err.message || 'An error occurred');
-        } finally {
-            setLoading(false);
-        }
+    const handleDump = () => {
+        if (!selectedBarcode || !destinationPath) return;
+        setError(null);
+        setStep('confirm');
     };
 
     const handleStartDump = async () => {
+        setLoading(true)
         setStep('progress')
         setLogs(prev => [...prev, `[INIT] Starting emergency dump for tape ${selectedBarcode}...`])
 
         if (isDemoMode) {
-            // Simulation
-            const steps = [
-                "Mounting tape drive...",
-                "Rewinding tape...",
-                "Bypassing LTFS catalog...",
-                "Block read started (raw mode)...",
-                "Extracting file: /contracts/2023/may_final.pdf",
-                "Extracting file: /videos/render_v2.mov",
-                "Extracting file: /db_dumps/april.sql",
-                "Verifying block checksums...",
-                "Dump complete."
-            ]
+            try {
+                // Simulation
+                const steps = [
+                    "Mounting tape drive...",
+                    "Rewinding tape...",
+                    "Bypassing LTFS catalog...",
+                    "Block read started (raw mode)...",
+                    "Extracting file: /contracts/2023/may_final.pdf",
+                    "Extracting file: /videos/render_v2.mov",
+                    "Extracting file: /db_dumps/april.sql",
+                    "Verifying block checksums...",
+                    "Dump complete."
+                ]
 
-            for (let i = 0; i < steps.length; i++) {
-                await new Promise(r => setTimeout(r, 800))
-                setLogs(prev => [...prev, `[INFO] ${steps[i]}`])
-                setProgress(((i + 1) / steps.length) * 100)
+                for (let i = 0; i < steps.length; i++) {
+                    await new Promise(r => setTimeout(r, 800))
+                    setLogs(prev => [...prev, `[INFO] ${steps[i]}`])
+                    setProgress(((i + 1) / steps.length) * 100)
+                }
+
+                await new Promise(r => setTimeout(r, 500))
+                setStep('complete')
+            } finally {
+                setLoading(false)
             }
-
-            await new Promise(r => setTimeout(r, 500))
-            setStep('complete')
         } else {
             // Real API Call
             try {
@@ -87,6 +79,8 @@ export default function EmergencyDumpModal({ isOpen, onClose, tapes }: Emergency
             } catch (e) {
                 setLogs(prev => [...prev, `[ERROR] Failed to start dump: ${e instanceof Error ? e.message : String(e)}`])
                 // Stay on progress step but show error
+            } finally {
+                setLoading(false)
             }
         }
     }
@@ -125,8 +119,10 @@ export default function EmergencyDumpModal({ isOpen, onClose, tapes }: Emergency
                                     <option value="">-- Select Tape --</option>
                                     {tapes.length > 0 ? tapes.map(t => (
                                         <option key={t.barcode} value={t.barcode}>{t.barcode} ({t.status})</option>
-                                    )) : (
+                                    )) : isDemoMode ? (
                                         <option value="DEMO-TAPE-01">DEMO-TAPE-01 (Offline)</option>
+                                    ) : (
+                                        <option value="" disabled>No tapes available</option>
                                     )}
                                 </select>
                             </div>

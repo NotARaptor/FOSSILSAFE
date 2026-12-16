@@ -17,7 +17,7 @@ export default function RecoveryPage() {
     const [showSystemRestoreModal, setShowSystemRestoreModal] = useState(false)
     const [showTapeLoadModal, setShowTapeLoadModal] = useState(false)
     const [restoring, setRestoring] = useState(false)
-    const selectedBarcode = 'LTO-8-0042' // Local constant for demo/initial
+    const selectedBarcode = tapes.find(t => t.status === 'available' || t.status === 'full')?.barcode || tapes[0]?.barcode || ''
 
     useEffect(() => {
         const fetchTapes = async () => {
@@ -55,17 +55,18 @@ export default function RecoveryPage() {
         try {
             const res = await api.initiateRestore({
                 files: [], // All files implicit for system restore
-                destination: '/',
-                restoreType: 'system'
+                destination: '/var/lib/fossilsafe/restore',
+                restoreType: 'system',
+                confirm: true
             });
 
             if (res.success) {
                 setShowTapeLoadModal(true);
             } else {
-                console.error(res.error || 'System restore failed to initiate');
+                setError(res.error || 'System restore failed to initiate');
             }
         } catch (err) {
-            console.error('API Error:', err);
+            setError(err instanceof Error ? err.message : 'Failed to initiate system restore');
         } finally {
             setRestoring(false);
         }
@@ -207,7 +208,7 @@ export default function RecoveryPage() {
                             <div className="space-y-4">
                                 <h3 className="text-xl font-bold text-white uppercase tracking-widest antialiased">System Restore</h3>
                                 <div className="p-4 bg-destructive/5 border border-destructive/20 rounded text-left">
-                                    <p className="text-[11px] text-[#a1a1aa] font-medium leading-relaxed">
+                                    <div className="text-[11px] text-[#a1a1aa] font-medium leading-relaxed">
                                         This process will roll back the entire FossilSafe environment to a known good state from tape.
                                         <br /><br />
                                         <strong className="text-white uppercase tracking-wider">What happens:</strong>
@@ -217,7 +218,7 @@ export default function RecoveryPage() {
                                             <li>User accounts and 2FA are reset</li>
                                             <li>All current jobs will be aborted</li>
                                         </ul>
-                                    </p>
+                                    </div>
                                 </div>
                                 <p className="text-[10px] text-destructive font-bold uppercase tracking-widest">This operation is irreversible</p>
                             </div>

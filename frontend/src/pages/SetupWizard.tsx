@@ -170,7 +170,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     const checkTapeStep = async () => {
         setIsLoading(true)
         try {
-            const res = await (api as any).request('GET', '/api/setup/tape-status')
+            const res = await api.get<{ has_library: boolean; count: number; already_initialized: boolean; initialized_count: number }>('/api/setup/tape-status')
             if (res.success && res.data?.has_library) {
                 setTapeStatus(res.data)
                 setStep('tape-init')
@@ -186,9 +186,14 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     }
 
     const handleStartTapeInit = async () => {
+        const count = tapeStatus?.count || 0
+        if (!window.confirm(`Initialize all ${count} discovered tape(s)? All existing data on those tapes will be permanently erased.`)) {
+            return
+        }
         setError('')
+        setIsLoading(true)
         try {
-            const res = await (api as any).request('POST', '/api/setup/tape-init')
+            const res = await api.post('/api/setup/tape-init', {})
             if (res.success) {
                 pollTapeInit()
             } else {
@@ -196,13 +201,15 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             }
         } catch (e: any) {
             setError(e.message || "Failed to start tape initialization")
+        } finally {
+            setIsLoading(false)
         }
     }
 
     const pollTapeInit = async () => {
         const interval = setInterval(async () => {
             try {
-                const res = await (api as any).request('GET', '/api/setup/tape-init/status')
+                const res = await api.get<{ running: boolean; current: number; total: number; last_barcode: string | null; error: string | null; complete: boolean }>('/api/setup/tape-init/status')
                 if (res.success && res.data) {
                     setInitProgress(res.data)
                     if (res.data.complete) {

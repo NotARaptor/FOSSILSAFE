@@ -98,6 +98,9 @@ class VerificationService:
             logger.error(f"Verification job failed: {e}")
             self.db.update_job_status(job_id, 'failed', error=str(e))
             self._emit_progress(job_id, f"Failed: {e}", 0)
+        finally:
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
 
     def _verify_single_tape(self, job_id: int, barcode: str) -> Dict:
         """
@@ -113,90 +116,88 @@ class VerificationService:
         }
         
         start_time = time.time()
-        
-        try:
-            controller = self.tape_controller
-            if self.library_manager:
-                found = self.library_manager.find_controller_for_tape(barcode)
-                if found: controller = found
+        from backend.drive_reservations import drive_reservations
+        owner_id = f"verify:{job_id}:{barcode}"
+        acquired, busy_reason = drive_reservations.acquire(0, "verify", owner_id, detail=barcode)
+        if not acquired:
+            raise RuntimeError(busy_reason or f"Drive 0 is busy: {barcode}")
 
+        controller = self.tape_controller
+        if self.library_manager:
+            found = self.library_manager.find_controller_for_tape(barcode)
+            if found:
+                controller = found
+
+        loaded = False
+        mount_point = None
+        try:
             controller.load_tape(barcode)
+            loaded = True
             mount_point = controller.mount_ltfs(barcode)
-            
-            # Get expected files from DB to compare against?
-            # Or just walk the tape and check consistency?
-            # Walking the tape ensures we check what's actually there.
-            # We can cross-reference with DB to see if checksums match.
-            
-            # Map valid files on tape to their DB records
-            # Getting all files for a tape might be huge.
-            # Strategy: Walk tape, query DB for each file (slow?) OR load all files for tape into memory map.
-            
+
             db_files = self.db.get_files_by_tape(barcode)
-            # Create a lookup map: normalized_rel_path -> record
-            # archived_files stores 'file_path_on_tape' OR 'file_path'.
-            # Usually 'file_path' is source path. 'file_path_on_tape' is relative to tape root?
-            # If 'file_path_on_tape' is not set, we assume 'file_path' (but that's source path).
-            
-            # Let's rely on filenames + sizes first, or just verify readability if we don't have checksums.
-            # But we DO have checksums in DB.
-            
-            # Optimized lookup: 
-            # We will walk the tape. For each file, we calculate checksum.
-            # We then look for a matching record in db_files list.
-            
-            # Path matching can be tricky.
-            # Let's clean up db_files list into a dictionary by file_name as a heuristic, or walk logic.
-            
-            for root, dirs, files in os.walk(mount_point):
-                for file in files:
-                    full_path = os.path.join(root, file)
+            expected_map: Dict[str, Dict] = {}
+            for rec in db_files:
+                key = (rec.get('file_path_on_tape') or rec.get('file_path') or '').replace(os.sep, '/').lstrip('/')
+                if key:
+                    expected_map[key] = rec
+
+            walk_succeeded = False
+            for root, _dirs, files in os.walk(mount_point):
+                for file_name in files:
+                    full_path = os.path.join(root, file_name)
                     rel_path = os.path.relpath(full_path, mount_point)
-                    
+                    norm_rel = rel_path.replace(os.sep, '/').lstrip('/')
+
                     try:
-                        # calculate checksum
-                        # Using chunked calculator
                         size = os.path.getsize(full_path)
                         checksum = self.calculate_checksum(full_path)
-                        
+
                         report['files_checked'] += 1
                         report['bytes_checked'] += size
-                        
-                        # Find matching DB record
-                        # This iteration is O(N*M) which is bad.
-                        # Should optimize, but for now simple search.
-                        match = None
-                        for rec in db_files:
-                            # Try to match by checksum/size first (strongest)
-                            if rec['checksum'] == checksum and rec['file_size'] == size:
-                                match = rec
-                                break
-                            # Or path?
-                        
-                        # If we found a match, great. If not, is it corruption or just an untracked file?
-                        # If we find a record with SAME path but DIFFERENT checksum, that's corruption.
-                        
-                        # Better approach:
-                        # 1. Build a map of expected files from DB: { rel_path_on_tape: checksum }
-                        # 2. As we walk, check against map.
-                        
-                        # NOTE: Database `file_path` is usually absolute source path.
-                        # `file_path_on_tape` is often the source path structure preserved.
-                        
+
+                        expected = expected_map.pop(norm_rel, None)
+                        if expected is not None:
+                            expected_checksum = expected.get('checksum')
+                            if expected_checksum and checksum != expected_checksum:
+                                report['files_failed'] += 1
+                                report['failure_details'].append({
+                                    'file': rel_path,
+                                    'error': f"Checksum mismatch: expected {expected_checksum}, got {checksum}"
+                                })
                     except Exception as e:
                         report['files_failed'] += 1
                         report['failure_details'].append({
                             'file': rel_path,
                             'error': str(e)
                         })
+            walk_succeeded = True
 
-            controller.unmount_ltfs(mount_point)
-            controller.unload_tape()
-            
+            if walk_succeeded:
+                for missing_rel, _rec in expected_map.items():
+                    report['files_failed'] += 1
+                    report['failure_details'].append({
+                        'file': missing_rel,
+                        'error': 'Expected file missing from tape'
+                    })
+
         except Exception as e:
             logger.error(f"Error verifying tape {barcode}: {e}")
+            report['files_failed'] += 1
             report['failure_details'].append({'error': f"Tape operation failed: {str(e)}"})
-        
+        finally:
+            if mount_point:
+                try:
+                    controller.unmount_ltfs(mount_point)
+                except Exception as unmount_err:
+                    logger.warning(f"Failed to unmount {barcode} after verify: {unmount_err}")
+            if loaded:
+                try:
+                    controller.unload_tape()
+                except Exception as unload_err:
+                    logger.warning(f"Failed to unload {barcode} after verify: {unload_err}")
+            drive_reservations.release(0, owner_id)
+
         report['duration_seconds'] = int(time.time() - start_time)
         return report
 

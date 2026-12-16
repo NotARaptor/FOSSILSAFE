@@ -85,6 +85,14 @@ def parse_mt_medium_present(output: str) -> bool:
     return bool(re.search(r'\bONLINE\b', output))
 
 
+def is_cleaning_barcode(barcode: Optional[str]) -> bool:
+    """Return True when a tape barcode matches standard LTO cleaning media patterns."""
+    normalized = str(barcode or '').strip().upper()
+    if not normalized:
+        return False
+    return normalized.startswith('CLN') or normalized.endswith('CU')
+
+
 class TapeLibraryController:
     """Controller for LTO tape library operations (LTO-5 through LTO-9)"""
     
@@ -124,6 +132,10 @@ class TapeLibraryController:
         
         self.device = self.drive_devices.get(0, device)
         self.changer = changer
+        self._explicit_device = isinstance(device, (dict, list, tuple)) or (
+            device is not None and device != '/dev/nst0'
+        )
+        self._explicit_changer = changer is None or changer != '/dev/sg1'
         self.drive_sg = None
         self.drive_number = 0  # Default drive
         self.mounted_tape = None
@@ -257,30 +269,31 @@ class TapeLibraryController:
             self._log_event("warning", f"Found stale BUSY count ({self._busy_operations}) in state. Reseting to 0.")
             self._busy_operations = 0
             
-        # 2. Sync Drive Status (Reality Check)
-        # state.json might say "Tape A Mounted", but drive might be empty or have Tape B.
-        try:
-            status = self.get_drive_status() # Probes hardware (mtx status)
-            
-            real_tape = status.get('loaded_tape')
-            real_in_use = status.get('in_use')
-            
-            cached_tape = self._get_mounted_tape(self.drive_number)
-            
-            if real_tape != cached_tape:
-                self._log_event("warning", f"State Mismatch Detected! State says '{cached_tape}', Hardware says '{real_tape}'")
-                
-                # Trust Hardware
-                self._set_mounted_tape(self.drive_number, real_tape)
-                
-                # If hardware says empty, ensure we aren't tracking it as mounted
-                if not real_in_use:
-                    self._set_mounted_tape(self.drive_number, None)
-                    
-                self._log_event("info", "State synchronized with hardware reality.")
-                
-        except Exception as e:
-            self._log_event("error", "Failed to verify drive status during recovery", {"error": str(e)})
+        # 2. Sync Drive Status (Reality Check) for every configured drive.
+        drive_indices = sorted(self.drive_devices.keys()) or [self.drive_number]
+        for drive_idx in drive_indices:
+            try:
+                status = self.get_drive_status(drive=drive_idx)  # Probes hardware (mtx status)
+
+                real_tape = status.get('loaded_tape')
+                real_in_use = status.get('in_use')
+
+                cached_tape = self._get_mounted_tape(drive_idx)
+
+                if real_tape != cached_tape:
+                    self._log_event("warning", f"State Mismatch Detected on drive {drive_idx}! State says '{cached_tape}', Hardware says '{real_tape}'")
+
+                    # Trust Hardware
+                    self._set_mounted_tape(drive_idx, real_tape)
+
+                    # If hardware says empty, ensure we aren't tracking it as mounted
+                    if not real_in_use:
+                        self._set_mounted_tape(drive_idx, None)
+
+                    self._log_event("info", f"Drive {drive_idx} state synchronized with hardware reality.")
+
+            except Exception as e:
+                self._log_event("error", f"Failed to verify drive {drive_idx} status during recovery", {"error": str(e)})
 
         
     def is_online(self) -> bool:
@@ -1300,9 +1313,15 @@ class TapeLibraryController:
         self._log_event("info", f"Starting drive identification for mtx drive {mtx_drive_index} with tape {barcode}")
         
         try:
-            # 1. Physical move
-            # Note: Data Transfer Element indices in mtx start at 0
-            self.move_tape({"type": "slot", "value": -1}, {"type": "drive", "value": mtx_drive_index}, barcode=barcode)
+            # 1. Resolve physical slot for barcode and move into target drive
+            inventory = self.scan_barcodes()
+            slot = next(
+                (t.get("slot") for t in inventory if t.get("barcode") == barcode and t.get("slot") is not None),
+                None,
+            )
+            if slot is None:
+                raise CalibrationError(f"Tape {barcode} not found in any library slot")
+            self.move_tape({"type": "slot", "value": int(slot)}, {"type": "drive", "value": mtx_drive_index}, barcode=barcode)
             
             # 2. Sequential scan of all detected nst devices
             # We use the discover_devices logic to find all potential candidates
@@ -1369,7 +1388,7 @@ class TapeLibraryController:
             raise ComplianceError(f"Tape {barcode} is under WORM retention lock and cannot be formatted.")
             
         # Safety Check: Block cleaning tapes from format
-        if barcode.startswith('CLN'):
+        if is_cleaning_barcode(barcode):
             raise ValueError(f"Tape {barcode} is a cleaning tape and cannot be formatted.")
         if self.db:
             tape = self.db.get_tape(barcode)
@@ -1541,7 +1560,7 @@ class TapeLibraryController:
             raise ComplianceError(f"Tape {barcode} is under WORM retention lock and cannot be wiped.")
             
         # Safety Check: Block cleaning tapes from wipe
-        if barcode.startswith('CLN'):
+        if is_cleaning_barcode(barcode):
             raise ValueError(f"Tape {barcode} is a cleaning tape and cannot be wiped.")
         if self.db:
             tape = self.db.get_tape(barcode)
@@ -1723,7 +1742,7 @@ class TapeLibraryController:
                 # or Errno 107 (Transport endpoint is not connected)
                 if e.errno in (17, 107) or "Transport endpoint" in str(e):
                     print(f"Detected possible stale FUSE mount at {mount_point}, forcing umount...")
-                    self.command_runner.run(['sudo', 'umount', '-f', mount_point], name="umount_stale")
+                    self.command_runner.run(['sudo', '-n', 'umount', '-f', mount_point], name="umount_stale")
                     time.sleep(1)
                     os.makedirs(mount_point, exist_ok=True)
                 else:
@@ -1821,7 +1840,7 @@ class TapeLibraryController:
             print(f"Unmounting LTFS from {mount_point}")
             
             result = self.command_runner.run(
-                ['sudo', 'umount', mount_point],
+                ['sudo', '-n', 'umount', mount_point],
                 timeout=60,
                 name="umount",
                 allow_retry=True
@@ -1835,7 +1854,7 @@ class TapeLibraryController:
                     
                 # Try forced unmount
                 forced_result = self.command_runner.run(
-                    ['sudo', 'umount', '-f', mount_point],
+                    ['sudo', '-n', 'umount', '-f', mount_point],
                     timeout=60,
                     name="umount_force",
                     allow_retry=True
@@ -1866,7 +1885,7 @@ class TapeLibraryController:
                 timeout = 120
                 while time.time() - wait_start < timeout:
                     prob_res = self.command_runner.run(
-                        ['sudo', 'sg_logs', '--page=0x38', probe_target],
+                        ['sudo', '-n', 'sg_logs', '--page=0x38', probe_target],
                         timeout=10,
                         name="sg_logs_probe",
                         allow_retry=False
@@ -1879,7 +1898,7 @@ class TapeLibraryController:
                         time.sleep(2)
                     elif prob_res.returncode == 127:
                         mt_res = self.command_runner.run(
-                            ['sudo', 'mt', '-f', self._get_device(drive), 'status'],
+                            ['sudo', '-n', 'mt', '-f', self._get_device(drive), 'status'],
                             timeout=10,
                             name="mt_status_probe",
                             allow_retry=False
@@ -2499,11 +2518,24 @@ class TapeLibraryController:
 
     def _resolve_devices(self) -> None:
         devices, health = get_devices(self._config, self._state)
-        if devices.get("drive_nst") and os.path.exists(devices["drive_nst"]):
-            self.device = devices["drive_nst"]
-            if 0 in self.drive_devices:
+        if not getattr(self, '_explicit_device', False):
+            tape_state = self._state.get("tape") if isinstance(self._state.get("tape"), dict) else {}
+            tape_cfg = self._config.get("tape") if isinstance(self._config.get("tape"), dict) else {}
+            drive_mapping = tape_state.get("drive_mapping") or tape_cfg.get("drive_mapping")
+            if isinstance(drive_mapping, dict) and drive_mapping:
+                for k, v in drive_mapping.items():
+                    if v:
+                        self.drive_devices[int(k)] = v
+            elif isinstance(drive_mapping, list) and drive_mapping:
+                for idx, v in enumerate(drive_mapping):
+                    if v:
+                        self.drive_devices[idx] = v
+            if devices.get("drive_nst") and os.path.exists(devices["drive_nst"]):
+                self.device = devices["drive_nst"]
                 self.drive_devices[0] = self.device
-        if devices.get("changer_sg"):
+            elif 0 in self.drive_devices:
+                self.device = self.drive_devices[0]
+        if not getattr(self, '_explicit_changer', False) and devices.get("changer_sg"):
             self.changer = devices["changer_sg"]
         self.drive_sg = devices.get("drive_sg")
         if self.drive_sg and self.changer:

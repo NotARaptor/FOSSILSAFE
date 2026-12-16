@@ -67,7 +67,8 @@ class TapeSpanningManager:
         self.log_callback = log_callback
         self._sessions: Dict[int, SpanningSession] = {}
         self._lock = threading.Lock()
-        self._tape_change_event = threading.Event()
+        self._tape_change_events: Dict[int, threading.Event] = {}
+        self._session_drives: Dict[int, int] = {}
     
     def _log(self, message: str, level: str = 'info'):
         """Log a message."""
@@ -81,7 +82,7 @@ class TapeSpanningManager:
         if self.socketio:
             self.socketio.emit(event, data, namespace='/')
     
-    def create_session(self, job_id: int, initial_tape: str) -> SpanningSession:
+    def create_session(self, job_id: int, initial_tape: str, drive: int = 0) -> SpanningSession:
         """Create a new spanning session for a job."""
         with self._lock:
             session = SpanningSession(
@@ -91,6 +92,8 @@ class TapeSpanningManager:
             )
             session.tape_sequence.add_tape(initial_tape)
             self._sessions[job_id] = session
+            self._tape_change_events[job_id] = threading.Event()
+            self._session_drives[job_id] = drive
             return session
     
     def get_session(self, job_id: int) -> Optional[SpanningSession]:
@@ -143,11 +146,12 @@ class TapeSpanningManager:
         session.state = SpanningState.TAPE_CHANGE_IN_PROGRESS
         
         try:
+            drive = self._session_drives.get(job_id, 0)
             # Unload current tape
-            self.tape_controller.unload_tape()
+            self.tape_controller.unload_tape(drive=drive)
             
             # Load new tape
-            self.tape_controller.load_tape(barcode)
+            self.tape_controller.load_tape(barcode, drive=drive)
             
             # Add to sequence
             session.tape_sequence.add_tape(barcode)
@@ -158,7 +162,9 @@ class TapeSpanningManager:
             self._log(f"Job {job_id}: Tape changed to {barcode} (tape {tape_num})")
             
             # Signal the waiting tar process
-            self._tape_change_event.set()
+            with self._lock:
+                event = self._tape_change_events.setdefault(job_id, threading.Event())
+            event.set()
             
             # Emit success
             self._emit('tape_change_complete', {
@@ -190,10 +196,12 @@ class TapeSpanningManager:
         if not session:
             return False
         
-        self._tape_change_event.clear()
+        with self._lock:
+            event = self._tape_change_events.setdefault(job_id, threading.Event())
+        event.clear()
         
         # Wait for tape change
-        result = self._tape_change_event.wait(timeout=timeout)
+        result = event.wait(timeout=timeout)
         
         if not result:
             self._log(f"Job {job_id}: Timed out waiting for tape change", 'warning')
@@ -259,19 +267,27 @@ class TapeSpanningManager:
     
     def _create_tape_change_script(self, path: str, job_id: int):
         """Create the script that tar calls when it needs a new volume."""
+        api_key = ""
+        try:
+            from backend import config_store
+            api_key = (config_store.load_config() or {}).get('api_key', '') or ''
+        except Exception:
+            api_key = ""
+
+        auth_header = f'-H "X-API-Key: {api_key}" ' if api_key else ''
         script = f"""#!/bin/bash
 # FossilSafe tape change script for job {job_id}
 # This signals the backend to request a tape change
 
 curl -X POST http://localhost:5000/api/spanning/{job_id}/request-change \\
-    -H "Content-Type: application/json" \\
+    {auth_header}-H "Content-Type: application/json" \\
     -d '{{"reason": "Tape full"}}' || true
 
 # Wait for tape change to complete
 MAX_WAIT=3600
 WAITED=0
 while [ $WAITED -lt $MAX_WAIT ]; do
-    STATUS=$(curl -s http://localhost:5000/api/spanning/{job_id}/status | grep -o '"state":"[^"]*"' | cut -d'"' -f4)
+    STATUS=$(curl -s {auth_header}http://localhost:5000/api/spanning/{job_id}/status | grep -o '"state":"[^"]*"' | cut -d'"' -f4)
     if [ "$STATUS" = "running" ]; then
         exit 0  # Continue with new tape
     elif [ "$STATUS" = "failed" ]; then

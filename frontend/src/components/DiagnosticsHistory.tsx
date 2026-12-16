@@ -125,15 +125,14 @@ const DiagnosticsHistory: React.FC = () => {
                                         <div className="flex items-center justify-end gap-2">
                                             {report.id && (
                                                 <>
-                                                    <a
-                                                        href={`/api/diagnostics/reports/${report.id}/download?kind=json&token=${localStorage.getItem('session_token') || ''}`}
-                                                        target="_blank"
-                                                        rel="noopener noreferrer"
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => api.downloadBlob(`/api/diagnostics/reports/${report.id}/download?kind=json`, `diagnostics-report-${report.id}.json`)}
                                                         className="p-1.5 hover:bg-white/10 rounded text-blue-400 transition-colors"
                                                         title="Download JSON"
                                                     >
                                                         <Download className="w-3.5 h-3.5" />
-                                                    </a>
+                                                    </button>
                                                     <button
                                                         onClick={() => handleDelete(report.id)}
                                                         className="p-1.5 hover:bg-red-500/20 rounded text-red-400 transition-colors"

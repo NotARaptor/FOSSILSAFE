@@ -37,7 +37,17 @@ class CatalogRebuildEngine:
         Load tape, discover all per-job catalogs in FOSSILSAFE_CATALOGS/ (plus
         legacy root FOSSILSAFE_CATALOG.json), and verify each signature.
         """
+        from backend.drive_reservations import drive_reservations
         mounted = False
+        owner_id = f"catalog_scan:{tape_barcode}"
+        existing_res = drive_reservations.get_reservation(0)
+        acquired_here = False
+        if not (existing_res and existing_res.get('owner_type') == 'recovery_rebuild'):
+            acquired_here, busy_reason = drive_reservations.acquire(0, "catalog_scan", owner_id, detail=tape_barcode)
+            if not acquired_here:
+                logger.warning(f"Skipping catalog scan for {tape_barcode}: {busy_reason}")
+                return []
+
         try:
             logger.info(f"Scanning tape {tape_barcode} for catalogs")
             
@@ -133,6 +143,8 @@ class CatalogRebuildEngine:
                     self.tape_controller.unmount_tape(tape_barcode)
                 except Exception as unmount_err:
                     logger.warning(f"Failed to unmount tape {tape_barcode}: {unmount_err}")
+            if acquired_here:
+                drive_reservations.release(0, owner_id)
     
     def scan_tape_for_catalog(self, tape_barcode: str) -> Optional[Dict]:
         """
@@ -251,50 +263,61 @@ class CatalogRebuildEngine:
                 job_id = catalog.get('job_id', 0)
                 sources = catalog.get('sources', [])
                 tape_barcode = catalog.get('tape_barcode', '')
-                
-                # Replace prior rebuilt entries for this tape once per import cycle
-                if tape_barcode and tape_barcode not in cleared_tapes:
-                    self.db.execute("DELETE FROM archived_files WHERE tape_barcode = ?", (tape_barcode,))
-                    cleared_tapes.add(tape_barcode)
+                catalog_encrypted = bool((catalog.get('encryption') or {}).get('enabled'))
 
-                # Add backup set
-                self.db.add_backup_set(backup_set_id, sources)
-                
-                # Add files (supporting both legacy and DB column key aliases)
-                for file_entry in catalog.get('files', []):
-                    file_path = file_entry.get('file_path') or file_entry.get('path') or file_entry.get('file_path_on_tape') or ''
-                    if not file_path:
-                        continue
-                    file_name = os.path.basename(file_path)
-                    file_ext = os.path.splitext(file_name)[1].lower() if '.' in file_name else ''
-                    file_size = file_entry.get('file_size') if file_entry.get('file_size') is not None else file_entry.get('size', 0)
-                    file_mtime = file_entry.get('file_mtime') or file_entry.get('mtime') or file_entry.get('date')
-                    file_path_on_tape = file_entry.get('file_path_on_tape') or file_path
-                    self.db.execute("""
-                        INSERT OR IGNORE INTO archived_files 
-                        (job_id, file_path, file_name, file_extension, file_size, file_mtime,
-                         checksum, tape_barcode, file_path_on_tape, tape_position, backup_set_id)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, (
-                        job_id,
-                        file_path,
-                        file_name,
-                        file_ext,
-                        file_size,
-                        file_mtime,
-                        file_entry.get('checksum', ''),
-                        tape_barcode,
-                        file_path_on_tape,
-                        file_entry.get('tape_position'),
-                        backup_set_id
-                    ))
-                    total_imported += 1
-                
-                self.db.commit()
-                logger.info(f"Imported {len(catalog.get('files', []))} files from tape {catalog.get('tape_barcode')}")
-                
+                with self.db.batch_transaction() as conn:
+                    # Replace prior rebuilt entries for this tape once per import cycle
+                    if tape_barcode and tape_barcode not in cleared_tapes:
+                        conn.execute("DELETE FROM archived_files WHERE tape_barcode = ?", (tape_barcode,))
+                        cleared_tapes.add(tape_barcode)
+
+                    # Upsert backup set within the same transaction (avoid premature commit)
+                    conn.execute(
+                        """
+                        INSERT INTO backup_sets (id, sources)
+                        VALUES (?, ?)
+                        ON CONFLICT(id) DO UPDATE SET sources = excluded.sources
+                        """,
+                        (backup_set_id, json.dumps(sources)),
+                    )
+
+                    # Add files (supporting both legacy and DB column key aliases)
+                    imported_this_catalog = 0
+                    for file_entry in catalog.get('files', []):
+                        file_path = file_entry.get('file_path') or file_entry.get('path') or file_entry.get('file_path_on_tape') or ''
+                        if not file_path:
+                            continue
+                        file_name = os.path.basename(file_path)
+                        file_ext = os.path.splitext(file_name)[1].lower() if '.' in file_name else ''
+                        file_size = file_entry.get('file_size') if file_entry.get('file_size') is not None else file_entry.get('size', 0)
+                        file_mtime = file_entry.get('file_mtime') or file_entry.get('mtime') or file_entry.get('date')
+                        file_path_on_tape = file_entry.get('file_path_on_tape') or file_path
+                        is_encrypted = 1 if (file_entry.get('is_encrypted') or catalog_encrypted) else 0
+                        conn.execute("""
+                            INSERT OR IGNORE INTO archived_files 
+                            (job_id, file_path, file_name, file_extension, file_size, file_mtime,
+                             checksum, tape_barcode, file_path_on_tape, tape_position, is_encrypted, backup_set_id)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            job_id,
+                            file_path,
+                            file_name,
+                            file_ext,
+                            file_size,
+                            file_mtime,
+                            file_entry.get('checksum', ''),
+                            tape_barcode,
+                            file_path_on_tape,
+                            file_entry.get('tape_position'),
+                            is_encrypted,
+                            backup_set_id
+                        ))
+                        imported_this_catalog += 1
+
+                total_imported += imported_this_catalog
+                logger.info(f"Imported {imported_this_catalog} files from tape {catalog.get('tape_barcode')}")
+
             except Exception as e:
                 logger.exception(f"Failed to import catalog: {e}")
-                self.db.rollback()
         
         return total_imported

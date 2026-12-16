@@ -11,7 +11,8 @@ export default function BackupSetTopology({ data }: BackupSetTopologyProps) {
     const [hoveredNode, setHoveredNode] = useState<string | null>(null)
 
     useEffect(() => {
-        if (!containerRef.current) return
+        const el = containerRef.current
+        if (!el) return
 
         const updateDimensions = () => {
             if (containerRef.current) {
@@ -23,11 +24,17 @@ export default function BackupSetTopology({ data }: BackupSetTopologyProps) {
         }
 
         updateDimensions()
+        const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateDimensions) : null
+        ro?.observe(el)
         window.addEventListener('resize', updateDimensions)
-        return () => window.removeEventListener('resize', updateDimensions)
+        return () => {
+            ro?.disconnect()
+            window.removeEventListener('resize', updateDimensions)
+        }
     }, [])
 
-    const { nodes, edges } = data
+    const nodes = data?.nodes || []
+    const edges = data?.edges || []
 
     // Simple layered layout
     const layers: Record<string, GraphNode[]> = {
@@ -38,32 +45,29 @@ export default function BackupSetTopology({ data }: BackupSetTopologyProps) {
 
     const nodePositions: Record<string, { x: number, y: number }> = {}
 
-    // Calculation constants
-    const padding = 60
-    const layerSpacing = (dimensions.height - padding * 2) / 2
+    if (dimensions.width > 0 && dimensions.height > 0) {
+        const padding = 60
+        const layerSpacing = (dimensions.height - padding * 2) / 2
 
-    // Position "set" nodes (usually just 1)
-    layers.set.forEach((node, i) => {
-        const x = dimensions.width / 2 + (i - (layers.set.length - 1) / 2) * 200
-        nodePositions[node.id] = { x, y: padding }
-    })
+        layers.set.forEach((node, i) => {
+            const x = dimensions.width / 2 + (i - (layers.set.length - 1) / 2) * 200
+            nodePositions[node.id] = { x, y: padding }
+        })
 
-    // Position "snapshot" nodes
-    layers.snapshot.forEach((node, i) => {
-        const x = (dimensions.width / (layers.snapshot.length + 1)) * (i + 1)
-        nodePositions[node.id] = { x, y: padding + layerSpacing }
-    })
+        layers.snapshot.forEach((node, i) => {
+            const x = (dimensions.width / (layers.snapshot.length + 1)) * (i + 1)
+            nodePositions[node.id] = { x, y: padding + layerSpacing }
+        })
 
-    // Position "tape" nodes
-    layers.tape.forEach((node, i) => {
-        const x = (dimensions.width / (layers.tape.length + 1)) * (i + 1)
-        nodePositions[node.id] = { x, y: padding + layerSpacing * 2 }
-    })
-
-    if (dimensions.width === 0) return null
+        layers.tape.forEach((node, i) => {
+            const x = (dimensions.width / (layers.tape.length + 1)) * (i + 1)
+            nodePositions[node.id] = { x, y: padding + layerSpacing * 2 }
+        })
+    }
 
     return (
         <div ref={containerRef} className="w-full h-full relative cursor-crosshair overflow-hidden">
+            {dimensions.width > 0 && (
             <svg width={dimensions.width} height={dimensions.height} className="absolute inset-0">
                 {/* Defs for gradients and glows */}
                 <defs>
@@ -174,6 +178,7 @@ export default function BackupSetTopology({ data }: BackupSetTopologyProps) {
                     )
                 })}
             </svg>
+            )}
 
             {/* Legend */}
             <div className="absolute bottom-6 right-6 bg-black/60 backdrop-blur-md border border-[#27272a] p-4 rounded flex flex-col gap-3">

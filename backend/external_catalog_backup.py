@@ -184,8 +184,14 @@ class ExternalCatalogBackup:
         Write full catalog export, SQLite database backup, snapshot manifests,
         and configuration to external tape for Disaster Recovery.
         """
+        from backend.drive_reservations import drive_reservations
         mounted = False
         local_cloud_copy = None
+        owner_id = f"ext_cat_write:{tape_barcode}"
+        acquired_res, busy_reason = drive_reservations.acquire(0, "external_catalog", owner_id, detail=tape_barcode)
+        if not acquired_res:
+            return False, busy_reason or "Drive 0 is busy"
+
         try:
             logger.info(f"Writing external catalog backup to tape {tape_barcode}")
             
@@ -329,6 +335,7 @@ class ExternalCatalogBackup:
                     self.tape_controller.unmount_tape(tape_barcode)
                 except Exception:
                     pass
+            drive_reservations.release(0, owner_id)
             if local_cloud_copy and os.path.exists(local_cloud_copy):
                 try:
                     os.unlink(local_cloud_copy)
@@ -430,8 +437,14 @@ class ExternalCatalogBackup:
         Read, verify, and restore external DR backup (database, config, snapshot
         manifests, and JSON catalog) from tape.
         """
+        from backend.drive_reservations import drive_reservations
         mounted = False
         tmp_verified_db = None
+        owner_id = f"ext_cat_restore:{tape_barcode}"
+        acquired_res, busy_reason = drive_reservations.acquire(0, "external_catalog", owner_id, detail=tape_barcode)
+        if not acquired_res:
+            return False, busy_reason or "Drive 0 is busy", None
+
         try:
             logger.info(f"Reading external catalog from tape {tape_barcode}")
             
@@ -564,6 +577,7 @@ class ExternalCatalogBackup:
                     self.tape_controller.unmount_tape(tape_barcode)
                 except Exception:
                     pass
+            drive_reservations.release(0, owner_id)
             if tmp_verified_db and os.path.exists(tmp_verified_db):
                 try:
                     os.unlink(tmp_verified_db)
@@ -628,7 +642,7 @@ class ExternalCatalogBackup:
                             ))
                         imported_snapshots += 1
 
-                # Add files with full metadata
+                # Add files with full metadata (deduplicating on (job_id, tape_barcode, file_path_on_tape))
                 for file_entry in backup_set.get('files', []):
                     file_path = file_entry['path']
                     file_name = file_entry.get('file_name') or os.path.basename(file_path)
@@ -636,20 +650,32 @@ class ExternalCatalogBackup:
                     if file_ext is None:
                         file_ext = os.path.splitext(file_name)[1].lower() if '.' in file_name else ''
                     file_path_on_tape = file_entry.get('file_path_on_tape') or file_path
+                    job_id_val = file_entry.get('job_id', 0)
+                    barcode_val = file_entry.get('tape_barcode', '')
+                    dup_row = self.db.execute(
+                        """
+                        SELECT 1 FROM archived_files
+                        WHERE job_id = ? AND tape_barcode = ? AND file_path_on_tape = ?
+                        LIMIT 1
+                        """,
+                        (job_id_val, barcode_val, file_path_on_tape),
+                    ).fetchone()
+                    if dup_row:
+                        continue
                     self.db.execute("""
-                        INSERT OR IGNORE INTO archived_files 
+                        INSERT INTO archived_files 
                         (job_id, file_path, file_name, file_extension, file_size, file_mtime,
                          checksum, tape_barcode, file_path_on_tape, tape_position, is_encrypted, backup_set_id)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, (
-                        file_entry.get('job_id', 0),
+                        job_id_val,
                         file_path,
                         file_name,
                         file_ext,
                         file_entry.get('size', 0),
                         file_entry.get('mtime'),
                         file_entry.get('checksum', ''),
-                        file_entry.get('tape_barcode', ''),
+                        barcode_val,
                         file_path_on_tape,
                         file_entry.get('tape_position'),
                         1 if file_entry.get('is_encrypted') else 0,

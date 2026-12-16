@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react"
+import { useNavigate } from "react-router-dom"
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
 import { useDemoMode } from "@/lib/demoMode"
@@ -22,6 +23,7 @@ const MOCK_EQUIPMENT = {
 };
 
 export default function EquipmentPage() {
+    const navigate = useNavigate();
     const { isDemoMode } = useDemoMode();
     const [drives, setDrives] = useState<any[]>(isDemoMode ? MOCK_EQUIPMENT.drives : []);
     const [libraries, setLibraries] = useState<any[]>(isDemoMode ? MOCK_EQUIPMENT.libraries : []);
@@ -65,7 +67,8 @@ export default function EquipmentPage() {
             ]);
 
             if (driveRes.success && driveRes.data) {
-                setDrives(driveRes.data.drives.map(d => ({
+                const rawDrives = Array.isArray(driveRes.data.drives) ? driveRes.data.drives : [];
+                setDrives(rawDrives.map(d => ({
                     id: d.id,
                     type: d.type || 'LTO-8 SAS',
                     status: d.status === 'idle' ? 'Online' : d.status === 'busy' ? 'Online' : d.status === 'error' ? 'Error' : 'Offline',
@@ -132,7 +135,7 @@ export default function EquipmentPage() {
             // Update local state for immediate feedback
             setDrives(prev => prev.map(d => d.id === driveId ? { ...d, tape: 'None', activity: 'Idle', status: 'Online' } : d));
         } else {
-            console.error('Failed to unmount: ' + (res.error || 'Unknown error'));
+            setError(res.error || 'Failed to unmount tape from drive');
         }
     };
 
@@ -336,7 +339,13 @@ export default function EquipmentPage() {
                                                 <span className="text-xs text-[#71717a] font-mono pb-0.5">/ {lib.slots.split(' / ')[1]}</span>
                                             </div>
                                             <div className="w-full h-1 bg-[#27272a] rounded-full mt-3 overflow-hidden">
-                                                <div className="h-full bg-primary w-[60%] rounded-full shadow-[0_0_8px_rgba(25,230,100,0.5)]"></div>
+                                                {(() => {
+                                                    const [usedStr, totalStr] = lib.slots.split(' / ');
+                                                    const used = Number(usedStr) || 0;
+                                                    const total = Number(totalStr) || 0;
+                                                    const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+                                                    return <div className="h-full bg-primary rounded-full shadow-[0_0_8px_rgba(25,230,100,0.5)]" style={{ width: `${pct}%` }}></div>;
+                                                })()}
                                             </div>
                                         </div>
                                         <div>
@@ -351,8 +360,8 @@ export default function EquipmentPage() {
                                     </div>
 
                                     <div className="mt-8 flex gap-3">
-                                        <button className="flex-1 py-3 rounded bg-[#18181b] border border-[#27272a] text-[10px] font-bold text-[#71717a] hover:text-white uppercase tracking-widest transition-all">Inventory Browse</button>
-                                        <button className="flex-1 py-3 rounded bg-[#18181b] border border-[#27272a] text-[10px] font-bold text-[#71717a] hover:text-white uppercase tracking-widest transition-all">Move Command</button>
+                                        <button onClick={() => navigate('/tapes')} className="flex-1 py-3 rounded bg-[#18181b] border border-[#27272a] text-[10px] font-bold text-[#71717a] hover:text-white uppercase tracking-widest transition-all">Inventory Browse</button>
+                                        <button onClick={() => navigate('/')} className="flex-1 py-3 rounded bg-[#18181b] border border-[#27272a] text-[10px] font-bold text-[#71717a] hover:text-white uppercase tracking-widest transition-all">Move Command</button>
                                     </div>
                                 </div>
                             ))}

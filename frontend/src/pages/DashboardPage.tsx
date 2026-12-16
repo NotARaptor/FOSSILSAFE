@@ -123,6 +123,8 @@ export default function DashboardPage() {
         isOpen: false, barcode: '', drive: 0, mode: 'quick', isBulk: false, barcodes: []
     });
 
+    const [submittingErase, setSubmittingErase] = useState(false);
+
     const [draggingTape, setDraggingTape] = useState<Tape | null>(null);
 
     const handleDragStart = (tape: Tape) => {
@@ -245,7 +247,8 @@ export default function DashboardPage() {
         // Fetch predictive drive health (FS-02)
         const healthRes = await api.getPredictiveDriveHealth();
         if (healthRes.success && healthRes.data) {
-            setDriveHealth(healthRes.data.data || {});
+            const rawHealth = (healthRes.data as any).data || healthRes.data || {};
+            setDriveHealth(rawHealth);
         }
 
         // Fetch system stats
@@ -317,11 +320,15 @@ export default function DashboardPage() {
 
         socket.on('state_update', handleUpdate);
         socket.on('job_status_change', handleUpdate);
+        socket.on('job_update', handleUpdate);
+        socket.on('job_progress', handleUpdate);
         socket.on('tape_move_complete', handleUpdate);
 
         return () => {
             socket.off('state_update', handleUpdate);
             socket.off('job_status_change', handleUpdate);
+            socket.off('job_update', handleUpdate);
+            socket.off('job_progress', handleUpdate);
             socket.off('tape_move_complete', handleUpdate);
         };
     }, [socket]);
@@ -672,23 +679,27 @@ export default function DashboardPage() {
                                     </div>
 
                                     {/* Drive Health Score (FS-02) */}
-                                    {driveHealth[drive.id] && (
-                                        <div className="mb-3 px-2 py-1 bg-black/20 rounded flex items-center justify-between">
-                                            <div className="flex items-center gap-1.5">
+                                    {(() => {
+                                        const healthEntry = driveHealth[drive.id] || driveHealth[String(drive.id)] || driveHealth[String(i)] || Object.values(driveHealth)[i];
+                                        if (!healthEntry) return null;
+                                        return (
+                                            <div className="mb-3 px-2 py-1 bg-black/20 rounded flex items-center justify-between">
+                                                <div className="flex items-center gap-1.5">
+                                                    <span className={cn(
+                                                        "size-1.5 rounded-full",
+                                                        healthEntry.status === 'healthy' ? "bg-primary" :
+                                                            healthEntry.status === 'degraded' ? "bg-warning" : "bg-destructive"
+                                                    )}></span>
+                                                    <span className="text-[9px] font-bold text-white uppercase tracking-tighter">Health Score</span>
+                                                </div>
                                                 <span className={cn(
-                                                    "size-1.5 rounded-full",
-                                                    driveHealth[drive.id].status === 'healthy' ? "bg-primary" :
-                                                        driveHealth[drive.id].status === 'degraded' ? "bg-warning" : "bg-destructive"
-                                                )}></span>
-                                                <span className="text-[9px] font-bold text-white uppercase tracking-tighter">Health Score</span>
+                                                    "font-mono text-[10px] font-black",
+                                                    healthEntry.status === 'healthy' ? "text-primary" :
+                                                        healthEntry.status === 'degraded' ? "text-warning" : "text-destructive"
+                                                )}>{healthEntry.score}%</span>
                                             </div>
-                                            <span className={cn(
-                                                "font-mono text-[10px] font-black",
-                                                driveHealth[drive.id].status === 'healthy' ? "text-primary" :
-                                                    driveHealth[drive.id].status === 'degraded' ? "text-warning" : "text-destructive"
-                                            )}>{driveHealth[drive.id].score}%</span>
-                                        </div>
-                                    )}
+                                        );
+                                    })()}
 
                                     <div className="w-full bg-[#09090b] rounded-full h-1">
                                         <div className={cn(
@@ -711,10 +722,13 @@ export default function DashboardPage() {
                                                     title: 'Unload Tape',
                                                     message: `Unload tape from ${drive.id}? The tape will be moved back to its library slot.`,
                                                     variant: 'info',
-                                                    onConfirm: () => {
-                                                        api.unloadTape(i).then(res => {
-                                                            if (!res.success) console.error('Failed to unload: ' + res.error);
-                                                        });
+                                                    onConfirm: async () => {
+                                                        const res = await api.unloadTape(i);
+                                                        if (!res.success) {
+                                                            alert(res.error || 'Failed to unload tape');
+                                                        } else {
+                                                            await fetchDashboardData();
+                                                        }
                                                     }
                                                 });
                                             }}
@@ -911,6 +925,8 @@ export default function DashboardPage() {
                                                 if (res.success) {
                                                     setSelectedBarcodes([])
                                                     alert("Bulk format started.")
+                                                } else {
+                                                    alert(res.error || "Bulk format failed")
                                                 }
                                             } catch (e: any) {
                                                 alert("Action failed: " + e.message)
@@ -997,10 +1013,12 @@ export default function DashboardPage() {
                             </p>
                             <form onSubmit={async (e) => {
                                 e.preventDefault();
+                                if (submittingErase) return;
                                 const input = (e.currentTarget.elements.namedItem('confirm') as HTMLInputElement).value;
                                 const expected = eraseModal.isBulk ? 'BULK_WIPE' : eraseModal.barcode;
                                 if (input !== expected) return;
 
+                                setSubmittingErase(true);
                                 try {
                                     if (eraseModal.isBulk) {
                                         const res = await api.post('/api/library/bulk-wipe', {
@@ -1011,14 +1029,21 @@ export default function DashboardPage() {
                                         if (res.success) {
                                             setSelectedBarcodes([]);
                                             setEraseModal(prev => ({ ...prev, isOpen: false }));
+                                        } else {
+                                            alert(res.error || 'Bulk erase failed');
                                         }
                                     } else {
                                         const res = await api.wipeTape(eraseModal.barcode, eraseModal.drive, eraseModal.mode);
-                                        if (!res.success) console.error('Erase failed:', res.error);
-                                        setEraseModal(prev => ({ ...prev, isOpen: false }));
+                                        if (res.success) {
+                                            setEraseModal(prev => ({ ...prev, isOpen: false }));
+                                        } else {
+                                            alert(res.error || 'Erase failed');
+                                        }
                                     }
                                 } catch (err: any) {
                                     alert('Erase failed: ' + err.message);
+                                } finally {
+                                    setSubmittingErase(false);
                                 }
                             }}>
                                 <div className="flex gap-2">
@@ -1031,9 +1056,10 @@ export default function DashboardPage() {
                                     />
                                     <button
                                         type="submit"
-                                        className="px-4 py-2 bg-destructive hover:bg-destructive/80 text-white rounded text-[10px] font-bold uppercase tracking-wider transition-colors"
+                                        disabled={submittingErase}
+                                        className="px-4 py-2 bg-destructive hover:bg-destructive/80 text-white rounded text-[10px] font-bold uppercase tracking-wider transition-colors disabled:opacity-50"
                                     >
-                                        Confirm
+                                        {submittingErase ? 'Working...' : 'Confirm'}
                                     </button>
                                     <button
                                         type="button"

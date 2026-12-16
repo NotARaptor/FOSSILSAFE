@@ -8,9 +8,10 @@ import threading
 from typing import List, Dict, Optional
 from datetime import datetime, timezone
 
+from backend.config_store import get_data_dir
 from backend.database import Database
-from backend.tape_controller import TapeLibraryController
-# from backend.sources.smb_client import SMBClient # Not needed unless we verify against source? No, we verify against tape.
+from backend.tape_controller import TapeLibraryController, is_cleaning_barcode
+from backend.exceptions import ComplianceError
 
 logger = logging.getLogger(__name__)
 
@@ -19,13 +20,13 @@ class TapeReclaimService:
     Service for reclaiming space by consolidating partially used tapes.
     """
     
-    def __init__(self, db: Database, tape_controller: TapeLibraryController, socketio=None, library_manager=None):
+    def __init__(self, db: Database, tape_controller: TapeLibraryController, socketio=None, library_manager=None, staging_dir: Optional[str] = None):
         self.db = db
         self.tape_controller = tape_controller
         self.socketio = socketio
         self.library_manager = library_manager
-        self.config = {} # functionality to load config if needed
-        self.staging_dir = '/var/lib/fossilsafe/reclaim_staging' # Default, configurable?
+        self.config = {}
+        self.staging_dir = staging_dir or os.path.join(get_data_dir(), 'reclaim_staging')
         
         # Ensure staging dir exists
         os.makedirs(self.staging_dir, exist_ok=True)
@@ -56,35 +57,18 @@ class TapeReclaimService:
         Start a background thread to execute reclaim.
         Returns: Job ID
         """
-        # Create Job
-        # We need a way to insert a job. Database.create_job?
-        # Database.create_schedule -> creates schedule.
-        # Database.create_restore_job -> restore_jobs table.
-        # Database has 'jobs' table but mostly inserted via scheduler or manual backup.
-        # We can insert a manual job record.
-        
-        # Let's verify how standard backup jobs are created.
-        # Typically scheduler calls 'create_job' (which might be in scheduler.py, not database.py?)
-        # Let's assume we can insert into 'jobs' manually via SQL for now or add a method.
-        # Actually, let's use a new method in this service to create the job entry if DB doesn't have one.
-        
-        # For now, I'll simulate a job creation using raw SQL if needed, or better, add create_job to DB?
-        # Let's check DB again later. For now, assume we get an ID.
-        
-        job_id = int(time.time()) # Placeholder, ideally use DB sequence
-        
-        # Correction: We should use the 'jobs' table properly.
-        # I'll add `create_reclaim_job` to DB later if needed.
-        # For now, let's assume we pass in a job_id or generate one.
-        
-        conn = self.db._get_conn() 
-        cursor = conn.cursor()
-        cursor.execute('''
-            INSERT INTO jobs (source_id, status, type, tapes)
-            VALUES (?, ?, ?, ?)
-        ''', ('RECLAIM', 'queued', 'reclaim', json.dumps([dest_barcode] + source_barcodes)))
-        job_id = cursor.lastrowid
-        conn.commit()
+        for barcode in [dest_barcode] + list(source_barcodes):
+            tape = self.db.get_tape(barcode) if self.db else None
+            if (tape and tape.get('is_cleaning_tape') in (1, True)) or is_cleaning_barcode(barcode):
+                raise ValueError(f"Tape {barcode} is a cleaning tape and cannot be used for reclaim")
+            if self.db and self.db.is_tape_locked(barcode):
+                raise ComplianceError(f"Tape {barcode} is under WORM retention lock")
+
+        job_id = self.db.create_job(
+            name=f"Reclaim -> {dest_barcode}",
+            job_type='reclaim',
+            tapes=[dest_barcode] + list(source_barcodes),
+        )
 
         # Start thread
         t = threading.Thread(
@@ -103,7 +87,15 @@ class TapeReclaimService:
         2. Write to dest.
         3. Cleanup.
         """
+        from backend.drive_reservations import drive_reservations
         logger.info(f"Starting Reclaim Job {job_id}: Sources={source_barcodes} -> Dest={dest_barcode}")
+        owner_id = f"reclaim:{job_id}"
+        acquired, busy_reason = drive_reservations.acquire(0, "reclaim", owner_id, detail=dest_barcode)
+        if not acquired:
+            self.db.update_job_status(job_id, 'failed', error=busy_reason or "Drive 0 is busy")
+            self._emit_progress(job_id, f"Failed: {busy_reason or 'Drive 0 is busy'}", 0)
+            return
+
         self.db.update_job_status(job_id, 'running')
         self._emit_progress(job_id, "Starting reclaim process...", 0)
         
@@ -114,25 +106,24 @@ class TapeReclaimService:
             for i, barcode in enumerate(source_barcodes):
                 self._emit_progress(job_id, f"Processing source tape {barcode} ({i+1}/{len(source_barcodes)})", 10 + (i * 20))
                 
-                # Mount
-                try:
-                    controller = self.tape_controller
-                    if self.library_manager:
-                        found = self.library_manager.find_controller_for_tape(barcode)
-                        if found: controller = found
+                controller = self.tape_controller
+                if self.library_manager:
+                    found = self.library_manager.find_controller_for_tape(barcode)
+                    if found:
+                        controller = found
 
+                loaded = False
+                mount_point = None
+                try:
                     controller.load_tape(barcode)
+                    loaded = True
                     mount_point = controller.mount_ltfs(barcode)
                     
-                    # Walk and Copy
-                    # We should query DB for what files are expected?
-                    # Or just walk the filesystem? Walking is safer to get what's actually there.
-                    for root, dirs, files in os.walk(mount_point):
+                    for root, _dirs, files in os.walk(mount_point):
                         for file in files:
                             src_path = os.path.join(root, file)
                             rel_path = os.path.relpath(src_path, mount_point)
                             
-                            # Staging path
                             dest_path = os.path.join(self.staging_dir, barcode, rel_path)
                             os.makedirs(os.path.dirname(dest_path), exist_ok=True)
                             
@@ -143,16 +134,20 @@ class TapeReclaimService:
                                 'staged_path': dest_path,
                                 'size': os.path.getsize(dest_path)
                             })
-                    
-                    controller.unmount_ltfs(mount_point)
-                    controller.unload_tape()
-                    
                 except Exception as e:
                     logger.error(f"Error reading tape {barcode}: {e}")
-                    # Continue to next tape? Or fail?
-                    # If we fail to read one, we shouldn't proceed with writing partial data?
-                    # Let's fail the job.
-                    raise e
+                    raise
+                finally:
+                    if mount_point:
+                        try:
+                            controller.unmount_ltfs(mount_point)
+                        except Exception as unmount_err:
+                            logger.warning(f"Failed to unmount {barcode} during reclaim: {unmount_err}")
+                    if loaded:
+                        try:
+                            controller.unload_tape()
+                        except Exception as unload_err:
+                            logger.warning(f"Failed to unload {barcode} during reclaim: {unload_err}")
 
             # Write staged files to destination tape
             self._emit_progress(job_id, f"Writing to destination tape {dest_barcode}", 60)
@@ -160,42 +155,44 @@ class TapeReclaimService:
             dest_controller = self.tape_controller
             if self.library_manager:
                 found = self.library_manager.find_controller_for_tape(dest_barcode)
-                if found: dest_controller = found
+                if found:
+                    dest_controller = found
 
-            dest_controller.load_tape(dest_barcode)
-            mount_point = dest_controller.mount_ltfs(dest_barcode)
-            
             files_written = []
-            
-            for f in staged_files:
-                src = f['staged_path']
-                rel = f['rel_path'] # Use same structure? Or flatten?
-                # Probably keep structure: /<original_barcode>/<rel_path> to avoid collisions?
-                # Or just <rel_path>? If multiple tapes have same file (e.g. backup versions), they collide.
-                # Keeping original barcode in path seems safe: /RECLAIM/<original_barcode>/...
-                
-                final_rel_path = os.path.join('RECLAIM', f['original_barcode'], rel)
-                dest = os.path.join(mount_point, final_rel_path)
-                
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                shutil.copy2(src, dest)
-                
-                # Add to DB
-                # We need to construct a valid file record.
-                files_written.append({
-                    'job_id': job_id,
-                    'tape_barcode': dest_barcode,
-                    'file_path': final_rel_path, # What is the "original path"?
-                    # Ideally we preserve the metadata of where it came from.
-                    # 'file_path' usually maps to Source path.
-                    # We should get the original DB record to copy metadata.
-                    # For now, let's just log it.
-                    'file_size': f['size'],
-                    'archived_at': datetime.now(timezone.utc).isoformat()
-                })
-            
-            dest_controller.unmount_ltfs(mount_point)
-            dest_controller.unload_tape()
+            dest_loaded = False
+            dest_mount_point = None
+            try:
+                dest_controller.load_tape(dest_barcode)
+                dest_loaded = True
+                dest_mount_point = dest_controller.mount_ltfs(dest_barcode)
+
+                for f in staged_files:
+                    src = f['staged_path']
+                    rel = f['rel_path']
+                    final_rel_path = os.path.join('RECLAIM', f['original_barcode'], rel)
+                    dest = os.path.join(dest_mount_point, final_rel_path)
+
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    shutil.copy2(src, dest)
+
+                    files_written.append({
+                        'job_id': job_id,
+                        'tape_barcode': dest_barcode,
+                        'file_path': final_rel_path,
+                        'file_size': f['size'],
+                        'archived_at': datetime.now(timezone.utc).isoformat()
+                    })
+            finally:
+                if dest_mount_point:
+                    try:
+                        dest_controller.unmount_ltfs(dest_mount_point)
+                    except Exception as unmount_err:
+                        logger.warning(f"Failed to unmount {dest_barcode} during reclaim: {unmount_err}")
+                if dest_loaded:
+                    try:
+                        dest_controller.unload_tape()
+                    except Exception as unload_err:
+                        logger.warning(f"Failed to unload {dest_barcode} during reclaim: {unload_err}")
             
             # Update catalog database
             self._emit_progress(job_id, "Updating catalog...", 90)
@@ -219,6 +216,10 @@ class TapeReclaimService:
             logger.error(f"Reclaim job failed: {e}")
             self.db.update_job_status(job_id, 'failed', error=str(e))
             self._emit_progress(job_id, f"Failed: {e}", 0)
+        finally:
+            drive_reservations.release(0, owner_id)
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
 
     def _emit_progress(self, job_id, message, percent):
         if self.socketio:

@@ -119,7 +119,7 @@ export default function ExternalCatalogImportModal({ isOpen, onClose, tapes = []
                                 </div>
                             ) : (
                                 <div className="space-y-2">
-                                    <label className="text-[AR9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Recovery Tape</label>
+                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Recovery Tape</label>
                                     <select
                                         value={selectedTape}
                                         onChange={(e) => setSelectedTape(e.target.value)}

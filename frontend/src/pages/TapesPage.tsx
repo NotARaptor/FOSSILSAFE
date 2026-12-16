@@ -50,6 +50,8 @@ export default function TapesPage() {
     const [currentPage, setCurrentPage] = useState(1);
     const [pageSize, setPageSize] = useState(50);
     const [searchQuery, setSearchQuery] = useState('');
+    const [statusFilter, setStatusFilter] = useState('all');
+    const [mediaTypeFilter, setMediaTypeFilter] = useState('all');
     const [stats, setStats] = useState<any>(null);
 
     const [manualBarcode, setManualBarcode] = useState('');
@@ -66,9 +68,29 @@ export default function TapesPage() {
         return `${tb.toFixed(1)}TB`;
     };
 
+    const inferTapeType = (t: any) => {
+        if (t.generation && t.generation !== 'Unknown') return t.generation;
+        if (t.is_cleaning_tape || t.barcode?.startsWith('CLN') || t.barcode?.toUpperCase().endsWith('CU')) return 'Cleaning';
+        const b = (t.barcode || '').toUpperCase();
+        if (b.endsWith('L5')) return 'LTO-5';
+        if (b.endsWith('L6')) return 'LTO-6';
+        if (b.endsWith('L7')) return 'LTO-7';
+        if (b.endsWith('L8') || b.endsWith('M8')) return 'LTO-8';
+        if (b.endsWith('L9')) return 'LTO-9';
+        if (b.endsWith('LA')) return 'LTO-10';
+        return 'LTO';
+    };
+
     const filteredTapes = tapes.filter(t => {
+        if (statusFilter !== 'all') {
+            const norm = String(t.status || '').toLowerCase();
+            if (statusFilter === 'online' && norm !== 'online' && !norm.startsWith('drive')) return false;
+            if (statusFilter === 'offline' && norm !== 'offline') return false;
+        }
+        if (mediaTypeFilter !== 'all' && t.type !== mediaTypeFilter) {
+            return false;
+        }
         if (!searchQuery) return true;
-        // Search matches barcode or alias
         const matchBarcode = (t.barcode?.toLowerCase() || "").includes(searchQuery.toLowerCase());
         const matchAlias = (t.alias?.toLowerCase() || "").includes(searchQuery.toLowerCase());
         return matchBarcode || matchAlias;
@@ -95,7 +117,7 @@ export default function TapesPage() {
                     capacity: (t.capacity_bytes ?? 0) > 0 ? Math.round((t.used_bytes || 0) / (t.capacity_bytes ?? 1) * 100) : 0,
                     used: (t.used_bytes ?? 0) > 0 ? formatCapacity(t.used_bytes!) : '0.0TB',
                     total: (t.capacity_bytes ?? 0) > 0 ? formatCapacity(t.capacity_bytes!) : '0.0TB',
-                    type: 'LTO-8',
+                    type: inferTapeType(t),
                     date: '--',
                     mount_count: t.mount_count || 0,
                     error_count: t.error_count || 0,
@@ -169,15 +191,16 @@ export default function TapesPage() {
     };
 
     const handleUnloadTape = () => {
+        const targetDrive = Number(selectedTape?.drive_id ?? 0) || 0;
         setConfirmModal({
             isOpen: true,
             title: 'Unload Tape',
-            message: 'Are you sure you want to unload the current tape from the drive?',
+            message: `Are you sure you want to unload ${selectedBarcode || 'the current tape'} from Drive ${targetDrive}?`,
             variant: 'warning',
             onConfirm: async () => {
                 setLoading(true);
                 try {
-                    const res = await api.unloadTape(0);
+                    const res = await api.unloadTape(targetDrive);
                     if (res.success) {
                         showToast('Tape unloaded successfully', 'success');
                         await handleScanLibrary();
@@ -284,7 +307,7 @@ export default function TapesPage() {
                     capacity: (t.capacity_bytes ?? 0) > 0 ? Math.round((t.used_bytes || 0) / (t.capacity_bytes ?? 1) * 100) : 0,
                     used: (t.used_bytes ?? 0) > 0 ? formatCapacity(t.used_bytes!) : '0.0TB',
                     total: (t.capacity_bytes ?? 0) > 0 ? formatCapacity(t.capacity_bytes!) : '0.0TB',
-                    type: 'LTO-8',
+                    type: inferTapeType(t),
                     date: '--',
                     mount_count: t.mount_count || 0,
                     error_count: t.error_count || 0,
@@ -310,6 +333,44 @@ export default function TapesPage() {
         fetchTapes();
         fetchStats();
     }, [isDemoMode]);
+
+    const handleRefreshInventory = async () => {
+        if (isDemoMode) return;
+        setScanning(true);
+        try {
+            const res = await api.getTapes();
+            if (res.success && res.data) {
+                const mapped = res.data.tapes.map(t => ({
+                    ...t,
+                    barcode: t.barcode,
+                    alias: t.alias || t.barcode,
+                    location: t.location_type === 'drive'
+                        ? `Drive ${(t as any).drive_id ?? (t as any).drive_source_slot ?? 0}`
+                        : `Slot ${String(t.slot_number || (t as any).slot || 0).padStart(3, '0')}`,
+                    location_type: t.location_type,
+                    drive_id: (t as any).drive_id ?? (t as any).drive_source_slot ?? 0,
+                    status: t.location_type === 'drive' ? `Drive ${(t as any).drive_id ?? (t as any).drive_source_slot ?? 0}` : t.status === 'available' ? 'Online' : t.status === 'in_use' ? 'Busy' : t.status === 'error' ? 'Error' : 'Offline',
+                    capacity: (t.capacity_bytes ?? 0) > 0 ? Math.round((t.used_bytes || 0) / (t.capacity_bytes ?? 1) * 100) : 0,
+                    used: (t.used_bytes ?? 0) > 0 ? formatCapacity(t.used_bytes!) : '0.0TB',
+                    total: (t.capacity_bytes ?? 0) > 0 ? formatCapacity(t.capacity_bytes!) : '0.0TB',
+                    type: inferTapeType(t),
+                    date: '--',
+                    mount_count: t.mount_count || 0,
+                    error_count: t.error_count || 0,
+                    trust: t.trust_status || 'unknown',
+                    is_cleaning: t.is_cleaning_tape || t.barcode?.startsWith('CLN'),
+                    is_cleaning_tape: t.is_cleaning_tape || t.barcode?.startsWith('CLN'),
+                    cleaning_lives: t.cleaning_remaining_uses
+                }));
+                setTapes(mapped);
+                showToast('Inventory refreshed', 'success');
+            }
+        } catch {
+            showToast('Failed to refresh inventory', 'error');
+        } finally {
+            setScanning(false);
+        }
+    };
 
 
 
@@ -362,7 +423,7 @@ export default function TapesPage() {
                             Tape Inventory
                         </h1>
                         <div className="h-6 w-px bg-[#27272a] mx-2"></div>
-                        <div className="text-[10px] text-[#71717a] font-mono uppercase tracking-widest">LIBRARY_ID: FS-9942-X</div>
+                        <div className="text-[10px] text-[#71717a] font-mono uppercase tracking-widest">LIBRARY: {stats?.library_info?.name || 'LOCAL_LIBRARY'}</div>
                     </div>
                     <div className="flex items-center gap-4">
                         <div className="relative group">
@@ -433,19 +494,32 @@ export default function TapesPage() {
                 {/* Filters Row */}
                 <div className="flex shrink-0 items-center justify-between border-b border-[#27272a] bg-[#121214] px-6 py-3 z-10">
                     <div className="flex items-center gap-3">
-                        <select className="h-8 rounded-md border border-[#27272a] bg-[#18181b] px-3 text-[10px] font-bold uppercase tracking-wider text-[#e4e4e7] focus:border-primary focus:ring-0 outline-none">
-                            <option>All Statuses</option>
-                            <option>Online</option>
-                            <option>Offline</option>
+                        <select
+                            value={statusFilter}
+                            onChange={(e) => { setStatusFilter(e.target.value); setCurrentPage(1); }}
+                            className="h-8 rounded-md border border-[#27272a] bg-[#18181b] px-3 text-[10px] font-bold uppercase tracking-wider text-[#e4e4e7] focus:border-primary focus:ring-0 outline-none"
+                        >
+                            <option value="all">All Statuses</option>
+                            <option value="online">Online</option>
+                            <option value="offline">Offline</option>
                         </select>
-                        <select className="h-8 rounded-md border border-[#27272a] bg-[#18181b] px-3 text-[10px] font-bold uppercase tracking-wider text-[#e4e4e7] focus:border-primary focus:ring-0 outline-none">
-                            <option>All Media Types</option>
-                            <option>LTO-9</option>
-                            <option>LTO-8</option>
+                        <select
+                            value={mediaTypeFilter}
+                            onChange={(e) => { setMediaTypeFilter(e.target.value); setCurrentPage(1); }}
+                            className="h-8 rounded-md border border-[#27272a] bg-[#18181b] px-3 text-[10px] font-bold uppercase tracking-wider text-[#e4e4e7] focus:border-primary focus:ring-0 outline-none"
+                        >
+                            <option value="all">All Media Types</option>
+                            {Array.from(new Set(tapes.map(t => t.type).filter(Boolean))).map(tp => (
+                                <option key={tp} value={tp}>{tp}</option>
+                            ))}
                         </select>
                         <div className="h-4 w-px bg-[#27272a] mx-2"></div>
-                        <button className="text-[10px] font-bold text-primary hover:underline flex items-center gap-1 uppercase tracking-wider">
-                            <RefreshCw className="size-3.5" />
+                        <button
+                            onClick={handleRefreshInventory}
+                            disabled={scanning || isDemoMode}
+                            className="text-[10px] font-bold text-primary hover:underline flex items-center gap-1 uppercase tracking-wider disabled:opacity-50"
+                        >
+                            <RefreshCw className={cn("size-3.5", scanning && "animate-spin")} />
                             Refresh
                         </button>
                     </div>

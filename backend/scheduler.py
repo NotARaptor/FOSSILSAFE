@@ -155,7 +155,7 @@ class BackupScheduler:
     def _add_schedule_job(self, schedule):
         """Add a single schedule to APScheduler."""
         schedule_id = schedule.get('id')
-        cron_expr = schedule.get('cron_expression')
+        cron_expr = schedule.get('cron') or schedule.get('cron_expression')
         if not cron_expr:
             return
         
@@ -204,17 +204,6 @@ class BackupScheduler:
 
             schedule_type = schedule.get('schedule_type', 'backup')
 
-            with self._execution_lock:
-                # Update last run time
-                self.db.update_schedule_last_run(schedule_id)
-
-                # Check if there's already a running job for this schedule
-                active_jobs = self.db.get_active_jobs()
-                for job in active_jobs:
-                    if job.get('schedule_id') == schedule_id:
-                        logger.warning(f"Job for schedule {schedule_id} already running, skipping")
-                        return
-
             # Parse tapes list
             tapes = schedule.get('tapes', [])
             if isinstance(tapes, str):
@@ -224,15 +213,24 @@ class BackupScheduler:
                 if not self.verification_service:
                     logger.error("Verification service not available")
                     return
-                
-                job_name = f"Verify: {schedule.get('name', schedule_id)}"
-                job_id = self.db.create_job(
-                    name=job_name,
-                    job_type='verification',
-                    tapes=tapes,
-                    schedule_id=schedule_id,
-                    verify=True # Explicitly verifying
-                )
+
+                with self._execution_lock:
+                    active_jobs = self.db.get_active_jobs()
+                    for job in active_jobs:
+                        if job.get('schedule_id') == schedule_id:
+                            logger.warning(f"Job for schedule {schedule_id} already running, skipping")
+                            return
+
+                    job_name = f"Verify: {schedule.get('name', schedule_id)}"
+                    job_id = self.db.create_job(
+                        name=job_name,
+                        job_type='verification',
+                        tapes=tapes,
+                        schedule_id=schedule_id,
+                        verify=True # Explicitly verifying
+                    )
+                    self.db.update_schedule_last_run(schedule_id)
+
                 logger.info(f"Starting scheduled verification job {job_id}")
                 self.verification_service.start_verification_job(tapes, job_id)
                 return
@@ -243,29 +241,35 @@ class BackupScheduler:
             if not source_id:
                 logger.error(f"Schedule {schedule_id} missing source_id")
                 return
-            
-            # ... (rest of backup logic) ...
-            
-            drive = schedule.get('drive', 0)
-            target_drive = drive
 
-            # Auto-drive selection
-            if drive == -1:
-                target_drive = -1
-            else:
-                target_drive = drive
-            
-            job_id = self.db.create_job(
-                name=job_name,
-                source_id=source_id,
-                tapes=tapes,
-                verify=self.db.get_bool_setting('verification_enabled', True),
-                duplicate=schedule.get('duplicate', False),
-                schedule_id=schedule_id,
-                drive=target_drive,
-                compression=schedule.get('compression', 'none'),
-                backup_mode=schedule.get('backup_mode', 'full')
+            drive = schedule.get('drive', 0)
+            target_drive = -1 if drive == -1 else drive
+            verify_setting = schedule.get('verify')
+            verify_enabled = (
+                self.db.get_bool_setting('verification_enabled', True)
+                if verify_setting is None else bool(verify_setting)
             )
+
+            with self._execution_lock:
+                active_jobs = self.db.get_active_jobs()
+                for job in active_jobs:
+                    if job.get('schedule_id') == schedule_id:
+                        logger.warning(f"Job for schedule {schedule_id} already running, skipping")
+                        return
+
+                job_id = self.db.create_job(
+                    name=job_name,
+                    source_id=source_id,
+                    tapes=tapes,
+                    verify=verify_enabled,
+                    duplicate=schedule.get('duplicate', False),
+                    schedule_id=schedule_id,
+                    drive=target_drive,
+                    compression=schedule.get('compression', 'none'),
+                    encryption=schedule.get('encryption', 'none'),
+                    backup_mode=schedule.get('backup_mode', 'full')
+                )
+                self.db.update_schedule_last_run(schedule_id)
             
             # Run preflight check
             job = self.db.get_job(job_id)
@@ -365,7 +369,7 @@ class BackupScheduler:
 
     def _schedule_system_tasks(self):
         """Schedule periodic system tasks like catalog sync."""
-        interval_hours = int(self.db.get_setting('catalog_sync_interval_hours', 24))
+        interval_hours = int(self.db.get_setting('catalog_sync_interval_hours', 24)) if hasattr(self.db, 'get_setting') else 24
         if interval_hours > 0:
             logger.info(f"Scheduling periodic catalog sync every {interval_hours} hours")
             self.scheduler.add_job(

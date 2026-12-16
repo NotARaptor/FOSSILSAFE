@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route } from "react-router-dom"
+import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import React, { useState, useEffect, ReactNode } from "react"
 import AppLayout from "@/layouts/AppLayout"
@@ -20,40 +20,48 @@ import { ToastProvider } from "@/contexts/ToastContext"
 
 const queryClient = new QueryClient()
 
-type AppState = 'loading' | 'setup' | 'login' | 'authenticated'
+type AppState = 'loading' | 'error' | 'setup' | 'login' | 'authenticated'
 
 function AppContent() {
-  const { isAuthenticated, isLoading, login } = useAuth()
+  const { isAuthenticated, isLoading, login, checkAuth } = useAuth()
   const [appState, setAppState] = useState<AppState>('loading')
   const [setupRequired, setSetupRequired] = useState<boolean | null>(null)
+  const [bootError, setBootError] = useState<string | null>(null)
+  const [bootAttempt, setBootAttempt] = useState(0)
 
   useEffect(() => {
-    // Check if setup is required
+    let cancelled = false
     let retryCount = 0;
     const maxRetries = 5;
+    setBootError(null)
 
     const checkSetupStatus = async () => {
       try {
         const res = await fetch('/api/auth/setup-status')
-        if (!res.ok) throw new Error('Backend error')
+        if (!res.ok) throw new Error(`Backend responded with HTTP ${res.status}`)
         const data = await res.json()
-        setSetupRequired(data.data?.setup_required ?? false)
+        if (!cancelled) {
+          setSetupRequired(data.data?.setup_required ?? false)
+        }
       } catch (err) {
         console.error('Setup status check failed:', err)
-        if (retryCount < maxRetries) {
+        if (!cancelled && retryCount < maxRetries) {
           retryCount++;
           setTimeout(checkSetupStatus, 2000);
-        } else {
-          // Final failure: show error instead of defaulting to false
-          setSetupRequired(null) // Keep as null to indicate loading/failed
+        } else if (!cancelled) {
+          setSetupRequired(null)
+          setBootError(err instanceof Error ? err.message : 'Unable to reach FossilSafe backend')
         }
       }
     }
     checkSetupStatus()
-  }, [])
+    return () => { cancelled = true }
+  }, [bootAttempt])
 
   useEffect(() => {
-    if (setupRequired === null || isLoading) {
+    if (bootError) {
+      setAppState('error')
+    } else if (setupRequired === null || isLoading) {
       setAppState('loading')
     } else if (setupRequired) {
       setAppState('setup')
@@ -62,15 +70,34 @@ function AppContent() {
     } else {
       setAppState('authenticated')
     }
-  }, [setupRequired, isAuthenticated, isLoading])
+  }, [setupRequired, isAuthenticated, isLoading, bootError])
 
   const handleSetupComplete = (token: string, username: string, role: string) => {
     setSetupRequired(false)
     login(token, { id: 0, username, role, has_2fa: false })
+    void checkAuth()
   }
 
   const handleLogin = (token: string, username: string, role: string) => {
     login(token, { id: 0, username, role, has_2fa: false })
+    void checkAuth()
+  }
+
+  if (appState === 'error') {
+    return (
+      <div className="min-h-screen bg-[#09090b] flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-[#121214] border border-destructive/30 rounded-lg p-6 text-center space-y-4">
+          <div className="text-xs font-mono uppercase tracking-widest text-destructive">Backend Unreachable</div>
+          <p className="text-sm text-[#a1a1aa]">{bootError}</p>
+          <button
+            onClick={() => setBootAttempt((n) => n + 1)}
+            className="px-4 py-2 bg-primary text-black text-xs font-bold uppercase tracking-wider rounded hover:bg-primary/90 transition-colors"
+          >
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    )
   }
 
   if (appState === 'loading') {
@@ -108,6 +135,7 @@ function AppContent() {
           <Route path="/backup-sets" element={<BackupSetsPage />} />
           <Route path="/recovery" element={<RecoveryPage />} />
           <Route path="/settings" element={<SettingsPage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
     </BrowserRouter>

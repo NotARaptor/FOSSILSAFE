@@ -26,6 +26,7 @@ Enhanced with:
 """
 
 import threading
+import logging
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -782,7 +783,13 @@ class CheckpointManager:
 
 # LogManager imported from backend.log_manager
 
+logger = logging.getLogger(__name__)
+
+
 def _setup_request_tracing(app):
+    if getattr(app, '_request_tracing_configured', False):
+        return
+    app._request_tracing_configured = True
     @app.before_request
     def before_request():
         g.request_id = request.headers.get('X-Request-ID') or str(uuid.uuid4())
@@ -862,15 +869,20 @@ def _refresh_tape_ltfs_metadata(barcode: str, drive: int = 0) -> Optional[Dict[s
 
 
 def _log_tape_command(entry: Dict[str, Any]) -> None:
-    if not log_manager:
-        return
     command = entry.get("command") or []
     if not command:
         return
     binary = os.path.basename(str(command[0]))
     if binary not in ("mtx", "mt", "ltfs", "mkltfs", "ltfsck"):
         return
+    args = [str(part).strip().lower() for part in command[1:]]
+    cmd_name = str(entry.get("name") or "")
+    is_routine_status = binary in ("mtx", "mt") and (
+        "status" in args or cmd_name in ("mtx_status", "mt_status", "mt_status_probe")
+    )
     if entry.get("returncode") not in (None, 0) or entry.get("timed_out"):
+        if not log_manager:
+            return
         error_type = entry.get("error_type")
         suggested_fix = None
         if error_type == "permission_denied":
@@ -885,7 +897,9 @@ def _log_tape_command(entry: Dict[str, Any]) -> None:
         if suggested_fix:
             details["suggested_fix"] = suggested_fix
         log_error("Tape command failed", "tape_cmd", json.dumps(details))
-    else:
+    elif is_routine_status:
+        logger.debug("Tape status poll: %s", json.dumps(entry))
+    elif log_manager:
         log_info("Tape command executed", "tape_cmd", json.dumps(entry))
 
 
@@ -4975,7 +4989,7 @@ def _initialize_dependent_services(tape_ctrl):
         get_streaming_config(db),
         library_manager=library_manager
     )
-    backup_engine = BackupEngine(db, tape_controller, smb_client, socketio, source_manager, library_manager=library_manager, webhook_service=webhook_service, spanning_manager=spanning_manager)
+    backup_engine = BackupEngine(db, tape_controller, smb_client, socketio, source_manager, library_manager=library_manager, webhook_service=webhook_service, spanning_manager=spanning_manager, duplication_engine=duplication_engine)
     advanced_restore_engine = AdvancedRestoreEngine(db, tape_controller, socketio, duplication_engine=duplication_engine, library_manager=library_manager)
     
     # Import and initialize VerificationService

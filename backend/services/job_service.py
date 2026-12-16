@@ -23,23 +23,56 @@ class JobService:
         self._internal_job_cancel_flags: Dict[int, threading.Event] = {}
         
     def cleanup_orphaned_jobs(self):
-        """Mark 'running' jobs as failed if they don't have an active worker thread."""
+        """Mark active/queued/paused jobs and restore jobs as failed when no worker is running."""
+        orphan_statuses = (
+            'running', 'pending', 'waiting_for_tape', 'waiting_for_drive',
+            'queued', 'paused', 'blocked', 'cancel_requested',
+        )
         try:
-            active_jobs = self.db.get_active_jobs()
-            running_ids = [j.get('id') for j in active_jobs if j.get('status') in ('running', 'pending')]
-            
-            if not running_ids:
-                return
-                
-            # If we just started, everything is orphaned
-            for jid in running_ids:
-                if self.backup_engine and hasattr(self.backup_engine, 'active_jobs'):
-                    if jid not in self.backup_engine.active_jobs:
-                        self.db.update_job_status(jid, 'failed', 'Job orphaned (engine restart or crash)')
-                        self.db.add_job_log(jid, 'error', 'Job marked as failed due to being orphaned after restart/crash')
-                else:
-                    # Fallback cleanup
-                    self.db.update_job_status(jid, 'failed', 'Job orphaned')
+            active_engine_jobs = (
+                getattr(self.backup_engine, 'active_jobs', {})
+                if self.backup_engine else {}
+            )
+
+            all_jobs = self.db.get_all_jobs(limit=1000) if hasattr(self.db, 'get_all_jobs') else self.db.get_active_jobs()
+            for job in all_jobs:
+                jid = job.get('id')
+                status = job.get('status')
+                if jid is None or status not in orphan_statuses:
+                    continue
+                if jid in active_engine_jobs:
+                    continue
+
+                self.db.update_job_status(jid, 'failed', 'Job orphaned (engine restart or crash)')
+                try:
+                    self.db.add_job_log(jid, 'error', 'Job marked as failed due to being orphaned after restart/crash')
+                except Exception:
+                    pass
+                try:
+                    self.db.execute(
+                        "UPDATE tapes SET status = 'available', reserved_by_job = NULL WHERE reserved_by_job = ?",
+                        (jid,),
+                    )
+                except Exception as res_err:
+                    logger.warning(f"Failed to release tape reservation for orphaned job {jid}: {res_err}")
+
+            # Release any remaining restore_jobs stuck in active/waiting states without a worker
+            try:
+                rows = self.db.execute(
+                    "SELECT id FROM restore_jobs WHERE status IN ('running', 'pending', 'waiting_for_tape')"
+                ).fetchall()
+                for row in rows:
+                    rid = row['id'] if isinstance(row, dict) or hasattr(row, 'keys') else row[0]
+                    if rid not in active_engine_jobs:
+                        self.db.update_restore_status(
+                            rid,
+                            'failed',
+                            error='Restore job orphaned after restart or crash',
+                        )
+            except Exception as rst_err:
+                logger.warning(f"Failed to clean orphaned restore_jobs: {rst_err}")
+
+            self.db.commit()
         except Exception as e:
             logger.warning(f"cleanup_orphaned_jobs failed: {e}")
 

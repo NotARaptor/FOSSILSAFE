@@ -1,4 +1,8 @@
 import os
+import threading
+
+_post_fork_lock = threading.Lock()
+_initialized_worker_pids: set[int] = set()
 
 bind = f"{os.getenv('FOSSILSAFE_BACKEND_BIND', '127.0.0.1')}:{os.getenv('FOSSILSAFE_BACKEND_PORT', '5000')}"
 worker_class = "gthread"
@@ -14,6 +18,12 @@ loglevel = os.getenv("FOSSILSAFE_GUNICORN_LOGLEVEL", "info")
 logger_class = "backend.gunicorn_logger.FossilSafeLogger"
 
 def post_fork(server, worker):
+    pid = os.getpid()
+    with _post_fork_lock:
+        if pid in _initialized_worker_pids:
+            server.log.info("Worker %s (pid: %s) already initialized; skipping duplicate post_fork", worker.age, pid)
+            return
+        _initialized_worker_pids.add(pid)
     server.log.info("Worker spawned (pid: %s), initializing services...", worker.pid)
     try:
         from backend.lto_backend_main import initialize_backend

@@ -28,6 +28,8 @@ export default function RestorePage() {
     // Filters
     const [selectedTape, setSelectedTape] = useState<string>('all');
     const [selectedExtension, setSelectedExtension] = useState<string>('all');
+    const [recentWindow, setRecentWindow] = useState<'all' | '30d' | '7d'>('all');
+    const [restoreFeedback, setRestoreFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
     const [availableTapes, setAvailableTapes] = useState<string[]>([]);
     const [availableExtensions] = useState<string[]>(['.bin', '.txt', '.sql', '.tar', '.gz']);
 
@@ -134,11 +136,13 @@ export default function RestorePage() {
                     if (f.checksum) seenChecksums.add(f.checksum);
 
                     const rawSize = f.file_size ?? f.size;
+                    const archivedDate = new Date(f.created_at || f.archived_at || Date.now());
                     return {
                         id: f.id,
                         name: f.filename || f.file_name || f.name || f.file_path,
                         size: f.size_readable || (typeof rawSize === 'number' ? `${(rawSize / (1024 * 1024 * 1024)).toFixed(2)} GB` : '0.0 GB'),
-                        date: new Date(f.created_at || f.archived_at || Date.now()).toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' }),
+                        date: archivedDate.toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' }),
+                        rawTimestamp: archivedDate.getTime(),
                         tapeId: f.tape_barcode || f.barcode || 'UNK',
                         isEncrypted: f.is_encrypted,
                         checksum: f.checksum,
@@ -232,10 +236,15 @@ export default function RestorePage() {
                                 <option value="all">Any Extension</option>
                                 {availableExtensions.map(e => <option key={e} value={e}>{e.toUpperCase()}</option>)}
                             </select>
-                            <button className="flex items-center gap-2 px-3 py-1.5 rounded bg-[#18181b] border border-[#27272a] text-[#71717a] text-[9px] font-bold uppercase tracking-wider transition-all">
-                                <span>Recent: 30D</span>
-                                <span className="material-symbols-outlined text-[14px]">expand_more</span>
-                            </button>
+                            <select
+                                value={recentWindow}
+                                onChange={(e) => setRecentWindow(e.target.value as 'all' | '30d' | '7d')}
+                                className="bg-[#18181b] border border-[#27272a] text-[#71717a] text-[9px] font-bold uppercase tracking-wider px-3 py-1.5 rounded outline-none focus:border-primary/40"
+                            >
+                                <option value="all">All Time</option>
+                                <option value="30d">Recent: 30D</option>
+                                <option value="7d">Recent: 7D</option>
+                            </select>
                         </div>
                     </div>
 
@@ -255,7 +264,14 @@ export default function RestorePage() {
                                 <div className="size-8 rounded-full border-2 border-primary/20 border-t-primary animate-spin"></div>
                                 <span className="text-[10px] font-bold uppercase tracking-widest">Searching...</span>
                             </div>
-                        ) : files.length === 0 ? (
+                        ) : (() => {
+                            const cutoffMs = recentWindow === 'all'
+                                ? 0
+                                : Date.now() - (recentWindow === '7d' ? 7 : 30) * 86400000;
+                            const visibleFiles = cutoffMs > 0
+                                ? files.filter(f => !f.rawTimestamp || f.rawTimestamp >= cutoffMs)
+                                : files;
+                            return visibleFiles.length === 0 ? (
                             <div className="flex flex-col items-center justify-center h-full text-[#71717a]">
                                 <span className="material-symbols-outlined text-4xl mb-2 opacity-20">search_off</span>
                                 <span className="text-[10px] font-bold uppercase tracking-widest">No objects found</span>
@@ -263,7 +279,7 @@ export default function RestorePage() {
                         ) : (
                             <table className="w-full text-left border-collapse">
                                 <tbody className="divide-y divide-[#27272a] text-xs">
-                                    {files.map((file) => {
+                                    {visibleFiles.map((file) => {
                                         const isSelected = selectedFiles.some(sf => sf.id === file.id);
                                         return (
                                             <tr 
@@ -306,7 +322,8 @@ export default function RestorePage() {
                                     })}
                                 </tbody>
                             </table>
-                        )}
+                            );
+                        })()}
                     </div>
                     {!loading && totalFiles > 0 && (
                         <div className="px-4 py-2.5 border-t border-[#27272a] bg-[#121214] flex items-center justify-between text-[10px] font-mono text-[#71717a]">
@@ -495,6 +512,16 @@ export default function RestorePage() {
 
                     {/* Footer Actions */}
                     <div className="p-6 border-t border-[#27272a] bg-black/20 flex flex-col gap-3">
+                        {restoreFeedback && (
+                            <div className={cn(
+                                "p-2.5 rounded border text-[10px] font-mono",
+                                restoreFeedback.type === 'success'
+                                    ? "bg-primary/10 border-primary/30 text-primary"
+                                    : "bg-destructive/10 border-destructive/30 text-destructive"
+                            )}>
+                                {restoreFeedback.message}
+                            </div>
+                        )}
                         <div className="flex gap-2">
                             {wizardStep !== 'selection' && (
                                 <button
@@ -516,6 +543,7 @@ export default function RestorePage() {
                                 <button
                                     onClick={async () => {
                                         setRestoring(true);
+                                        setRestoreFeedback(null);
                                         const res = await api.initiateRestore({
                                             files: selectedFiles.map(f => ({ id: f.id, file_path: f.name })),
                                             destination: selectedDestination ? selectedDestination.path : customDestination,
@@ -524,6 +552,10 @@ export default function RestorePage() {
                                             confirm: true
                                         });
                                         if (res.success) {
+                                            setRestoreFeedback({
+                                                type: 'success',
+                                                message: `Restore job #${res.data?.restore_id ?? ''} initiated successfully`
+                                            });
                                             if (totalSlots <= 1) {
                                                 const req = res.data?.required_tapes || [];
                                                 if (req.length > 0) {
@@ -535,6 +567,11 @@ export default function RestorePage() {
                                                     setShowModal(true);
                                                 }
                                             }
+                                        } else {
+                                            setRestoreFeedback({
+                                                type: 'error',
+                                                message: res.error || 'Failed to initiate restore'
+                                            });
                                         }
                                         setRestoring(false);
                                     }}

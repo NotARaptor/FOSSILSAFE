@@ -7,7 +7,16 @@ import threading
 from backend import lto_backend_main
 
 
+_defer_init_lock = threading.Lock()
+_defer_init_pids: set[int] = set()
+
+
 def _defer_hardware_init() -> None:
+    pid = os.getpid()
+    with _defer_init_lock:
+        if pid in _defer_init_pids:
+            return
+        _defer_init_pids.add(pid)
     def _init() -> None:
         try:
             lto_backend_main.create_socketio()

@@ -78,8 +78,8 @@ export default function SelfTestPage() {
     useEffect(() => {
         if (!socket) return;
         const handleUpdate = (data: any) => {
-            if (data.type === 'diagnostics_run') {
-                if (data.status === 'completed' || data.status === 'error') {
+            if (data?.type === 'diagnostics_run' || data?.job_type === 'diagnostics_run') {
+                if (data.status === 'completed' || data.status === 'error' || data.status === 'failed') {
                     setRunning(false);
                     fetchReports();
                     fetchHealth();
@@ -87,8 +87,12 @@ export default function SelfTestPage() {
             }
         };
         socket.on('job_status_change', handleUpdate);
+        socket.on('job_update', handleUpdate);
+        socket.on('job_progress', handleUpdate);
         return () => {
             socket.off('job_status_change', handleUpdate);
+            socket.off('job_update', handleUpdate);
+            socket.off('job_progress', handleUpdate);
         };
     }, [socket]);
 
@@ -119,8 +123,8 @@ export default function SelfTestPage() {
     };
 
     const downloadReport = async (reportId: number, kind: 'json' | 'text') => {
-        const url = await api.getDiagnosticsReportDownloadUrl(reportId, kind);
-        window.open(url, '_blank');
+        const ext = kind === 'json' ? 'json' : 'txt';
+        await api.downloadBlob(`/api/diagnostics/reports/${reportId}/download?kind=${kind}`, `diagnostics-report-${reportId}.${ext}`);
     };
 
     const getStatusIcon = (status: string) => {

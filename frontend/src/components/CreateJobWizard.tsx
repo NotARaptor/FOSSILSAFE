@@ -55,7 +55,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
     const [step, setStep] = useState<WizardStep>('type')
     const [jobType, setJobType] = useState<JobType | null>(null)
     const [sourcePath, setSourcePath] = useState('')
-    const [selectedSourceId, setSelectedSourceId] = useState<number | null>(null)
+    const [selectedSourceId, setSelectedSourceId] = useState<string | number | null>(null)
     const [sourceTab, setSourceTab] = useState<'managed' | 'manual' | 'upload'>('managed')
     const [uploadGroupId, setUploadGroupId] = useState('')
     const [sources, setSources] = useState<any[]>([])
@@ -349,10 +349,17 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
 
         try {
             if (jobType === 'restore') {
-                // For a full tape restore via wizard
+                const filesRes = await api.getFilesByTape(selectedTape)
+                const tapeFiles = (filesRes.success && filesRes.data?.files) ? filesRes.data.files : []
+                if (tapeFiles.length === 0) {
+                    throw new Error(`No cataloged files found on tape ${selectedTape} to restore`)
+                }
                 const res = await api.initiateRestore({
-                    files: [],
-                    destination: sourcePath, // We use step 3's path
+                    files: tapeFiles.map((f: any) => ({
+                        ...(f.id != null ? { id: f.id } : {}),
+                        file_path: f.file_path_on_tape || f.file_path
+                    })),
+                    destination: sourcePath,
                     tape_barcode: selectedTape,
                     restoreType: 'file',
                     confirm: true,
@@ -368,7 +375,8 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                 const res = await api.createJob({
                     job_type: jobType,
                     name: `${jobType}_${Date.now()}`,
-                    source_id: selectedSourceId?.toString() || '',
+                    source_id: selectedSourceId ? String(selectedSourceId) : '',
+                    source_path: sourcePath || undefined,
                     tapes: [selectedTape],
                     compression: compression ? 'zstd' : 'none',
                     encryption: encryption,
