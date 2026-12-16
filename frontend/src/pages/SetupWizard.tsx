@@ -3,6 +3,7 @@ import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
 import { QRCodeSVG } from "qrcode.react"
 import { AppIcon } from "@/components/ui/AppIcon"
+import ConfirmationModal from "@/components/ui/ConfirmationModal"
 
 type SetupStep = 'welcome' | 'secure-check' | 'admin' | '2fa' | 'tape-init' | 'complete'
 
@@ -45,6 +46,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
     const [error, setError] = useState('')
     const [isLoading, setIsLoading] = useState(false)
+    const [confirmTapeInitOpen, setConfirmTapeInitOpen] = useState(false)
     const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
     const completeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -86,7 +88,6 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             setError('API Key is required in Secure Mode')
             return
         }
-        localStorage.setItem('apiKey', apiKey.trim()) // Persist for session
         setError('')
         setStep('admin')
     }
@@ -198,11 +199,13 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         }
     }
 
-    const handleStartTapeInit = async () => {
-        const count = tapeStatus?.count || 0
-        if (!window.confirm(`Initialize all ${count} discovered tape(s)? All existing data on those tapes will be permanently erased.`)) {
-            return
-        }
+    const handleStartTapeInit = () => {
+        setError('')
+        setConfirmTapeInitOpen(true)
+    }
+
+    const executeStartTapeInit = async () => {
+        setConfirmTapeInitOpen(false)
         setError('')
         setIsLoading(true)
         try {
@@ -577,6 +580,15 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                     </a>
                 </div>
             </div>
+            <ConfirmationModal
+                isOpen={confirmTapeInitOpen}
+                onClose={() => setConfirmTapeInitOpen(false)}
+                onConfirm={executeStartTapeInit}
+                title="Initialize Discovered Tapes"
+                message={`Initialize all ${tapeStatus?.count || 0} discovered tape(s)? All existing data on those tapes will be permanently erased.`}
+                confirmText="Initialize Tapes"
+                variant="danger"
+            />
         </div>
     )
 }

@@ -4,6 +4,7 @@ import { api, BackupSet, Snapshot, GraphData } from "@/lib/api"
 import { formatLocalTimestamp, formatStorageBytes } from "@/lib/format"
 import { ErrorState } from "@/components/ui/ErrorState"
 import { EmptyState } from "@/components/ui/EmptyState"
+import { Modal } from "@/components/ui/Modal"
 import { Database, Clock, ChevronRight, Share2, Info } from "lucide-react"
 import BackupSetTopology from "../components/BackupSetTopology";
 
@@ -232,10 +233,15 @@ export default function BackupSetsPage() {
                     </div>
                 </div>
             )}
-            {inspectedSnapshot && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="snapshot-details-title">
-                    <div className="absolute inset-0 bg-black/80 backdrop-blur-sm" onClick={() => setInspectedSnapshot(null)} />
-                    <div className="relative w-full max-w-md bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden p-6 space-y-4">
+            <Modal
+                isOpen={Boolean(inspectedSnapshot)}
+                onClose={() => setInspectedSnapshot(null)}
+                titleId="snapshot-details-title"
+                className="z-50 p-4"
+                panelClassName="w-full max-w-md bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl overflow-hidden p-6 space-y-4"
+            >
+                {inspectedSnapshot && (
+                    <>
                         <div className="flex items-center justify-between border-b border-[#27272a] pb-3">
                             <h3 id="snapshot-details-title" className="text-sm font-bold text-white uppercase tracking-wider">
                                 Snapshot #{inspectedSnapshot.id} Details
@@ -278,9 +284,9 @@ export default function BackupSetsPage() {
                                 </div>
                             </div>
                         </div>
-                    </div>
-                </div>
-            )}
+                    </>
+                )}
+            </Modal>
         </div>
     )
 }

@@ -654,12 +654,13 @@ export default function SettingsPage() {
                     a.href = url;
                     a.download = `fossil_safe_compliance_${new Date().toISOString().split('T')[0]}.json`;
                     a.click();
+                    showToast('Compliance report generated and downloaded.', 'success');
                 } else {
-                    alert('Failed to generate compliance report: ' + res.error);
+                    showToast('Failed to generate compliance report: ' + (res.error || 'Unknown error'), 'error');
                 }
             }
         } catch (e: any) {
-            alert('Error generating report: ' + e.message);
+            showToast('Error generating report: ' + (e.message || 'Unknown error'), 'error');
         } finally {
             setGeneratingReport(false);
         }
@@ -677,11 +678,11 @@ export default function SettingsPage() {
                 if (res.success && res.data) {
                     setVerificationResult(res.data);
                 } else {
-                    alert('Verification failed: ' + res.error);
+                    showToast('Verification failed: ' + (res.error || 'Unknown error'), 'error');
                 }
             }
         } catch (e: any) {
-            alert('Verification error: ' + e.message);
+            showToast('Verification error: ' + (e.message || 'Unknown error'), 'error');
         } finally {
             setVerifyingAudit(false);
         }

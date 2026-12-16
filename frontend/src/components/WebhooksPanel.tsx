@@ -26,6 +26,7 @@ export default function WebhooksPanel() {
     const [selectedEvents, setSelectedEvents] = useState<string[]>(EVENT_SOURCES.map(e => e.id));
     const [submitting, setSubmitting] = useState(false);
     const [testing, setTesting] = useState(false);
+    const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
     const [confirmDelete, setConfirmDelete] = useState<{ isOpen: boolean; id: number | null }>({ isOpen: false, id: null });
 
@@ -59,6 +60,7 @@ export default function WebhooksPanel() {
     const handleCreate = async (e: React.FormEvent) => {
         e.preventDefault();
         setSubmitting(true);
+        setFeedback(null);
         try {
             const res = await api.createWebhook({
                 name,
@@ -71,12 +73,13 @@ export default function WebhooksPanel() {
                 setName('');
                 setUrl('');
                 setSecret('');
+                setFeedback({ type: 'success', message: 'Webhook created and activated.' });
                 fetchWebhooks();
             } else {
-                alert(`Error: ${res.error}`);
+                setFeedback({ type: 'error', message: res.error || 'Failed to create webhook.' });
             }
-        } catch (e) {
-            alert('Failed to create webhook');
+        } catch (e: any) {
+            setFeedback({ type: 'error', message: e?.message || 'Failed to create webhook.' });
         } finally {
             setSubmitting(false);
         }
@@ -98,15 +101,16 @@ export default function WebhooksPanel() {
 
     const handleTest = async () => {
         setTesting(true);
+        setFeedback(null);
         try {
             const res = await api.testWebhook({ url, secret });
             if (res.success) {
-                alert(`Success! Terminal responded with status ${res.data?.status}`);
+                setFeedback({ type: 'success', message: `Webhook test succeeded (HTTP ${res.data?.status ?? '200'}).` });
             } else {
-                alert(`Test failed: ${res.error}`);
+                setFeedback({ type: 'error', message: `Webhook test failed: ${res.error || 'Unknown error'}` });
             }
-        } catch (e) {
-            alert('Network error testing webhook');
+        } catch (e: any) {
+            setFeedback({ type: 'error', message: e?.message || 'Network error testing webhook.' });
         } finally {
             setTesting(false);
         }
@@ -145,6 +149,27 @@ export default function WebhooksPanel() {
                     </button>
                 )}
             </header>
+
+            {feedback && (
+                <div
+                    role={feedback.type === 'error' ? 'alert' : 'status'}
+                    className={cn(
+                        "rounded border px-4 py-3 text-xs flex items-center justify-between gap-3",
+                        feedback.type === 'error'
+                            ? "bg-destructive/10 border-destructive/30 text-destructive"
+                            : "bg-primary/10 border-primary/30 text-primary"
+                    )}
+                >
+                    <span>{feedback.message}</span>
+                    <button
+                        type="button"
+                        onClick={() => setFeedback(null)}
+                        className="text-[10px] font-bold uppercase tracking-wider opacity-70 hover:opacity-100"
+                    >
+                        Dismiss
+                    </button>
+                </div>
+            )}
 
             {isAdding && (
                 <div className="bg-[#121214] border border-primary/30 rounded-lg p-6 space-y-6 shadow-[0_15px_40px_rgba(0,0,0,0.5)] border-white/10 animate-in slide-in-from-top-4 duration-300">
@@ -280,10 +305,12 @@ export default function WebhooksPanel() {
                                         </div>
                                     </div>
                                 </div>
-                                <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
+                                <div className="flex items-center gap-2 opacity-80 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                                     <button
+                                        type="button"
+                                        aria-label={`Delete webhook ${webhook.name || 'Untitled'}`}
                                         onClick={() => setConfirmDelete({ isOpen: true, id: webhook.id })}
-                                        className="p-2 hover:bg-red-500/10 hover:text-red-500 text-[#3f3f46] rounded transition-all"
+                                        className="p-2 hover:bg-red-500/10 hover:text-red-500 text-[#a1a1aa] rounded transition-all"
                                     >
                                         <Trash2 className="size-4" />
                                     </button>
