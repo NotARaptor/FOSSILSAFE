@@ -121,7 +121,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                     {/* Name & Type */}
                     <div className="space-y-4">
                         <div className="space-y-2">
-                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em] px-1">Source Name</label>
+                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em] px-1">Source Name</label>
                             <input
                                 type="text"
                                 value={name}
@@ -132,7 +132,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                         </div>
 
                         <div className="space-y-2">
-                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em] px-1">Source Type</label>
+                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em] px-1">Source Type</label>
                             <div className="grid grid-cols-3 md:grid-cols-6 gap-2">
                                 {(['smb', 'local', 'nfs', 'ssh', 'rsync', 's3'] as const).map(t => {
                                     return (
@@ -148,7 +148,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                                 "flex flex-col items-center justify-center gap-2 py-3 rounded border transition-all relative overflow-hidden",
                                                 type === t
                                                     ? "bg-primary/10 border-primary/50 text-white shadow-[0_0_10px_rgba(25,230,100,0.1)]"
-                                                    : "bg-[#18181b] border-[#27272a] text-[#71717a] hover:bg-[#27272a]"
+                                                    : "bg-[#18181b] border-[#27272a] text-[#a1a1aa] hover:bg-[#27272a]"
                                             )}
                                         >
                                             <span className="font-bold text-[10px] uppercase tracking-wider">{t}</span>
@@ -164,7 +164,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                         {type === 'smb' && (
                             <>
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Share Path (UNC)</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Share Path (UNC)</label>
                                     <input
                                         type="text"
                                         value={config.path || ''}
@@ -175,7 +175,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                 </div>
                                 <div className="grid grid-cols-2 gap-4">
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Username</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Username</label>
                                         <input
                                             type="text"
                                             value={config.username || ''}
@@ -184,20 +184,20 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                         />
                                     </div>
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Password</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Password</label>
                                         <input
                                             type="password"
                                             value={config.password || ''}
                                             onChange={(e) => handleConfigChange('password', e.target.value)}
                                             className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-xs text-white focus:border-primary/50 outline-none"
                                         />
-                                        <p className="text-[8px] text-[#71717a] mt-1 italic">
+                                        <p className="text-[8px] text-[#a1a1aa] mt-1 italic">
                                             Password is encrypted with AES-256 and never stored in plaintext.
                                         </p>
                                     </div>
                                 </div>
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Domain (Optional)</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Domain (Optional)</label>
                                     <input
                                         type="text"
                                         value={config.domain || ''}
@@ -211,7 +211,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                         {type === 's3' && (
                             <>
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Endpoint URL</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Endpoint URL</label>
                                     <input
                                         type="text"
                                         value={config.endpoint || ''}
@@ -221,7 +221,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                     />
                                 </div>
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Bucket</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Bucket</label>
                                     <input
                                         type="text"
                                         value={config.bucket || ''}
@@ -231,7 +231,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                 </div>
                                 <div className="grid grid-cols-2 gap-4">
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Access Key</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Access Key</label>
                                         <input
                                             type="text"
                                             value={config.access_key || ''}
@@ -240,14 +240,14 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                         />
                                     </div>
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Secret Key</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Secret Key</label>
                                         <input
                                             type="password"
                                             value={config.secret_key || ''}
                                             onChange={(e) => handleConfigChange('secret_key', e.target.value)}
                                             className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-xs font-mono text-white focus:border-primary/50 outline-none"
                                         />
-                                        <p className="text-[8px] text-[#71717a] mt-1 italic">
+                                        <p className="text-[8px] text-[#a1a1aa] mt-1 italic">
                                             Keys are encrypted with AES-256 and never stored in plaintext.
                                         </p>
                                     </div>
@@ -258,7 +258,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                         {type === 'nfs' && (
                             <>
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">NFS Server (IP or Hostname)</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">NFS Server (IP or Hostname)</label>
                                     <input
                                         type="text"
                                         value={config.nfs_server || ''}
@@ -268,7 +268,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                     />
                                 </div>
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Export Path</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Export Path</label>
                                     <input
                                         type="text"
                                         value={config.nfs_export || ''}
@@ -278,7 +278,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                     />
                                 </div>
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Mount Options (Optional)</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Mount Options (Optional)</label>
                                     <input
                                         type="text"
                                         value={config.nfs_options || ''}
@@ -293,7 +293,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                         {(type === 'ssh' || type === 'rsync') && (
                             <>
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Remote Host</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Remote Host</label>
                                     <input
                                         type="text"
                                         value={config.host || ''}
@@ -304,7 +304,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                 </div>
                                 <div className="grid grid-cols-2 gap-4">
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Username</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Username</label>
                                         <input
                                             type="text"
                                             value={config.username || ''}
@@ -313,7 +313,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                         />
                                     </div>
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Port</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Port</label>
                                         <input
                                             type="number"
                                             value={config.port || '22'}
@@ -323,7 +323,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                     </div>
                                 </div>
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Remote Path</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Remote Path</label>
                                     <input
                                         type="text"
                                         value={config.path || ''}
@@ -357,7 +357,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                                 </>
                                             )}
                                         </div>
-                                        <p className="text-[8px] text-[#71717a] leading-relaxed italic">
+                                        <p className="text-[8px] text-[#a1a1aa] leading-relaxed italic">
                                             Add this key to <code className="text-white">~/.ssh/authorized_keys</code> on the remote host.
                                         </p>
                                     </div>
@@ -367,7 +367,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
 
                         {type === 'local' && (
                             <div className="space-y-2">
-                                <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Absolute Local Path</label>
+                                <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Absolute Local Path</label>
                                 <input
                                     type="text"
                                     value={config.path || ''}
@@ -375,7 +375,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                     className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-xs font-mono text-white focus:border-primary/50 outline-none"
                                     placeholder="/mnt/storage/data"
                                 />
-                                <p className="text-[8px] text-[#71717a] leading-relaxed italic">
+                                <p className="text-[8px] text-[#a1a1aa] leading-relaxed italic">
                                     Path must be accessible by the FossilSafe service account.
                                 </p>
                             </div>
@@ -419,7 +419,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                     <div className="flex gap-3">
                         <button
                             onClick={handleClose}
-                            className="px-4 py-2 text-[#71717a] hover:text-white text-[10px] font-bold uppercase tracking-[0.2em] transition-colors"
+                            className="px-4 py-2 text-[#a1a1aa] hover:text-white text-[10px] font-bold uppercase tracking-[0.2em] transition-colors"
                         >
                             Cancel
                         </button>

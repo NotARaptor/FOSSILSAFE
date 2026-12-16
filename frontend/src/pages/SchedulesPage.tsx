@@ -76,7 +76,7 @@ export default function SchedulesPage() {
             <header className="flex items-center justify-between shrink-0">
                 <div>
                     <h1 className="text-xl font-bold tracking-tight text-white uppercase antialiased">Schedules</h1>
-                    <p className="text-xs text-[#71717a] font-mono mt-1">Automated job execution</p>
+                    <p className="text-xs text-[#a1a1aa] font-mono mt-1">Automated job execution</p>
                 </div>
                     <button
                         onClick={() => setShowCreateModal(true)}
@@ -90,7 +90,7 @@ export default function SchedulesPage() {
             <div className="flex-1 min-h-0 bg-[#121214] border border-[#27272a] rounded-lg overflow-hidden flex flex-col">
                 <div className="overflow-auto flex-1 custom-scrollbar">
                     <table className="w-full text-left text-xs">
-                        <thead className="bg-[#18181b] text-[9px] font-bold uppercase tracking-widest text-[#71717a] border-b border-[#27272a] sticky top-0 z-10">
+                        <thead className="bg-[#18181b] text-[9px] font-bold uppercase tracking-widest text-[#a1a1aa] border-b border-[#27272a] sticky top-0 z-10">
                             <tr>
                                 <th className="px-6 py-4">Name</th>
                                 <th className="px-6 py-4">Schedule (Cron)</th>
@@ -102,7 +102,7 @@ export default function SchedulesPage() {
                         </thead>
                         <tbody className="divide-y divide-[#27272a]">
                             {isLoading ? (
-                                <tr><td colSpan={6} className="px-6 py-12 text-center text-[#71717a]">Loading schedules...</td></tr>
+                                <tr><td colSpan={6} className="px-6 py-12 text-center text-[#a1a1aa]">Loading schedules...</td></tr>
                             ) : error ? (
                                 <tr>
                                     <td colSpan={6} className="p-4">
@@ -116,11 +116,11 @@ export default function SchedulesPage() {
                                     </td>
                                 </tr>
                             ) : schedules.length === 0 ? (
-                                <tr><td colSpan={6} className="px-6 py-12 text-center text-[#71717a]">No schedules configured</td></tr>
+                                <tr><td colSpan={6} className="px-6 py-12 text-center text-[#a1a1aa]">No schedules configured</td></tr>
                             ) : schedules.map((schedule) => (
                                 <tr key={schedule.id} className="hover:bg-white/[0.02] transition-colors group">
                                     <td className="px-6 py-4 font-bold text-white">{schedule.name}</td>
-                                    <td className="px-6 py-4 font-mono text-[#71717a]">{schedule.cron}</td>
+                                    <td className="px-6 py-4 font-mono text-[#a1a1aa]">{schedule.cron}</td>
                                     <td className="px-6 py-4">
                                         <span className="px-2 py-1 rounded bg-[#27272a] border border-[#3f3f46] text-[10px] uppercase font-bold text-[#a1a1aa]">{schedule.job_type}</span>
                                     </td>

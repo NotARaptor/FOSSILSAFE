@@ -68,12 +68,12 @@ export default function CatalogExportModal({ isOpen, onClose, tapes }: CatalogEx
 
                 {!result ? (
                     <div className="space-y-4">
-                        <p className="text-xs text-[#71717a]">
+                        <p className="text-xs text-[#a1a1aa]">
                             Exporting the catalog metadata allows you to restore the database structure on a standard FossilSafe instance without rescanning all tapes.
                         </p>
 
                         <div className="space-y-2">
-                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Target Tape</label>
+                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Target Tape</label>
                             <select
                                 value={selectedTape}
                                 onChange={(e) => setSelectedTape(e.target.value)}
@@ -122,7 +122,7 @@ export default function CatalogExportModal({ isOpen, onClose, tapes }: CatalogEx
                             <AppIcon name={result.success ? 'check' : 'error'} className="text-4xl" />
                         </div>
                         <h3 className="text-white font-bold mb-2">{result.success ? 'Export Complete' : 'Export Failed'}</h3>
-                        <p className="text-xs text-[#71717a] mb-6">{result.message}</p>
+                        <p className="text-xs text-[#a1a1aa] mb-6">{result.message}</p>
                         <button
                             type="button"
                             onClick={reset}

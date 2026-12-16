@@ -38,7 +38,7 @@ export function TapeSelect({ tapes, selectedBarcode, onSelect, filter, className
     return (
         <div className={cn("flex flex-col gap-3 h-full", className)}>
             <div className="relative shrink-0">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-[#71717a] size-4" />
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-[#a1a1aa] size-4" />
                 <input
                     type="text"
                     value={search}
@@ -51,8 +51,8 @@ export function TapeSelect({ tapes, selectedBarcode, onSelect, filter, className
             <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-1 space-y-2">
                 {isEmpty ? (
                     <div className="h-full flex flex-col items-center justify-center text-center border border-dashed border-[#27272a] rounded opacity-50 p-8">
-                        <Inbox className="size-10 text-[#71717a] mb-2" />
-                        <p className="text-xs text-[#71717a]">No tapes found</p>
+                        <Inbox className="size-10 text-[#a1a1aa] mb-2" />
+                        <p className="text-xs text-[#a1a1aa]">No tapes found</p>
                     </div>
                 ) : (
                     filteredTapes.map(tape => {
@@ -112,7 +112,7 @@ export function TapeSelect({ tapes, selectedBarcode, onSelect, filter, className
                                             <ShieldAlert className="size-4 text-destructive" strokeWidth={2.5} />
                                         )}
                                     </div>
-                                    <div className="text-xs text-[#71717a] font-medium truncate mt-1">
+                                    <div className="text-xs text-[#a1a1aa] font-medium truncate mt-1">
                                         {tape.alias || 'No Alias'}
                                     </div>
                                 </div>
@@ -140,7 +140,7 @@ export function TapeSelect({ tapes, selectedBarcode, onSelect, filter, className
                                             tape.status === 'available' ? "bg-emerald-500/5 text-emerald-500 border-emerald-500/20" :
                                                 tape.status === 'in_use' ? "bg-blue-500/5 text-blue-500 border-blue-500/20" :
                                                     tape.status === 'full' ? "bg-amber-500/5 text-amber-500 border-amber-500/20" :
-                                                        "bg-[#27272a] text-[#71717a] border-transparent"
+                                                        "bg-[#27272a] text-[#a1a1aa] border-transparent"
                                         )}>
                                             {tape.status.replace('_', ' ')}
                                         </span>

@@ -80,7 +80,7 @@ export default function BackupSetsPage() {
                 <h1 className="text-xl font-bold tracking-tight text-white uppercase antialiased">Tape Set Visualization</h1>
                 <div className="flex items-center gap-2 mt-1">
                     <div className="size-1 rounded-full bg-primary ring-2 ring-primary/20"></div>
-                    <span className="text-[10px] text-[#71717a] font-mono uppercase tracking-widest">Relational Topology Mapping</span>
+                    <span className="text-[10px] text-[#a1a1aa] font-mono uppercase tracking-widest">Relational Topology Mapping</span>
                 </div>
             </header>
 
@@ -103,7 +103,7 @@ export default function BackupSetsPage() {
                                         "w-full flex items-center justify-between p-4 rounded border transition-all text-left group",
                                         selectedSet?.id === set.id
                                             ? "bg-primary/10 border-primary/30 text-primary"
-                                            : "bg-[#121214] border-[#27272a] text-[#71717a] hover:border-[#3f3f46] hover:text-white"
+                                            : "bg-[#121214] border-[#27272a] text-[#a1a1aa] hover:border-[#3f3f46] hover:text-white"
                                     )}
                                 >
                                     <div className="flex flex-col gap-1 min-w-0 flex-1">
@@ -149,7 +149,7 @@ export default function BackupSetsPage() {
                                                 "px-4 py-1.5 rounded text-[10px] font-bold uppercase tracking-widest transition-all",
                                                 activeTab === 'topology'
                                                     ? "bg-primary text-black shadow-[0_0_15px_rgba(25,230,100,0.3)]"
-                                                    : "text-[#71717a] hover:text-white"
+                                                    : "text-[#a1a1aa] hover:text-white"
                                             )}
                                         >
                                             Topology
@@ -160,7 +160,7 @@ export default function BackupSetsPage() {
                                                 "px-4 py-1.5 rounded text-[10px] font-bold uppercase tracking-widest transition-all",
                                                 activeTab === 'snapshots'
                                                     ? "bg-primary text-black"
-                                                    : "text-[#71717a] hover:text-white"
+                                                    : "text-[#a1a1aa] hover:text-white"
                                             )}
                                         >
                                             Snapshots
@@ -174,7 +174,7 @@ export default function BackupSetsPage() {
                                         graphData ? (
                                             <BackupSetTopology data={graphData} />
                                         ) : (
-                                            <div className="absolute inset-0 flex items-center justify-center text-[#71717a] text-[10px] uppercase font-mono tracking-widest">
+                                            <div className="absolute inset-0 flex items-center justify-center text-[#a1a1aa] text-[10px] uppercase font-mono tracking-widest">
                                                 Constructing Graph...
                                             </div>
                                         )

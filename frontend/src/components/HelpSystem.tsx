@@ -90,7 +90,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                             </div>
                                             <div>
                                                 <h4 className="text-white font-bold uppercase text-xs mb-4">Optimized Data Flow</h4>
-                                                <div className="text-xs font-mono text-[#71717a] space-y-2">
+                                                <div className="text-xs font-mono text-[#a1a1aa] space-y-2">
                                                     Source (SMB/NFS/S3) <br />
                                                     &darr; <br />
                                                     NVMe Staging (IOStat Analytics) <br />
@@ -188,12 +188,12 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                         <div className="relative">
                                             <div className="absolute -left-[41px] top-0 w-5 h-5 rounded-full bg-[#27272a] border-2 border-[#71717a]"></div>
                                             <h4 className="text-white font-bold uppercase text-sm">1. Queued</h4>
-                                            <p className="text-xs text-[#71717a] mt-1">Job sits in database waiting for the scheduler.</p>
+                                            <p className="text-xs text-[#a1a1aa] mt-1">Job sits in database waiting for the scheduler.</p>
                                         </div>
                                         <div className="relative">
                                             <div className="absolute -left-[41px] top-0 w-5 h-5 rounded-full bg-primary border-2 border-primary animate-pulse"></div>
                                             <h4 className="text-white font-bold uppercase text-sm">2. Running / Spanning</h4>
-                                            <p className="text-xs text-[#71717a] mt-1">
+                                            <p className="text-xs text-[#a1a1aa] mt-1">
                                                 Data streams to tape. If tape fills, system pauses, unloads, and requests next tape (Email/Barcode alert).
                                                 This is "Tape Spanning".
                                             </p>
@@ -201,12 +201,12 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                         <div className="relative">
                                             <div className="absolute -left-[41px] top-0 w-5 h-5 rounded-full bg-[#27272a] border-2 border-[#71717a]"></div>
                                             <h4 className="text-white font-bold uppercase text-sm">3. Verification (Optional)</h4>
-                                            <p className="text-xs text-[#71717a] mt-1">System rewinds and reads back checksums (xxHash) to ensure integrity.</p>
+                                            <p className="text-xs text-[#a1a1aa] mt-1">System rewinds and reads back checksums (xxHash) to ensure integrity.</p>
                                         </div>
                                         <div className="relative">
                                             <div className="absolute -left-[41px] top-0 w-5 h-5 rounded-full bg-green-500 border-2 border-green-500"></div>
                                             <h4 className="text-white font-bold uppercase text-sm">4. Completed</h4>
-                                            <p className="text-xs text-[#71717a] mt-1">File index is committed to the "FossilSafe Catalog".</p>
+                                            <p className="text-xs text-[#a1a1aa] mt-1">File index is committed to the "FossilSafe Catalog".</p>
                                         </div>
                                     </div>
 
@@ -216,7 +216,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                             Modern tape drives require a constant flow of data to prevent "shoe-shining" (frequent stopping and repositioning of the tape).
                                             FossilSafe uses a multi-threaded staging pipeline to maintain native wire-speeds.
                                         </p>
-                                        <ul className="text-[11px] text-[#71717a] space-y-2 font-mono">
+                                        <ul className="text-[11px] text-[#a1a1aa] space-y-2 font-mono">
                                             <li><strong className="text-white">STAGE-AHEAD:</strong> The system buffers data on NVMe storage before starting the tape write.</li>
                                             <li><strong className="text-white">IOStatTracker:</strong> High-precision telemetry monitors "Feeder" (disk) vs "Ingest" (tape) rates.</li>
                                             <li><strong className="text-white">PREFLIGHT:</strong> Pre-job validation and multi-tape spanning forecasting.</li>
@@ -238,7 +238,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                     <div className="space-y-8">
                                         <div>
                                             <h4 className="text-primary font-bold uppercase mb-2">Drives (Physical_Drives)</h4>
-                                            <p className="text-xs text-[#71717a] mb-3">Direct control over SAS/FC tape drives.</p>
+                                            <p className="text-xs text-[#a1a1aa] mb-3">Direct control over SAS/FC tape drives.</p>
                                             <ul className="list-disc list-inside text-xs text-[#a1a1aa] space-y-2 font-mono">
                                                 <li><strong>Status:</strong> Online (Idle), Busy (Writing/Reading), Offline (Error).</li>
                                                 <li><strong>Unmount:</strong> Forces the drive to rewind and eject the tape. If in a library, the arm will move it to a slot.</li>
@@ -248,7 +248,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
 
                                         <div>
                                             <h4 className="text-primary font-bold uppercase mb-2">Libraries (Media_Changers)</h4>
-                                            <p className="text-xs text-[#71717a] mb-3">Robotic tape libraries (Autoloaders).</p>
+                                            <p className="text-xs text-[#a1a1aa] mb-3">Robotic tape libraries (Autoloaders).</p>
                                             <div className="bg-[#121214] p-4 rounded border border-[#27272a] space-y-4">
                                                 <div>
                                                     <strong className="text-white text-xs block mb-2">Standard Actions:</strong>
@@ -262,7 +262,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
 
                                                 <div className="pt-4 border-t border-[#27272a]">
                                                     <strong className="text-primary text-xs block mb-2 font-black uppercase tracking-widest">Interactive Calibration:</strong>
-                                                    <p className="text-[10px] text-[#71717a] mb-3">
+                                                    <p className="text-[10px] text-[#a1a1aa] mb-3">
                                                         Operating systems rarely assign <code>/dev/nst</code> nodes in the same order as physical slots.
                                                         FossilSafe uses a <strong>Mechanical Calibration Wizard</strong> to solve this:
                                                     </p>
@@ -312,7 +312,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                                 <p className="text-xs text-[#a1a1aa] leading-relaxed">
                                                     FossilSafe monitors LTO <strong>TapeAlerts</strong> (SCSI Log Page 0x2E). This allows the system to identify impending media degradation or drive failure before data is lost.
                                                 </p>
-                                                <p className="text-[10px] text-[#71717a] mt-2 italic">
+                                                <p className="text-[10px] text-[#a1a1aa] mt-2 italic">
                                                     View health logs by clicking the "Health" indicator in the drive topology or the "Hardware Health" tab in the tape details panel.
                                                 </p>
                                             </div>
@@ -338,7 +338,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                                 <p>Example: <code>0 2 * * *</code> = Every day at 2:00 AM.</p>
                                                 <p>Example: <code>0 20 * * 5</code> = Every Friday at 8:00 PM.</p>
                                             </div>
-                                            <div className="mt-2 text-[10px] text-[#71717a] italic">
+                                            <div className="mt-2 text-[10px] text-[#a1a1aa] italic">
                                                 Use the <strong>Edit</strong> button in the Schedules page to modify existing jobs without recreating them.
                                             </div>
                                         </div>
@@ -368,14 +368,14 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                             <div className="grid grid-cols-2 gap-4">
                                                 <div className="bg-[#121214] p-3 rounded border border-[#27272a]">
                                                     <strong className="text-primary text-xs uppercase block mb-1">Roles</strong>
-                                                    <p className="text-[10px] text-[#71717a]">
+                                                    <p className="text-[10px] text-[#a1a1aa]">
                                                         <strong>Admin:</strong> Full access.<br />
                                                         <strong>Operator:</strong> Cannot change settings or delete data.
                                                     </p>
                                                 </div>
                                                 <div className="bg-[#121214] p-3 rounded border border-[#27272a]">
                                                     <strong className="text-primary text-xs uppercase block mb-1">Security</strong>
-                                                    <p className="text-[10px] text-[#71717a]">
+                                                    <p className="text-[10px] text-[#a1a1aa]">
                                                         Supports 2FA (TOTP). Admins can reset 2FA for users in the "Users" tab.
                                                     </p>
                                                 </div>
@@ -418,28 +418,28 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                         </p>
 
                                         <div className="bg-[#0c0c0e] border border-[#27272a] rounded p-4 font-mono text-xs overflow-x-auto">
-                                            <p className="text-[#71717a] mb-2"># 1. Check system health and connection</p>
+                                            <p className="text-[#a1a1aa] mb-2"># 1. Check system health and connection</p>
                                             <p className="text-primary mb-4">$ fsafe-cli system health</p>
 
-                                            <p className="text-[#71717a] mb-2"># 2. View hardware diagnostic history</p>
+                                            <p className="text-[#a1a1aa] mb-2"># 2. View hardware diagnostic history</p>
                                             <p className="text-primary mb-4">$ fsafe-cli system diag history</p>
 
-                                            <p className="text-[#71717a] mb-2"># 3. Rotate local master encryption key</p>
+                                            <p className="text-[#a1a1aa] mb-2"># 3. Rotate local master encryption key</p>
                                             <p className="text-primary mb-4">$ fsafe-cli kms rotate</p>
 
-                                            <p className="text-[#71717a] mb-2"># 4. Trigger cryptographic audit verification</p>
+                                            <p className="text-[#a1a1aa] mb-2"># 4. Trigger cryptographic audit verification</p>
                                             <p className="text-primary mb-4">$ fsafe-cli audit verify</p>
 
-                                            <p className="text-[#71717a] mb-2"># 5. List available tape libraries</p>
+                                            <p className="text-[#a1a1aa] mb-2"># 5. List available tape libraries</p>
                                             <p className="text-primary mb-4">$ fsafe-cli system libraries</p>
 
-                                            <p className="text-[#71717a] mb-2"># 6. Archive a folder to tape (Job creation)</p>
+                                            <p className="text-[#a1a1aa] mb-2"># 6. Archive a folder to tape (Job creation)</p>
                                             <p className="text-primary mb-4">$ fsafe-cli job create --name "Manual" --source-id "NAS1" --path "/docs"</p>
 
-                                            <p className="text-[#71717a] mb-2"># 7. List active tape jobs</p>
+                                            <p className="text-[#a1a1aa] mb-2"># 7. List active tape jobs</p>
                                             <p className="text-primary mb-4">$ fsafe-cli job list</p>
 
-                                            <p className="text-[#71717a] mb-2"># 8. Unmount tape from drive 0</p>
+                                            <p className="text-[#a1a1aa] mb-2"># 8. Unmount tape from drive 0</p>
                                             <p className="text-primary">$ fsafe-cli tape unmount 0</p>
                                         </div>
                                     </div>
@@ -509,7 +509,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                             <div>
                                                 <strong className="text-white text-xs uppercase block mb-1">Hardware not found</strong>
                                                 <p className="text-xs text-[#a1a1aa] mb-2">Backend cannot see <code>/dev/sg*</code> or <code>/dev/nst*</code>.</p>
-                                                <ul className="list-disc list-inside text-xs text-[#71717a]">
+                                                <ul className="list-disc list-inside text-xs text-[#a1a1aa]">
                                                     <li>Check SAS cable connection.</li>
                                                     <li>Check host HBA drivers.</li>
                                                     <li>If VM: verify PCI Passthrough (VT-d/AMD-Vi) is active.</li>
@@ -522,7 +522,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                             <div>
                                                 <strong className="text-white text-xs uppercase block mb-1">Tape Format Issue</strong>
                                                 <p className="text-xs text-[#a1a1aa] mb-2">The tape is not a valid LTFS volume or is dirty.</p>
-                                                <p className="text-xs text-[#71717a]">Run <code>ltfsck /dev/st0</code> in the terminal to repair the consistency check.</p>
+                                                <p className="text-xs text-[#a1a1aa]">Run <code>ltfsck /dev/st0</code> in the terminal to repair the consistency check.</p>
                                             </div>
                                         </div>
 
@@ -531,7 +531,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                             <div>
                                                 <strong className="text-white text-xs uppercase block mb-1">Source Too Slow</strong>
                                                 <p className="text-xs text-[#a1a1aa] mb-2">Buffer underrun. Tape drive is "shoe-shining" (stopping/starting).</p>
-                                                <p className="text-xs text-[#71717a] mb-2">Monitor the <strong>Staging Health Widget</strong> on the dashboard. If "Underrun Risk" is displayed, improve network throughput or increase the staging buffer size.</p>
+                                                <p className="text-xs text-[#a1a1aa] mb-2">Monitor the <strong>Staging Health Widget</strong> on the dashboard. If "Underrun Risk" is displayed, improve network throughput or increase the staging buffer size.</p>
                                             </div>
                                         </div>
 
@@ -540,7 +540,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                             <div>
                                                 <strong className="text-white text-xs uppercase block mb-1">Logical/Physical Mismatch</strong>
                                                 <p className="text-xs text-[#a1a1aa] mb-2">The system is trying to write to Drive 0, but the OS has labeled that physical hardware as <code>/dev/nst1</code>.</p>
-                                                <p className="text-xs text-[#71717a]">Run the <strong>Drive Calibration Wizard</strong> in the Equipment tab to synchronize the mapping.</p>
+                                                <p className="text-xs text-[#a1a1aa]">Run the <strong>Drive Calibration Wizard</strong> in the Equipment tab to synchronize the mapping.</p>
                                             </div>
                                         </div>
 
@@ -549,7 +549,7 @@ export default function HelpSystem({ isOpen, onClose }: { isOpen: boolean; onClo
                                             <div>
                                                 <strong className="text-white text-xs uppercase block mb-1">System Reliability</strong>
                                                 <p className="text-xs text-[#a1a1aa] mb-2">If you experience persistent issues, use the <strong>Support Bundle</strong> feature in <strong>Settings &gt; Diagnostics</strong>.</p>
-                                                <p className="text-xs text-[#71717a]">You can also view <strong>Diagnostic History</strong> and <strong>Audit Verification History</strong> to track system reliability over time.</p>
+                                                <p className="text-xs text-[#a1a1aa]">You can also view <strong>Diagnostic History</strong> and <strong>Audit Verification History</strong> to track system reliability over time.</p>
                                             </div>
                                         </div>
                                     </div>

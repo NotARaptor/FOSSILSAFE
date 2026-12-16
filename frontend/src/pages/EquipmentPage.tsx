@@ -182,7 +182,7 @@ export default function EquipmentPage() {
                         ) : (
                             <>
                                 <div className="size-1 rounded-full bg-green-500"></div>
-                                <span className="text-[10px] text-[#71717a] font-mono uppercase tracking-widest">Topology Synchronized</span>
+                                <span className="text-[10px] text-[#a1a1aa] font-mono uppercase tracking-widest">Topology Synchronized</span>
                             </>
                         )}
                     </div>
@@ -224,7 +224,7 @@ export default function EquipmentPage() {
                     <div className="space-y-6">
                         <div className="flex items-center justify-between px-2">
                             <h2 className="text-[10px] font-bold text-white uppercase tracking-[0.3em]">Physical_Drives</h2>
-                            <span className="text-[10px] font-mono text-[#71717a]">{drives.length} Detected</span>
+                            <span className="text-[10px] font-mono text-[#a1a1aa]">{drives.length} Detected</span>
                         </div>
                         <div className="space-y-4">
                             {loading ? (
@@ -244,14 +244,14 @@ export default function EquipmentPage() {
                                         <div className="flex gap-4">
                                             <div className={cn(
                                                 "size-12 rounded flex items-center justify-center border",
-                                                drive.status === 'Online' ? "bg-primary/10 border-primary/20 text-primary" : "bg-[#18181b] border-[#27272a] text-[#71717a]"
+                                                drive.status === 'Online' ? "bg-primary/10 border-primary/20 text-primary" : "bg-[#18181b] border-[#27272a] text-[#a1a1aa]"
                                             )}>
                                                 <HardDrive className="size-7" />
                                             </div>
                                             <div>
                                                 <div className="flex items-center gap-2">
                                                     <h3 className="text-sm font-bold text-white uppercase tracking-tight font-mono">{drive.id}</h3>
-                                                    <span className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest bg-black/40 px-1.5 py-0.5 rounded border border-[#27272a]">{drive.type}</span>
+                                                    <span className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest bg-black/40 px-1.5 py-0.5 rounded border border-[#27272a]">{drive.type}</span>
                                                 </div>
                                                 <div className="flex items-center gap-3 mt-2 flex-wrap">
                                                     <span className={cn(
@@ -301,7 +301,7 @@ export default function EquipmentPage() {
                                     {drive.tape !== 'None' && (
                                         <div className="mt-6 pt-6 border-t border-[#27272a] flex items-center justify-between">
                                             <div className="flex items-center gap-3">
-                                                <span className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest">Mounted_Media:</span>
+                                                <span className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest">Mounted_Media:</span>
                                                 <span className="text-[10px] font-mono font-bold text-primary flex items-center gap-2 bg-primary/5 px-2 py-1 rounded border border-primary/10">
                                                     <CassetteTape className="size-3.5" />
                                                     {drive.tape}
@@ -326,7 +326,7 @@ export default function EquipmentPage() {
                     <div className="space-y-6">
                         <div className="flex items-center justify-between px-2">
                             <h2 className="text-[10px] font-bold text-white uppercase tracking-[0.3em]">Media_Changers</h2>
-                            <span className="text-[10px] font-mono text-[#71717a]">{libraries.length} Active</span>
+                            <span className="text-[10px] font-mono text-[#a1a1aa]">{libraries.length} Active</span>
                         </div>
                         <div className="space-y-4">
                             {loading ? (
@@ -350,12 +350,12 @@ export default function EquipmentPage() {
                                                 <div className="flex items-center gap-3 mt-1.5">
                                                     <span className="text-[10px] font-bold text-primary uppercase tracking-widest">{lib.status}</span>
                                                     <div className="size-1 rounded-full bg-[#27272a]"></div>
-                                                    <span className="text-[10px] font-mono text-[#71717a]">{lib.id}</span>
+                                                    <span className="text-[10px] font-mono text-[#a1a1aa]">{lib.id}</span>
                                                 </div>
                                             </div>
                                         </div>
                                         <div className="text-right">
-                                            <div className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em] mb-1">Status</div>
+                                            <div className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em] mb-1">Status</div>
                                             <div className="text-xs font-mono text-primary flex items-center justify-end gap-1.5">
                                                 <div className="size-1 rounded-full bg-primary ring-4 ring-primary/10"></div>
                                                 ONLINE
@@ -365,10 +365,10 @@ export default function EquipmentPage() {
 
                                     <div className="grid grid-cols-2 gap-6 bg-black/30 rounded p-6 border border-[#27272a]">
                                         <div>
-                                            <div className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em] mb-2">Slot_Capacity</div>
+                                            <div className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em] mb-2">Slot_Capacity</div>
                                             <div className="flex items-end gap-2">
                                                 <span className="text-2xl font-bold font-mono text-white leading-none">{lib.slots.split(' / ')[0]}</span>
-                                                <span className="text-xs text-[#71717a] font-mono pb-0.5">/ {lib.slots.split(' / ')[1]}</span>
+                                                <span className="text-xs text-[#a1a1aa] font-mono pb-0.5">/ {lib.slots.split(' / ')[1]}</span>
                                             </div>
                                             <div className="w-full h-1 bg-[#27272a] rounded-full mt-3 overflow-hidden">
                                                 {(() => {
@@ -381,7 +381,7 @@ export default function EquipmentPage() {
                                             </div>
                                         </div>
                                         <div>
-                                            <div className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em] mb-2">Assigned_Drives</div>
+                                            <div className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em] mb-2">Assigned_Drives</div>
                                             <div className="text-2xl font-bold font-mono text-white leading-none">{lib.drives}</div>
                                             <div className="flex gap-1 mt-3">
                                                 {[1, 2, 3, 4].map(i => (

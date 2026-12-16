@@ -257,7 +257,7 @@ export default function AppLayout() {
                 aria-label="Primary Navigation"
                 className={cn(
                     "fixed md:static inset-y-0 left-0 flex flex-col items-start md:items-center bg-[#121214] border-r border-[#27272a] py-4 gap-5 shrink-0 z-40 transition-transform duration-200 w-56 md:w-[64px]",
-                    mobileMenuOpen ? "translate-x-0" : "-translate-x-full md:translate-x-0"
+                    mobileMenuOpen ? "translate-x-0" : "-translate-x-full invisible md:visible md:translate-x-0"
                 )}
             >
                 {/* Logo Area */}
@@ -364,14 +364,14 @@ export default function AppLayout() {
                         >
                             <AppIcon name="menu" className="text-lg" />
                         </button>
-                        <h1 className="text-lg md:text-xl font-bold tracking-[0.1em] text-white uppercase antialiased truncate">
+                        <h1 className="text-sm sm:text-lg md:text-xl font-bold tracking-[0.06em] sm:tracking-[0.1em] text-white uppercase antialiased whitespace-nowrap">
                             FossilSafe
                         </h1>
                     </div>
 
                     <div className="flex items-center gap-4 shrink-0">
                         {/* Status Pill - Dynamic based on actual system health */}
-                        <div className={cn("flex items-center gap-2 px-3 py-1.5 rounded-full border shrink-0", getStatusConfig(systemStatus).bgClass)}>
+                        <div className={cn("flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full border shrink-0", getStatusConfig(systemStatus).bgClass)}>
                             <div className={cn("size-2 rounded-full animate-pulse", getStatusConfig(systemStatus).dotClass)}></div>
                             <span className={cn("text-[10px] font-bold tracking-widest uppercase text-white shadow-sm", getStatusConfig(systemStatus).textClass)}>{getStatusConfig(systemStatus).label}</span>
                         </div>

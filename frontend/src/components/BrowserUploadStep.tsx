@@ -216,9 +216,9 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
                 )}
             >
                 <input {...getInputProps()} data-testid="file-upload-input" />
-                <Upload className="mx-auto h-12 w-12 text-[#71717a] mb-4" />
+                <Upload className="mx-auto h-12 w-12 text-[#a1a1aa] mb-4" />
                 <p className="text-sm text-white font-medium">Drag & drop files here, or click to select</p>
-                <p className="text-xs text-[#71717a] mt-2">Supports any file type. Large files will be chunked.</p>
+                <p className="text-xs text-[#a1a1aa] mt-2">Supports any file type. Large files will be chunked.</p>
             </div>
 
             {files.length > 0 && (
@@ -233,7 +233,7 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
                                         "text-[10px] uppercase font-bold",
                                         file.status === 'completed' ? "text-green-500" :
                                             file.status === 'error' ? "text-red-500" :
-                                                file.status === 'uploading' ? "text-primary" : "text-[#71717a]"
+                                                file.status === 'uploading' ? "text-primary" : "text-[#a1a1aa]"
                                     )}>
                                         {file.status === 'error' ? 'Failed' : file.status === 'completed' ? 'Done' : `${file.progress}%`}
                                     </span>
@@ -253,7 +253,7 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
                             {!uploading && file.status !== 'completed' && (
                                 <button
                                     onClick={(e) => { e.stopPropagation(); removeFile(file.id); }}
-                                    className="p-1 hover:bg-[#27272a] rounded-md text-[#71717a] hover:text-white"
+                                    className="p-1 hover:bg-[#27272a] rounded-md text-[#a1a1aa] hover:text-white"
                                 >
                                     <X className="h-4 w-4" />
                                 </button>

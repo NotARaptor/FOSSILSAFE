@@ -299,24 +299,24 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                             <div className="text-center space-y-6">
                                 <div>
                                     <h1 className="text-2xl font-bold text-white uppercase tracking-tight">Welcome to FossilSafe</h1>
-                                    <p className="text-sm text-[#71717a] mt-2">Open-Source LTO Tape Backup System</p>
+                                    <p className="text-sm text-[#a1a1aa] mt-2">Open-Source LTO Tape Backup System</p>
                                 </div>
                                 <div className="py-6 space-y-4">
                                     <div className="flex items-center gap-4 text-left p-4 rounded bg-black/20 border border-[#27272a]">
                                         <AppIcon name="security" className="text-primary text-2xl" />
                                         <div>
                                             <div className="text-xs font-bold text-white uppercase tracking-wider">Secure Setup</div>
-                                            <div className="text-[10px] text-[#71717a]">
+                                            <div className="text-[10px] text-[#a1a1aa]">
                                                 {setupMode === 'secure' ? 'Strict Mode: API Key Required' : 'Relaxed Mode: Standard Setup'}
                                             </div>
                                         </div>
                                     </div>
 
                                     <button type="button" onClick={() => setIsRecoveryMode(!isRecoveryMode)} className={cn("w-full flex items-center gap-4 text-left p-4 rounded border cursor-pointer transition-all", isRecoveryMode ? "bg-red-500/10 border-red-500/50" : "bg-black/20 border-[#27272a] hover:border-[#3f3f46]")}>
-                                        <AppIcon name="warning" className={cn("text-2xl", isRecoveryMode ? "text-red-500" : "text-[#71717a]")} />
+                                        <AppIcon name="warning" className={cn("text-2xl", isRecoveryMode ? "text-red-500" : "text-[#a1a1aa]")} />
                                         <div>
-                                            <div className={cn("text-xs font-bold uppercase tracking-wider", isRecoveryMode ? "text-red-400" : "text-[#71717a]")}>Disaster Recovery</div>
-                                            <div className="text-[10px] text-[#71717a]">I am restoring a lost system from tape</div>
+                                            <div className={cn("text-xs font-bold uppercase tracking-wider", isRecoveryMode ? "text-red-400" : "text-[#a1a1aa]")}>Disaster Recovery</div>
+                                            <div className="text-[10px] text-[#a1a1aa]">I am restoring a lost system from tape</div>
                                         </div>
                                         <div className={cn("ml-auto size-4 rounded-full border flex items-center justify-center", isRecoveryMode ? "border-red-500 bg-red-500" : "border-[#71717a]")}>
                                             {isRecoveryMode && <AppIcon name="check" className="text-[10px] text-white" />}
@@ -336,7 +336,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                             <div className="space-y-6">
                                 <div className="text-center">
                                     <h2 className="text-lg font-bold text-white uppercase tracking-tight">Security Check</h2>
-                                    <p className="text-xs text-[#71717a] mt-1">Enter the installation API Key to proceed</p>
+                                    <p className="text-xs text-[#a1a1aa] mt-1">Enter the installation API Key to proceed</p>
                                 </div>
                                 {error && <div className="p-3 rounded bg-destructive/10 border border-destructive/20 text-destructive text-xs">{error}</div>}
                                 <input
@@ -356,7 +356,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                             <div className="space-y-6">
                                 <div className="text-center">
                                     <h2 className="text-lg font-bold text-white uppercase tracking-tight">Create Admin Account</h2>
-                                    <p className="text-xs text-[#71717a] mt-1">This will be the primary administrator</p>
+                                    <p className="text-xs text-[#a1a1aa] mt-1">This will be the primary administrator</p>
                                     {isRecoveryMode && (
                                         <div className="mt-4 p-3 bg-blue-500/10 border border-blue-500/20 rounded text-left">
                                             <div className="flex items-center gap-2 mb-1">
@@ -379,7 +379,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
                                 <div className="space-y-4">
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Username</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Username</label>
                                         <input
                                             type="text"
                                             value={username}
@@ -389,7 +389,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                         />
                                     </div>
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Password</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Password</label>
                                         <input
                                             type="password"
                                             value={password}
@@ -399,7 +399,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                         />
                                     </div>
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Confirm Password</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Confirm Password</label>
                                         <input
                                             type="password"
                                             value={confirmPassword}
@@ -427,7 +427,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                             <div className="space-y-6 text-center">
                                 <div>
                                     <h2 className="text-lg font-bold text-white uppercase tracking-tight">Mandatory 2FA Setup</h2>
-                                    <p className="text-xs text-[#71717a] mt-1">Scan the QR code with your authenticator app</p>
+                                    <p className="text-xs text-[#a1a1aa] mt-1">Scan the QR code with your authenticator app</p>
                                 </div>
 
                                 {error && <div className="text-destructive text-xs">{error}</div>}
@@ -436,7 +436,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                     {totpUri ? <QRCodeSVG value={totpUri} size={150} /> : <div className="size-[150px] animate-pulse bg-gray-200" />}
                                 </div>
 
-                                <div className="text-xs font-mono text-[#71717a] break-all px-4">
+                                <div className="text-xs font-mono text-[#a1a1aa] break-all px-4">
                                     {totpSecret}
                                 </div>
 
@@ -469,7 +469,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                             <div className="space-y-6 text-center">
                                 <div>
                                     <h2 className="text-xl font-bold text-white uppercase tracking-tight">Initialize Tape Library</h2>
-                                    <p className="text-xs text-[#71717a] mt-1">Prepare your LTO tapes for FossilSafe</p>
+                                    <p className="text-xs text-[#a1a1aa] mt-1">Prepare your LTO tapes for FossilSafe</p>
                                 </div>
 
                                 <div className="p-4 bg-yellow-500/10 border border-yellow-500/30 rounded-lg text-left space-y-3">
@@ -502,7 +502,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                                 style={{ width: `${(initProgress.current / initProgress.total) * 100}%` }}
                                             />
                                         </div>
-                                        <div className="text-[10px] font-mono text-[#71717a] flex items-center justify-center gap-2">
+                                        <div className="text-[10px] font-mono text-[#a1a1aa] flex items-center justify-center gap-2">
                                             {initProgress.complete ? (
                                                 <span className="text-primary flex items-center gap-1">
                                                     <AppIcon name="check_circle" className="text-sm" />
@@ -528,7 +528,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                         <button
                                             onClick={() => setStep('complete')}
                                             disabled={isLoading}
-                                            className="w-full py-2 text-xs text-[#71717a] hover:text-white uppercase tracking-widest font-bold transition-colors"
+                                            className="w-full py-2 text-xs text-[#a1a1aa] hover:text-white uppercase tracking-widest font-bold transition-colors"
                                         >
                                             Skip & Proceed to Main UI
                                         </button>
@@ -546,7 +546,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                 </div>
                                 <div>
                                     <h2 className="text-lg font-bold text-white uppercase tracking-tight">Setup Complete</h2>
-                                    <p className="text-xs text-[#71717a] mt-1">
+                                    <p className="text-xs text-[#a1a1aa] mt-1">
                                         {isRecoveryMode ? 'Redirecting to Disaster Recovery...' : 'Your FossilSafe system is ready'}
                                     </p>
                                 </div>
@@ -564,7 +564,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                         localStorage.setItem('fossil_safe_onboarding_seen', 'true');
                                         handleComplete();
                                     }}
-                                    className="block w-full text-xs text-[#71717a] hover:text-white underline"
+                                    className="block w-full text-xs text-[#a1a1aa] hover:text-white underline"
                                 >
                                     Skip Tour
                                 </button>
@@ -575,7 +575,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
                 {/* Footer */}
                 <div className="text-center mt-6 text-[10px] font-mono uppercase tracking-widest">
-                    <a href="https://fossilsafe.io" target="_blank" rel="noopener noreferrer" className="text-[#71717a] hover:text-primary transition-colors">
+                    <a href="https://fossilsafe.io" target="_blank" rel="noopener noreferrer" className="text-[#a1a1aa] hover:text-primary transition-colors">
                         fossilsafe.io
                     </a>
                 </div>

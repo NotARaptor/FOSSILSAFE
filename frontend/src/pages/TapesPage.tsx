@@ -462,7 +462,7 @@ export default function TapesPage() {
                         {stats?.library_info?.drive_only && (
                             <div className="flex items-center gap-2 pl-2 border-l border-[#27272a]">
                                 <div className="relative">
-                                    <QrCode className="absolute left-2 top-2.5 text-[#71717a] size-3.5" />
+                                    <QrCode className="absolute left-2 top-2.5 text-[#a1a1aa] size-3.5" />
                                     <input
                                         className="h-9 w-40 rounded-md border border-[#27272a] bg-[#18181b] pl-8 pr-3 text-xs text-white placeholder-[#71717a] focus:border-primary focus:ring-1 focus:ring-primary transition-all outline-none uppercase font-mono"
                                         placeholder="MANUAL BARCODE"
@@ -526,7 +526,7 @@ export default function TapesPage() {
                 {/* Table Area */}
                 <div className="flex-1 overflow-auto bg-[#09090b] custom-scrollbar">
                     <table className="w-full text-left text-xs border-collapse">
-                        <thead className="sticky top-0 z-10 bg-[#18181b] border-b border-[#27272a] text-[10px] font-bold uppercase tracking-[0.15em] text-[#71717a]">
+                        <thead className="sticky top-0 z-10 bg-[#18181b] border-b border-[#27272a] text-[10px] font-bold uppercase tracking-[0.15em] text-[#a1a1aa]">
                             <tr>
                                 <th className="px-6 py-4">Barcode</th>
                                 <th className="px-6 py-4">Alias</th>
@@ -565,7 +565,7 @@ export default function TapesPage() {
                                             tape.status.startsWith('Drive') || tape.status === 'Online' ? "bg-primary/10 text-primary border-primary/20" :
                                                 tape.status === 'Busy' ? "bg-warning/10 text-warning border-warning/20" :
                                                     tape.status === 'Error' ? "bg-destructive/10 text-destructive border-destructive/20" :
-                                                        "bg-[#27272a] text-[#71717a] border-transparent"
+                                                        "bg-[#27272a] text-[#a1a1aa] border-transparent"
                                         )}>
                                             <div className={cn(
                                                 "h-1 w-1 rounded-full",
@@ -580,14 +580,14 @@ export default function TapesPage() {
                                         <div className="flex items-center gap-1.5">
                                             {tape.trust === 'trusted' ? <ShieldCheck className="size-3.5 text-primary" /> :
                                                 tape.trust === 'partial' ? <Shield className="size-3.5 text-warning" /> :
-                                                    tape.trust === 'untrusted' ? <ShieldAlert className="size-3.5 text-destructive" /> : <HelpCircle className="size-3.5 text-[#71717a]" />}
-                                            <span className="text-[10px] font-mono uppercase text-[#71717a]">{tape.trust || 'UNK'}</span>
+                                                    tape.trust === 'untrusted' ? <ShieldAlert className="size-3.5 text-destructive" /> : <HelpCircle className="size-3.5 text-[#a1a1aa]" />}
+                                            <span className="text-[10px] font-mono uppercase text-[#a1a1aa]">{tape.trust || 'UNK'}</span>
                                         </div>
                                     </td>
-                                    <td className="px-6 py-4 font-mono text-[10px] text-[#71717a]">{tape.mount_count || 0}</td>
+                                    <td className="px-6 py-4 font-mono text-[10px] text-[#a1a1aa]">{tape.mount_count || 0}</td>
                                     <td className={cn(
                                         "px-6 py-4 font-mono text-[10px]",
-                                        (tape.error_count || 0) > 0 ? "text-destructive font-bold" : "text-[#71717a]"
+                                        (tape.error_count || 0) > 0 ? "text-destructive font-bold" : "text-[#a1a1aa]"
                                     )}>{tape.error_count || 0}</td>
                                     <td className="px-6 py-4">
                                         {tape.is_cleaning ? (
@@ -605,7 +605,7 @@ export default function TapesPage() {
                                             </div>
                                         ) : (
                                             <div className="flex flex-col gap-1.5">
-                                                <div className="flex justify-between text-[9px] text-[#71717a] font-mono">
+                                                <div className="flex justify-between text-[9px] text-[#a1a1aa] font-mono">
                                                     <span>{tape.used}</span>
                                                     <span>{tape.total}</span>
                                                 </div>
@@ -622,7 +622,7 @@ export default function TapesPage() {
                                             </div>
                                         )}
                                     </td>
-                                    <td className="px-6 py-4 text-right font-mono text-[10px] text-[#71717a] pr-6">{tape.date}</td>
+                                    <td className="px-6 py-4 text-right font-mono text-[10px] text-[#a1a1aa] pr-6">{tape.date}</td>
                                 </tr>
                             ))}
                         </tbody>
@@ -632,7 +632,7 @@ export default function TapesPage() {
                     {filteredTapes.length > pageSize && (
                         <div className="sticky bottom-0 flex items-center justify-between border-t border-[#27272a] bg-[#121214] px-6 py-3">
                             <div className="flex items-center gap-2">
-                                <span className="text-[10px] text-[#71717a] font-mono uppercase tracking-wider">Per Page:</span>
+                                <span className="text-[10px] text-[#a1a1aa] font-mono uppercase tracking-wider">Per Page:</span>
                                 <select
                                     value={pageSize}
                                     onChange={(e) => { setPageSize(Number(e.target.value)); setCurrentPage(1); }}
@@ -648,14 +648,14 @@ export default function TapesPage() {
                                 <button
                                     onClick={() => setCurrentPage(1)}
                                     disabled={currentPage === 1}
-                                    className="h-7 w-7 rounded border border-[#27272a] bg-[#18181b] text-[#71717a] hover:text-white hover:border-primary disabled:opacity-30 disabled:cursor-not-allowed transition-colors flex items-center justify-center"
+                                    className="h-7 w-7 rounded border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:text-white hover:border-primary disabled:opacity-30 disabled:cursor-not-allowed transition-colors flex items-center justify-center"
                                 >
                                     <ChevronsLeft className="size-4" />
                                 </button>
                                 <button
                                     onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
                                     disabled={currentPage === 1}
-                                    className="h-7 w-7 rounded border border-[#27272a] bg-[#18181b] text-[#71717a] hover:text-white hover:border-primary disabled:opacity-30 disabled:cursor-not-allowed transition-colors flex items-center justify-center"
+                                    className="h-7 w-7 rounded border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:text-white hover:border-primary disabled:opacity-30 disabled:cursor-not-allowed transition-colors flex items-center justify-center"
                                 >
                                     <ChevronLeft className="size-4" />
                                 </button>
@@ -665,19 +665,19 @@ export default function TapesPage() {
                                 <button
                                     onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
                                     disabled={currentPage === totalPages}
-                                    className="h-7 w-7 rounded border border-[#27272a] bg-[#18181b] text-[#71717a] hover:text-white hover:border-primary disabled:opacity-30 disabled:cursor-not-allowed transition-colors flex items-center justify-center"
+                                    className="h-7 w-7 rounded border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:text-white hover:border-primary disabled:opacity-30 disabled:cursor-not-allowed transition-colors flex items-center justify-center"
                                 >
                                     <ChevronRight className="size-4" />
                                 </button>
                                 <button
                                     onClick={() => setCurrentPage(totalPages)}
                                     disabled={currentPage === totalPages}
-                                    className="h-7 w-7 rounded border border-[#27272a] bg-[#18181b] text-[#71717a] hover:text-white hover:border-primary disabled:opacity-30 disabled:cursor-not-allowed transition-colors flex items-center justify-center"
+                                    className="h-7 w-7 rounded border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:text-white hover:border-primary disabled:opacity-30 disabled:cursor-not-allowed transition-colors flex items-center justify-center"
                                 >
                                     <ChevronsRight className="size-4" />
                                 </button>
                             </div>
-                            <div className="text-[10px] text-[#71717a] font-mono">
+                            <div className="text-[10px] text-[#a1a1aa] font-mono">
                                 Showing {((currentPage - 1) * pageSize) + 1}-{Math.min(currentPage * pageSize, filteredTapes.length)} of {filteredTapes.length.toLocaleString()}
                             </div>
                         </div>

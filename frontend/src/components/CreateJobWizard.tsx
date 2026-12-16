@@ -499,7 +499,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                         <AppIcon name="add_task" className="text-primary text-lg" />
                         <div>
                             <h2 className="text-sm font-bold text-white uppercase tracking-wider">Create New Job</h2>
-                            <p className="text-[10px] text-[#71717a] font-mono uppercase">Step {currentStepIndex + 1} of {steps.length}</p>
+                            <p className="text-[10px] text-[#a1a1aa] font-mono uppercase">Step {currentStepIndex + 1} of {steps.length}</p>
                         </div>
                     </div>
                     <button
@@ -530,7 +530,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                         <div className="space-y-4">
                             <div className="text-center mb-6">
                                 <h3 className="text-lg font-semibold text-white">Select Job Type</h3>
-                                <p className="text-xs text-[#71717a] mt-1">Choose the type of operation to perform</p>
+                                <p className="text-xs text-[#a1a1aa] mt-1">Choose the type of operation to perform</p>
                             </div>
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                 {JOB_TYPES.map((type) => (
@@ -561,7 +561,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                 "text-2xl mb-2 block",
                                                 jobType === type.id
                                                     ? (type.risk === 'high' ? 'text-destructive-text' : 'text-primary')
-                                                    : "text-[#71717a] group-hover:text-white"
+                                                    : "text-[#a1a1aa] group-hover:text-white"
                                             )}
                                         />
                                         <div className="text-sm font-bold text-white uppercase tracking-wider">{type.label}</div>
@@ -588,7 +588,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                 <h3 className="text-lg font-semibold text-white">
                                     {jobType === 'restore' || jobType === 'verify' ? 'Select Source Tape' : 'Select Source'}
                                 </h3>
-                                <p className="text-xs text-[#71717a] mt-1">
+                                <p className="text-xs text-[#a1a1aa] mt-1">
                                     {jobType === 'restore' || jobType === 'verify'
                                         ? 'Choose the tape to read from'
                                         : 'Choose a configured data source or enter a path'
@@ -598,7 +598,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
 
                             {jobType === 'restore' || jobType === 'verify' ? (
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Source Tape</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Source Tape</label>
                                     <TapeSelect
                                         tapes={tapes}
                                         selectedBarcode={selectedTape}
@@ -632,7 +632,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                 onClick={() => setSourceTab('managed')}
                                                 className={cn(
                                                     "px-4 pb-3 text-[10px] font-bold uppercase tracking-widest border-b-2 transition-colors",
-                                                    sourceTab === 'managed' ? "text-primary border-primary" : "text-[#71717a] hover:text-white border-transparent"
+                                                    sourceTab === 'managed' ? "text-primary border-primary" : "text-[#a1a1aa] hover:text-white border-transparent"
                                                 )}
                                             >
                                                 Managed Sources
@@ -641,7 +641,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                 onClick={() => setSourceTab('manual')}
                                                 className={cn(
                                                     "px-4 pb-3 text-[10px] font-bold uppercase tracking-widest border-b-2 transition-colors",
-                                                    sourceTab === 'manual' ? "text-primary border-primary" : "text-[#71717a] hover:text-white border-transparent"
+                                                    sourceTab === 'manual' ? "text-primary border-primary" : "text-[#a1a1aa] hover:text-white border-transparent"
                                                 )}
                                             >
                                                 Filesystem / Path
@@ -650,7 +650,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                 onClick={() => setSourceTab('upload')}
                                                 className={cn(
                                                     "px-4 pb-3 text-[10px] font-bold uppercase tracking-widest border-b-2 transition-colors",
-                                                    sourceTab === 'upload' ? "text-primary border-primary" : "text-[#71717a] hover:text-white border-transparent"
+                                                    sourceTab === 'upload' ? "text-primary border-primary" : "text-[#a1a1aa] hover:text-white border-transparent"
                                                 )}
                                             >
                                                 Browser Upload
@@ -687,7 +687,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                             "size-8 rounded flex items-center justify-center border",
                                                             source.type === 'smb' ? "bg-blue-500/10 border-blue-500/20 text-blue-400" :
                                                                 source.type === 's3' ? "bg-orange-500/10 border-orange-500/20 text-orange-400" :
-                                                                    "bg-[#27272a] border-[#3f3f46] text-[#71717a]"
+                                                                    "bg-[#27272a] border-[#3f3f46] text-[#a1a1aa]"
                                                         )}>
                                                             <AppIcon
                                                                 name={source.type === 'smb' ? 'folder_shared' : source.type === 's3' ? 'cloud' : 'storage'}
@@ -696,7 +696,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                         </div>
                                                         <div>
                                                             <div className="text-xs font-bold text-white mb-0.5">{source.name}</div>
-                                                            <div className="text-[10px] text-[#71717a] font-mono truncate max-w-[200px] flex items-center gap-1">
+                                                            <div className="text-[10px] text-[#a1a1aa] font-mono truncate max-w-[200px] flex items-center gap-1">
                                                                 {source.config.path || source.config.bucket || 'No path configured'}
                                                             </div>
                                                         </div>
@@ -708,8 +708,8 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                             </div>
                                         ) : (
                                             <div className="text-center py-10 border border-dashed border-[#27272a] rounded bg-[#09090b]">
-                                                <AppIcon name="cloud_off" className="text-4xl text-[#71717a] mb-2 mx-auto block" />
-                                                <p className="text-xs text-[#71717a] mb-4">No managed sources configured</p>
+                                                <AppIcon name="cloud_off" className="text-4xl text-[#a1a1aa] mb-2 mx-auto block" />
+                                                <p className="text-xs text-[#a1a1aa] mb-4">No managed sources configured</p>
                                                 <button onClick={() => setSourceTab('manual')} className="text-[10px] text-primary hover:underline uppercase font-bold tracking-widest">
                                                     Enter path manually
                                                 </button>
@@ -718,9 +718,9 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                     ) : sourceTab === 'manual' ? (
                                         <div className="space-y-4">
                                             <div className="bg-[#09090b] border border-[#27272a] rounded p-4">
-                                                <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest block mb-2">Local or Network Path</label>
+                                                <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest block mb-2">Local or Network Path</label>
                                                 <div className="flex gap-2">
-                                                    <span className="flex items-center justify-center size-10 rounded bg-[#27272a] text-[#71717a] border border-[#3f3f46]">
+                                                    <span className="flex items-center justify-center size-10 rounded bg-[#27272a] text-[#a1a1aa] border border-[#3f3f46]">
                                                         <AppIcon name="folder_open" className="text-lg" />
                                                     </span>
                                                     <input
@@ -734,7 +734,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                         placeholder="//server/share or /local/path"
                                                     />
                                                 </div>
-                                                <p className="text-[10px] text-[#71717a] mt-2 pl-1">
+                                                <p className="text-[10px] text-[#a1a1aa] mt-2 pl-1">
                                                     Enter the full path to the directory you want to back up.
                                                     <br />For network shares, ensure the path is mounted or accessible.
                                                 </p>
@@ -780,7 +780,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                 <h3 className="text-lg font-semibold text-white">
                                     {jobType === 'restore' ? 'Select Destination Folder' : 'Select Destination Tape'}
                                 </h3>
-                                <p className="text-xs text-[#71717a] mt-1">
+                                <p className="text-xs text-[#a1a1aa] mt-1">
                                     {jobType === 'restore'
                                         ? 'Choose where to restore the files'
                                         : 'Choose the target tape for this operation'}
@@ -791,14 +791,14 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                 <div className="space-y-4">
                                     <div className="bg-[#09090b] border border-[#27272a] rounded p-4 space-y-4">
                                         <div className="space-y-2">
-                                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest block px-1">Internal Restore Folder (Recommended)</label>
+                                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest block px-1">Internal Restore Folder (Recommended)</label>
                                             <button
                                                 onClick={() => setSourcePath('/var/lib/fossilsafe/restore')}
                                                 className={cn(
                                                     "w-full flex items-center gap-3 p-3 rounded border text-left transition-all",
                                                     sourcePath === '/var/lib/fossilsafe/restore'
                                                         ? "bg-primary/10 border-primary/50 text-white"
-                                                        : "bg-black/40 border-[#27272a] text-[#71717a] hover:bg-[#18181b]"
+                                                        : "bg-black/40 border-[#27272a] text-[#a1a1aa] hover:bg-[#18181b]"
                                                 )}
                                             >
                                                 <AppIcon name="folder_special" className="text-primary text-lg" />
@@ -813,7 +813,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                         </div>
 
                                         <div className="space-y-2 pt-2 border-t border-[#27272a]">
-                                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest block px-1">Custom Absolute Path</label>
+                                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest block px-1">Custom Absolute Path</label>
                                             <div className="flex gap-2">
                                                 <input
                                                     type="text"
@@ -826,7 +826,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                     placeholder="/mnt/restores/my_data"
                                                 />
                                             </div>
-                                            <p className="text-[10px] text-[#71717a] mt-1 pr-1 italic">
+                                            <p className="text-[10px] text-[#a1a1aa] mt-1 pr-1 italic">
                                                 Ensure the appliance has write permissions to this directory.
                                             </p>
                                         </div>
@@ -834,7 +834,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                 </div>
                             ) : (
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Target Tape</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Target Tape</label>
                                     <TapeSelect
                                         tapes={tapes}
                                         selectedBarcode={selectedTape}
@@ -864,7 +864,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                     <span className="text-[10px] font-bold uppercase tracking-wider text-white">Capacity Validation</span>
                                                     {isValidatingCapacity && <span className="text-[8px] animate-pulse text-primary font-mono">CALCULATING...</span>}
                                                 </div>
-                                                <div className="text-[10px] text-[#71717a] mt-1">
+                                                <div className="text-[10px] text-[#a1a1aa] mt-1">
                                                     Source: <span className="font-mono text-[#a1a1aa]">{format_bytes(estimatedSize)}</span>
                                                     <span className="mx-2 opacity-30">|</span>
                                                     Selectable: <span className="font-mono text-[#a1a1aa]">{format_bytes(capacityResult?.total_available || 0)}</span>
@@ -894,7 +894,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                         <div className="space-y-6 animate-in fade-in slide-in-from-right-4 duration-300">
                                 <div className="text-center mb-6">
                                     <h3 className="text-lg font-semibold text-white">Consistency Hooks</h3>
-                                    <p className="text-xs text-[#71717a] mt-1">Configure pre- and post-execution scripts for data consistency</p>
+                                    <p className="text-xs text-[#a1a1aa] mt-1">Configure pre- and post-execution scripts for data consistency</p>
                                 </div>
 
                                 <div className="p-4 bg-primary/5 border border-primary/20 rounded-lg flex gap-4 items-start">
@@ -910,7 +910,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
 
                                 <div className="grid grid-cols-1 gap-6">
                                     <div className="space-y-3">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Pre-Execution Hook (Consistency Check/Quiesce)</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Pre-Execution Hook (Consistency Check/Quiesce)</label>
                                         <select
                                             value={preHook}
                                             onChange={(e) => setPreHook(e.target.value)}
@@ -921,11 +921,11 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                 <option key={hook.id} value={hook.id}>{hook.name} ({hook.id})</option>
                                             ))}
                                         </select>
-                                        <p className="text-[9px] text-[#71717a] px-1 italic">Runs before backup starts. Use for database dumping or FS snapshots.</p>
+                                        <p className="text-[9px] text-[#a1a1aa] px-1 italic">Runs before backup starts. Use for database dumping or FS snapshots.</p>
                                     </div>
 
                                     <div className="space-y-3">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Post-Execution Hook (Cleanup/Restart)</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Post-Execution Hook (Cleanup/Restart)</label>
                                         <select
                                             value={postHook}
                                             onChange={(e) => setPostHook(e.target.value)}
@@ -936,7 +936,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                 <option key={hook.id} value={hook.id}>{hook.name} ({hook.id})</option>
                                             ))}
                                         </select>
-                                        <p className="text-[9px] text-[#71717a] px-1 italic">Runs after backup completes. Use for restarting services or cleanup.</p>
+                                        <p className="text-[9px] text-[#a1a1aa] px-1 italic">Runs after backup completes. Use for restarting services or cleanup.</p>
                                     </div>
                                 </div>
                         </div>
@@ -947,7 +947,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                         <div className="space-y-6 animate-in fade-in slide-in-from-right-4 duration-300">
                             <div className="text-center mb-6">
                                 <h3 className="text-lg font-semibold text-white">Preflight Inspection</h3>
-                                <p className="text-xs text-[#71717a] mt-1">Verification of hardware readiness and data distribution</p>
+                                <p className="text-xs text-[#a1a1aa] mt-1">Verification of hardware readiness and data distribution</p>
                             </div>
 
                             {isPreflighting ? (
@@ -959,7 +959,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                 <div className="space-y-6">
                                     {/* Tape Readiness */}
                                     <div className="space-y-3">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Hardware Readiness</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Hardware Readiness</label>
                                         <div className="grid grid-cols-1 gap-2">
                                             <div className="flex items-center gap-3 p-3 bg-black/40 border border-[#27272a] rounded">
                                                 <AppIcon
@@ -971,7 +971,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                 />
                                                 <div className="flex-1">
                                                     <div className="text-xs font-bold text-white uppercase tracking-wider">Tape Media</div>
-                                                    <div className="text-[10px] text-[#71717a] font-medium">
+                                                    <div className="text-[10px] text-[#a1a1aa] font-medium">
                                                         {preflightResults.result?.estimates?.sufficient_tapes
                                                             ? `Sufficient media available (${preflightResults.result?.estimates?.available_tapes} tapes)`
                                                             : `Insufficient media: Need ${preflightResults.result?.estimates?.tapes_needed_compressed}, have ${preflightResults.result?.estimates?.available_tapes}`
@@ -985,13 +985,13 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                     {/* Spanning Forecast */}
                                     <div className="space-y-3">
                                         <div className="flex items-center justify-between px-1">
-                                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest">Spanning Forecast</label>
+                                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest">Spanning Forecast</label>
                                             <span className="text-[9px] font-mono text-primary uppercase">Estimated Layout</span>
                                         </div>
                                         <div className="bg-[#09090b] border border-[#27272a] rounded-lg p-4 space-y-4">
                                                 <div className="flex items-center gap-6">
                                                     <div className="flex flex-col">
-                                                        <span className="text-[8px] font-bold text-[#71717a] uppercase tracking-tight">Total Est. Size</span>
+                                                        <span className="text-[8px] font-bold text-[#a1a1aa] uppercase tracking-tight">Total Est. Size</span>
                                                         <span className="text-sm font-mono text-white font-bold">{format_bytes(preflightResults.result?.estimates?.total_bytes)}</span>
                                                     </div>
                                                     <div className="h-8 w-px bg-[#27272a]"></div>
@@ -1002,7 +1002,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
 
                                                 {/* Visual Tape Spanning Bar */}
                                                 <div className="space-y-2">
-                                                    <div className="flex justify-between text-[8px] font-mono text-[#71717a]">
+                                                    <div className="flex justify-between text-[8px] font-mono text-[#a1a1aa]">
                                                         <span>MEDIA_SPANNING_FORECAST</span>
                                                         <span>{preflightResults.result?.estimates?.tapes_needed_compressed} SEGMENTS</span>
                                                     </div>
@@ -1017,7 +1017,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                     </div>
                                                 </div>
                                             </div>
-                                        <p className="text-[9px] text-[#71717a] italic mt-2 border-t border-[#27272a] pt-2">
+                                        <p className="text-[9px] text-[#a1a1aa] italic mt-2 border-t border-[#27272a] pt-2">
                                             * Estimates based on 2.5:1 hardware-assisted compression. Actual utilization depends on data entropy.
                                         </p>
                                     </div>
@@ -1047,26 +1047,26 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                         <div className="space-y-6">
                             <div className="text-center mb-4">
                                 <h3 className="text-lg font-semibold text-white">Review & Confirm</h3>
-                                <p className="text-xs text-[#71717a] mt-1">Verify the job details before creating</p>
+                                <p className="text-xs text-[#a1a1aa] mt-1">Verify the job details before creating</p>
                             </div>
 
                             <div className="bg-[#09090b] border border-[#27272a] rounded-lg p-4 space-y-3">
                                 <div className="flex justify-between items-center py-2 border-b border-[#27272a]">
-                                    <span className="text-[10px] text-[#71717a] uppercase tracking-wider">Job Type</span>
+                                    <span className="text-[10px] text-[#a1a1aa] uppercase tracking-wider">Job Type</span>
                                     <span className="text-sm font-mono text-primary uppercase font-bold">
                                         {jobType === 'verify' ? 'Verify (Read-Only)' : jobType}
                                     </span>
                                 </div>
                                 {jobType !== 'verify' && (
                                     <div className="flex justify-between items-center py-2 border-b border-[#27272a]">
-                                        <span className="text-[10px] text-[#71717a] uppercase tracking-wider">
+                                        <span className="text-[10px] text-[#a1a1aa] uppercase tracking-wider">
                                             {jobType === 'restore' ? 'Destination Path' : 'Source'}
                                         </span>
                                         <span className="text-xs font-mono text-white truncate max-w-[300px]">{sourcePath}</span>
                                     </div>
                                 )}
                                 <div className="flex justify-between items-center py-2">
-                                    <span className="text-[10px] text-[#71717a] uppercase tracking-wider">
+                                    <span className="text-[10px] text-[#a1a1aa] uppercase tracking-wider">
                                         {jobType === 'verify' || jobType === 'restore' ? 'Source Tape' : 'Target Tape'}
                                     </span>
                                     <span className="text-sm font-mono text-white">{selectedTape}</span>
@@ -1088,13 +1088,13 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                     compression ? "bg-primary/5 border-primary/30" : "bg-black/40 border-[#27272a]"
                                 )}>
                                     <div className="flex items-center gap-2">
-                                        <AppIcon name="compress" className="text-[16px] text-[#71717a]" />
+                                        <AppIcon name="compress" className="text-[16px] text-[#a1a1aa]" />
                                         <span className="text-[10px] font-bold text-white uppercase tracking-wider">Compression</span>
                                     </div>
                                     <input type="checkbox" checked={compression} onChange={e => setCompression(e.target.checked)} className="accent-primary" />
                                 </div>
                                 <div className="space-y-2">
-                                    <div className="text-[10px] font-bold text-[#71717a] uppercase tracking-wider px-1">Encryption Mode</div>
+                                    <div className="text-[10px] font-bold text-[#a1a1aa] uppercase tracking-wider px-1">Encryption Mode</div>
                                     <div className="grid grid-cols-3 gap-2">
                                         {[
                                             { id: 'none', label: 'None', icon: 'lock_open' },
@@ -1109,7 +1109,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                     "flex flex-col items-center justify-center p-2 rounded border transition-all gap-1",
                                                     encryption === type.id
                                                         ? "bg-primary/10 border-primary/40 text-primary"
-                                                        : "bg-black/40 border-[#27272a] text-[#71717a] hover:border-[#3f3f46]"
+                                                        : "bg-black/40 border-[#27272a] text-[#a1a1aa] hover:border-[#3f3f46]"
                                                 )}
                                             >
                                                 <AppIcon name={type.icon} className="text-lg" />
@@ -1199,7 +1199,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                 {/* Footer */}
                 <div className="flex items-center justify-between px-6 py-4 border-t border-[#27272a] bg-[#09090b]">
                     <div className="flex items-center gap-2">
-                        <button type="button" onClick={handleClose} className="px-4 py-2 text-[#71717a] hover:text-white text-xs font-bold uppercase tracking-wider">
+                        <button type="button" onClick={handleClose} className="px-4 py-2 text-[#a1a1aa] hover:text-white text-xs font-bold uppercase tracking-wider">
                             Cancel
                         </button>
                         {(jobType === 'backup' || jobType === 'archive') && step === 'destination' && selectedTape && (

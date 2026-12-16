@@ -38,7 +38,7 @@ export default function PreflightResultsModal({
             case 'fail':
                 return <XCircle className="size-4 text-destructive-text" />
             default:
-                return <Info className="size-4 text-[#71717a]" />
+                return <Info className="size-4 text-[#a1a1aa]" />
         }
     }
 
@@ -76,12 +76,12 @@ export default function PreflightResultsModal({
                             <h2 className="text-sm font-bold text-white uppercase tracking-wider">
                                 {isLoading ? 'Running Preflight Checks' : 'Preflight Results'}
                             </h2>
-                            <p className="text-[10px] text-[#71717a] font-mono uppercase">
+                            <p className="text-[10px] text-[#a1a1aa] font-mono uppercase">
                                 {isLoading ? 'Validating Configuration' : `${results.length} Checks Completed`}
                             </p>
                         </div>
                     </div>
-                    <button onClick={onClose} className="text-[#71717a] hover:text-white transition-colors">
+                    <button onClick={onClose} className="text-[#a1a1aa] hover:text-white transition-colors">
                         <X className="size-5" />
                     </button>
                 </div>
@@ -91,7 +91,7 @@ export default function PreflightResultsModal({
                     {isLoading ? (
                         <div className="flex flex-col items-center justify-center py-12 gap-4">
                             <div className="size-12 rounded-full border-2 border-primary/20 border-t-primary animate-spin"></div>
-                            <p className="text-xs text-[#71717a]">Validating job configuration...</p>
+                            <p className="text-xs text-[#a1a1aa]">Validating job configuration...</p>
                         </div>
                     ) : (
                         <div className="space-y-3">
@@ -123,12 +123,12 @@ export default function PreflightResultsModal({
                                                     {check.status}
                                                 </span>
                                             </div>
-                                            <p className="text-[10px] text-[#71717a] mt-1 leading-relaxed">
+                                            <p className="text-[10px] text-[#a1a1aa] mt-1 leading-relaxed">
                                                 {check.message}
                                             </p>
                                             {check.details && (
                                                 <div className="mt-2 p-2 rounded bg-black/40 border border-[#27272a]">
-                                                    <p className="text-[9px] text-[#71717a] font-mono">{check.details}</p>
+                                                    <p className="text-[9px] text-[#a1a1aa] font-mono">{check.details}</p>
                                                 </div>
                                             )}
                                         </div>
@@ -172,7 +172,7 @@ export default function PreflightResultsModal({
                         <div className="flex gap-3">
                             <button
                                 onClick={onClose}
-                                className="px-4 py-2 rounded border border-[#27272a] hover:bg-[#27272a] text-[#71717a] hover:text-white text-[10px] font-bold uppercase tracking-wider transition-all"
+                                className="px-4 py-2 rounded border border-[#27272a] hover:bg-[#27272a] text-[#a1a1aa] hover:text-white text-[10px] font-bold uppercase tracking-wider transition-all"
                             >
                                 Cancel
                             </button>
@@ -181,7 +181,7 @@ export default function PreflightResultsModal({
                                 disabled={hasFailures}
                                 className={cn(
                                     "px-4 py-2 rounded text-[10px] font-bold uppercase tracking-wider transition-all",
-                                    hasFailures && "bg-[#27272a] text-[#71717a] cursor-not-allowed",
+                                    hasFailures && "bg-[#27272a] text-[#a1a1aa] cursor-not-allowed",
                                     !hasFailures && "bg-primary hover:bg-green-400 text-black"
                                 )}
                             >

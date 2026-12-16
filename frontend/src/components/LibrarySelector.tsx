@@ -58,7 +58,7 @@ const LibrarySelector: React.FC = () => {
             >
                 <Server className="size-4 text-primary" />
                 <div className="text-left">
-                    <div className="text-[8px] font-bold text-[#71717a] uppercase tracking-widest leading-none mb-1">Active Library</div>
+                    <div className="text-[8px] font-bold text-[#a1a1aa] uppercase tracking-widest leading-none mb-1">Active Library</div>
                     <div className="text-[10px] font-bold text-white uppercase tracking-wider flex items-center gap-2">
                         {currentLib.display_name}
                         <ChevronDown className={cn("size-3 text-[#3f3f46] group-hover:text-white transition-all", isOpen && "rotate-180")} />
@@ -69,7 +69,7 @@ const LibrarySelector: React.FC = () => {
             {isOpen && (
                 <div className="absolute top-full left-0 mt-2 w-64 bg-[#121214] border border-[#27272a] rounded-lg shadow-2xl z-50 overflow-hidden animate-in fade-in slide-in-from-top-2 duration-200">
                     <div className="p-2 border-b border-[#27272a] bg-[#18181b]">
-                        <span className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em] px-2">Configured Topology</span>
+                        <span className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em] px-2">Configured Topology</span>
                     </div>
                     <div className="py-1">
                         {libraries.map((lib) => (
@@ -85,7 +85,7 @@ const LibrarySelector: React.FC = () => {
                                     <Server className={cn("size-4", activeLibrary === lib.id ? "text-primary" : "text-[#3f3f46] group-hover:text-white")} />
                                     <div>
                                         <div className="text-[10px] font-bold text-white uppercase tracking-wider">{lib.display_name}</div>
-                                        <div className="text-[8px] font-mono text-[#71717a] mt-0.5">{lib.id}</div>
+                                        <div className="text-[8px] font-mono text-[#a1a1aa] mt-0.5">{lib.id}</div>
                                     </div>
                                 </div>
                                 {activeLibrary === lib.id && <Check className="size-3 text-primary" />}

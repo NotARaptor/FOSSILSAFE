@@ -836,14 +836,14 @@ export default function SettingsPage() {
                     {/* Demo Mode Toggle */}
                     <div className="bg-[#121214] border border-[#27272a] rounded p-6">
                         <h3 className="text-xs font-bold text-white uppercase tracking-[0.25em] mb-4">Demo Mode</h3>
-                        <p className="text-[10px] text-[#71717a] mb-6">Enable demo mode to use mock data without requiring backend or hardware connectivity.</p>
+                        <p className="text-[10px] text-[#a1a1aa] mb-6">Enable demo mode to use mock data without requiring backend or hardware connectivity.</p>
                         <label className="flex items-center gap-4 cursor-pointer group">
                             <div className="relative">
                                 <input type="checkbox" className="sr-only peer" checked={isDemoMode} onChange={toggleDemoMode} />
                                 <div className="w-11 h-6 bg-[#27272a] rounded-full peer peer-checked:bg-primary transition-all"></div>
                                 <div className="absolute left-1 top-1 bg-white w-4 h-4 rounded-full transition-all peer-checked:left-6"></div>
                             </div>
-                            <span className="text-[10px] font-bold text-[#71717a] group-hover:text-white uppercase tracking-widest transition-colors">
+                            <span className="text-[10px] font-bold text-[#a1a1aa] group-hover:text-white uppercase tracking-widest transition-colors">
                                 {isDemoMode ? 'Demo Mode Enabled' : 'Demo Mode Disabled'}
                             </span>
                         </label>
@@ -865,7 +865,7 @@ export default function SettingsPage() {
                                 { l: 'Uptime', v: systemInfo?.uptime ? `${Math.floor(systemInfo.uptime / 3600)}h ${Math.floor((systemInfo.uptime % 3600) / 60)} m` : '0h 0m' }
                             ].map((stat, i) => (
                                 <div key={i} className="flex justify-between items-center pb-3 border-b border-[#27272a] last:border-0 last:pb-0">
-                                    <span className="text-[9px] text-[#71717a] uppercase tracking-widest">{stat.l}</span>
+                                    <span className="text-[9px] text-[#a1a1aa] uppercase tracking-widest">{stat.l}</span>
                                     <span className={cn("text-[10px] font-bold uppercase", stat.c || "text-white/80")}>{stat.v}</span>
                                 </div>
                             ))}
@@ -881,7 +881,7 @@ export default function SettingsPage() {
                     <div className="flex items-center justify-between">
                         <div>
                             <h3 className="text-xs font-bold text-white uppercase tracking-[0.25em]">Data Sources</h3>
-                            <p className="text-[10px] text-[#71717a] mt-1 font-bold uppercase tracking-wider">Configure SMB shares, NFS mounts, and object storage</p>
+                            <p className="text-[10px] text-[#a1a1aa] mt-1 font-bold uppercase tracking-wider">Configure SMB shares, NFS mounts, and object storage</p>
                         </div>
                         <button
                             onClick={() => setShowSourceModal(true)}
@@ -894,7 +894,7 @@ export default function SettingsPage() {
 
                     <div className="bg-[#121214] border border-[#27272a] rounded overflow-hidden">
                         <table className="w-full text-left text-xs">
-                            <thead className="bg-[#18181b] text-[9px] font-bold uppercase tracking-widest text-[#71717a] border-b border-[#27272a]">
+                            <thead className="bg-[#18181b] text-[9px] font-bold uppercase tracking-widest text-[#a1a1aa] border-b border-[#27272a]">
                                 <tr>
                                     <th className="px-6 py-4">Name</th>
                                     <th className="px-6 py-4">Type</th>
@@ -905,9 +905,9 @@ export default function SettingsPage() {
                             </thead>
                             <tbody className="divide-y divide-[#27272a]">
                                 {sourcesLoading ? (
-                                    <tr><td colSpan={5} className="px-6 py-8 text-center text-[#71717a]">Loading sources...</td></tr>
+                                    <tr><td colSpan={5} className="px-6 py-8 text-center text-[#a1a1aa]">Loading sources...</td></tr>
                                 ) : sources.length === 0 ? (
-                                    <tr><td colSpan={5} className="px-6 py-12 text-center text-[#71717a] flex flex-col items-center gap-2">
+                                    <tr><td colSpan={5} className="px-6 py-12 text-center text-[#a1a1aa] flex flex-col items-center gap-2">
                                         <AppIcon name="folder_off" className="text-4xl opacity-50" />
                                         No sources configured
                                     </td></tr>
@@ -974,7 +974,7 @@ export default function SettingsPage() {
 
                         <div className="bg-[#121214] border border-[#27272a] rounded">
                             <table className="w-full text-left text-xs">
-                                <thead className="bg-[#18181b] text-[9px] font-bold uppercase tracking-widest text-[#71717a] border-b border-[#27272a]">
+                                <thead className="bg-[#18181b] text-[9px] font-bold uppercase tracking-widest text-[#a1a1aa] border-b border-[#27272a]">
                                     <tr>
                                         <th className="px-4 py-4">Username</th>
                                         <th className="px-4 py-4">Role</th>
@@ -987,7 +987,7 @@ export default function SettingsPage() {
                                     {users.map((user, i) => (
                                         <tr key={i} className="group hover:bg-white/[0.02] transition-colors">
                                             <td className="px-4 py-4 font-mono text-white">{user.username}</td>
-                                            <td className="px-4 py-4 text-[10px] uppercase tracking-widest text-[#71717a]">{user.role}</td>
+                                            <td className="px-4 py-4 text-[10px] uppercase tracking-widest text-[#a1a1aa]">{user.role}</td>
                                             <td className="px-4 py-4">
                                                 <span className={cn("text-[10px] font-bold uppercase tracking-widest", user.is_active ? "text-primary" : "text-destructive")}>
                                                     {user.is_active ? 'Active' : 'Disabled'}
@@ -1066,9 +1066,9 @@ export default function SettingsPage() {
                                     <div className="flex items-center justify-between mb-8">
                                         <div>
                                             <h2 className="text-xs font-bold text-white uppercase tracking-[0.25em]">OIDC Identity Provider</h2>
-                                            <p className="text-[10px] text-[#71717a] mt-1.5 font-bold uppercase tracking-wider">Authentication management & security tokens</p>
+                                            <p className="text-[10px] text-[#a1a1aa] mt-1.5 font-bold uppercase tracking-wider">Authentication management & security tokens</p>
                                         </div>
-                                        <div className={cn("flex items-center gap-2 px-3 py-1 rounded border", ssoEnabled ? "bg-primary/10 border-primary/20 text-primary" : "bg-[#27272a] border-[#3f3f46] text-[#71717a]")}>
+                                        <div className={cn("flex items-center gap-2 px-3 py-1 rounded border", ssoEnabled ? "bg-primary/10 border-primary/20 text-primary" : "bg-[#27272a] border-[#3f3f46] text-[#a1a1aa]")}>
                                             <span className="text-[9px] font-bold font-mono uppercase tracking-widest">{ssoEnabled ? 'Active' : 'Not Configured'}</span>
                                         </div>
                                     </div>
@@ -1086,7 +1086,7 @@ export default function SettingsPage() {
 
                                     <div className="space-y-6">
                                         <div className="space-y-2">
-                                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em] px-1">Issuer URL</label>
+                                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em] px-1">Issuer URL</label>
                                             <input
                                                 className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-3 font-mono text-[11px] text-white focus:border-primary/50 outline-none transition-all"
                                                 type="text"
@@ -1098,7 +1098,7 @@ export default function SettingsPage() {
 
                                         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                                             <div className="space-y-2">
-                                                <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em] px-1">Client ID</label>
+                                                <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em] px-1">Client ID</label>
                                                 <input
                                                     className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-3 font-mono text-[11px] text-white focus:border-primary/50 outline-none transition-all"
                                                     type="text"
@@ -1108,7 +1108,7 @@ export default function SettingsPage() {
                                                 />
                                             </div>
                                             <div className="space-y-2">
-                                                <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em] px-1">Client Secret</label>
+                                                <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em] px-1">Client Secret</label>
                                                 <input
                                                     className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-3 font-mono text-[11px] text-white focus:border-primary/50 outline-none transition-all tracking-[0.5em]"
                                                     type="password"
@@ -1131,7 +1131,7 @@ export default function SettingsPage() {
                                                     <div className="w-9 h-5 bg-[#27272a] rounded-full peer peer-checked:bg-primary transition-all"></div>
                                                     <div className="absolute left-1 top-1 bg-white w-3 h-3 rounded-full transition-all peer-checked:left-5"></div>
                                                 </div>
-                                                <span className="text-[10px] font-bold text-[#71717a] group-hover:text-white uppercase tracking-widest transition-colors">Enable SSO</span>
+                                                <span className="text-[10px] font-bold text-[#a1a1aa] group-hover:text-white uppercase tracking-widest transition-colors">Enable SSO</span>
                                             </label>
                                         </div>
                                     </div>
@@ -1154,14 +1154,14 @@ export default function SettingsPage() {
 
                             <div className="space-y-6">
                                 <div className="bg-[#121214] border border-[#27272a] rounded p-6">
-                                    <h3 className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.3em] mb-4">SSO Status</h3>
+                                    <h3 className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.3em] mb-4">SSO Status</h3>
                                     <div className="space-y-3 font-mono text-[10px]">
                                         <div className="flex justify-between">
-                                            <span className="text-[#71717a]">Enabled</span>
+                                            <span className="text-[#a1a1aa]">Enabled</span>
                                             <span className={ssoEnabled ? "text-primary" : "text-white"}>{ssoEnabled ? 'Yes' : 'No'}</span>
                                         </div>
                                         <div className="flex justify-between">
-                                            <span className="text-[#71717a]">Provider</span>
+                                            <span className="text-[#a1a1aa]">Provider</span>
                                             <span className="text-white">{(() => {
                                                 if (!ssoIssuer) return '—';
                                                 try {
@@ -1186,7 +1186,7 @@ export default function SettingsPage() {
                         <header className="flex items-center justify-between">
                             <div>
                                 <h3 className="text-xs font-bold text-white uppercase tracking-[0.25em]">Notification Settings</h3>
-                                <p className="text-[10px] text-[#71717a] mt-1 font-bold uppercase tracking-wider">Configure system alerts and status updates</p>
+                                <p className="text-[10px] text-[#a1a1aa] mt-1 font-bold uppercase tracking-wider">Configure system alerts and status updates</p>
                             </div>
                             <button
                                 onClick={handleNotifSave}
@@ -1231,13 +1231,13 @@ export default function SettingsPage() {
                                             <div className="w-9 h-5 bg-[#27272a] rounded-full peer peer-checked:bg-primary transition-all"></div>
                                             <div className="absolute left-1 top-1 bg-white w-3 h-3 rounded-full transition-all peer-checked:left-5"></div>
                                         </div>
-                                        <span className="text-[9px] font-bold text-[#71717a] group-hover:text-white uppercase tracking-widest transition-colors">Enabled</span>
+                                        <span className="text-[9px] font-bold text-[#a1a1aa] group-hover:text-white uppercase tracking-widest transition-colors">Enabled</span>
                                     </label>
                                 </div>
 
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">SMTP Host</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">SMTP Host</label>
                                         <input
                                             type="text"
                                             value={notificationConfig.smtp.host}
@@ -1247,7 +1247,7 @@ export default function SettingsPage() {
                                         />
                                     </div>
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Port</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Port</label>
                                         <input
                                             type="number"
                                             value={notificationConfig.smtp.port}
@@ -1259,7 +1259,7 @@ export default function SettingsPage() {
 
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Username</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Username</label>
                                         <input
                                             type="text"
                                             value={notificationConfig.smtp.user}
@@ -1268,7 +1268,7 @@ export default function SettingsPage() {
                                         />
                                     </div>
                                     <div className="space-y-2">
-                                        <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Password</label>
+                                        <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Password</label>
                                         <input
                                             type="password"
                                             value={notificationConfig.smtp.password}
@@ -1283,13 +1283,13 @@ export default function SettingsPage() {
                                     <button
                                         onClick={() => handleTestNotif('smtp')}
                                         disabled={testingProvider === 'smtp' || !notificationConfig.smtp.host}
-                                        className="px-4 py-2 bg-[#18181b] border border-[#27272a] text-[#71717a] hover:text-white rounded text-[9px] font-bold uppercase tracking-widest transition-all flex items-center gap-2 disabled:opacity-30"
+                                        className="px-4 py-2 bg-[#18181b] border border-[#27272a] text-[#a1a1aa] hover:text-white rounded text-[9px] font-bold uppercase tracking-widest transition-all flex items-center gap-2 disabled:opacity-30"
                                     >
                                         <AppIcon name={testingProvider === 'smtp' ? 'sync' : 'send'} className={cn("text-[16px]", testingProvider === 'smtp' && "animate-spin")} />
                                         {testingProvider === 'smtp' ? 'Testing...' : 'Test Connection'}
                                     </button>
                                     <div className="flex items-center gap-4">
-                                        <span className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest">Encryption:</span>
+                                        <span className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest">Encryption:</span>
                                         <select
                                             value={notificationConfig.smtp.encryption}
                                             onChange={(e) => setNotificationConfig({ ...notificationConfig, smtp: { ...notificationConfig.smtp, encryption: e.target.value } })}
@@ -1323,13 +1323,13 @@ export default function SettingsPage() {
                                                 <div className="w-9 h-5 bg-[#27272a] rounded-full peer peer-checked:bg-primary transition-all"></div>
                                                 <div className="absolute left-1 top-1 bg-white w-3 h-3 rounded-full transition-all peer-checked:left-5"></div>
                                             </div>
-                                            <span className="text-[9px] font-bold text-[#71717a] group-hover:text-white uppercase tracking-widest transition-colors">Enabled</span>
+                                            <span className="text-[9px] font-bold text-[#a1a1aa] group-hover:text-white uppercase tracking-widest transition-colors">Enabled</span>
                                         </label>
                                     </div>
 
                                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                         <div className="space-y-2">
-                                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Target Host</label>
+                                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Target Host</label>
                                             <input
                                                 type="text"
                                                 value={notificationConfig.snmp.target_host}
@@ -1339,7 +1339,7 @@ export default function SettingsPage() {
                                             />
                                         </div>
                                         <div className="space-y-2">
-                                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Community String</label>
+                                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Community String</label>
                                             <input
                                                 type="text"
                                                 value={notificationConfig.snmp.community}
@@ -1353,7 +1353,7 @@ export default function SettingsPage() {
                                         <button
                                             onClick={() => handleTestNotif('snmp')}
                                             disabled={testingProvider === 'snmp' || !notificationConfig.snmp.target_host}
-                                            className="px-4 py-2 bg-[#18181b] border border-[#27272a] text-[#71717a] hover:text-white rounded text-[9px] font-bold uppercase tracking-widest transition-all flex items-center gap-2 disabled:opacity-30"
+                                            className="px-4 py-2 bg-[#18181b] border border-[#27272a] text-[#a1a1aa] hover:text-white rounded text-[9px] font-bold uppercase tracking-widest transition-all flex items-center gap-2 disabled:opacity-30"
                                         >
                                             <AppIcon name={testingProvider === 'snmp' ? 'sync' : 'send'} className={cn("text-[16px]", testingProvider === 'snmp' && "animate-spin")} />
                                             {testingProvider === 'snmp' ? 'Testing...' : 'Test Traps'}
@@ -1422,7 +1422,7 @@ export default function SettingsPage() {
                                             <p className="text-[10px] font-bold text-white uppercase tracking-wider">
                                                 {verificationResult.valid ? 'Log Integrity Verified' : 'Integrity Check Failed'}
                                             </p>
-                                            <p className="text-[9px] text-[#71717a] mt-1">
+                                            <p className="text-[9px] text-[#a1a1aa] mt-1">
                                                 {verificationResult.valid
                                                     ? `Chain of ${verificationResult.total_entries} entries is cryptographically sound.`
                                                     : verificationResult.error || 'Chain integrity compromised.'
@@ -1435,7 +1435,7 @@ export default function SettingsPage() {
 
                             <div className="bg-[#121214] border border-[#27272a] rounded overflow-hidden">
                                 <table className="w-full text-left text-xs">
-                                    <thead className="bg-[#18181b] text-[9px] font-bold uppercase tracking-widest text-[#71717a] border-b border-[#27272a]">
+                                    <thead className="bg-[#18181b] text-[9px] font-bold uppercase tracking-widest text-[#a1a1aa] border-b border-[#27272a]">
                                         <tr>
                                             <th className="px-4 py-4">Timestamp</th>
                                             <th className="px-4 py-4">User</th>
@@ -1445,9 +1445,9 @@ export default function SettingsPage() {
                                     </thead>
                                     <tbody className="divide-y divide-[#27272a]">
                                         {auditLoading ? (
-                                            <tr><td colSpan={4} className="px-4 py-8 text-center text-[#71717a]">Loading logs...</td></tr>
+                                            <tr><td colSpan={4} className="px-4 py-8 text-center text-[#a1a1aa]">Loading logs...</td></tr>
                                         ) : auditLogs.length === 0 ? (
-                                            <tr><td colSpan={4} className="px-4 py-8 text-center text-[#71717a]">No audit entries found</td></tr>
+                                            <tr><td colSpan={4} className="px-4 py-8 text-center text-[#a1a1aa]">No audit entries found</td></tr>
                                         ) : auditLogs.map((log, i) => (
                                             <tr key={i} className="hover:bg-white/[0.02] transition-colors">
                                                 <td className="px-4 py-4 font-mono text-[#a1a1aa] text-[10px]">
@@ -1457,7 +1457,7 @@ export default function SettingsPage() {
                                                 <td className="px-4 py-4">
                                                     <span className="px-2 py-1 rounded bg-[#18181b] border border-[#27272a] text-[9px] font-bold uppercase tracking-widest">{log.action}</span>
                                                 </td>
-                                                <td className="px-4 py-4 text-[#71717a]">{log.detail || log.message}</td>
+                                                <td className="px-4 py-4 text-[#a1a1aa]">{log.detail || log.message}</td>
                                             </tr>
                                         ))}
                                     </tbody>
@@ -1467,10 +1467,10 @@ export default function SettingsPage() {
                             {/* Verification History */}
                             {auditVerificationHistory.length > 0 && (
                                 <div className="space-y-4">
-                                    <h4 className="text-[10px] font-bold text-[#71717a] uppercase tracking-widest px-1">Verification History</h4>
+                                    <h4 className="text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Verification History</h4>
                                     <div className="bg-[#121214] border border-[#27272a] rounded overflow-hidden">
                                         <table className="w-full text-left text-[10px]">
-                                            <thead className="bg-[#18181b] text-[8px] font-bold uppercase tracking-widest text-[#71717a] border-b border-[#27272a]">
+                                            <thead className="bg-[#18181b] text-[8px] font-bold uppercase tracking-widest text-[#a1a1aa] border-b border-[#27272a]">
                                                 <tr>
                                                     <th className="px-4 py-3">Timestamp</th>
                                                     <th className="px-4 py-3">Result</th>
@@ -1481,7 +1481,7 @@ export default function SettingsPage() {
                                             <tbody className="divide-y divide-[#27272a]">
                                                 {auditVerificationHistory.map((h, i) => (
                                                     <tr key={i} className="hover:bg-white/[0.01]">
-                                                        <td className="px-4 py-3 text-[#71717a]">{new Date(h.timestamp).toLocaleString()}</td>
+                                                        <td className="px-4 py-3 text-[#a1a1aa]">{new Date(h.timestamp).toLocaleString()}</td>
                                                         <td className="px-4 py-3">
                                                             {h.valid ? (
                                                                 <span className="text-primary font-bold">VALID</span>
@@ -1490,7 +1490,7 @@ export default function SettingsPage() {
                                                             )}
                                                         </td>
                                                         <td className="px-4 py-3 text-white">{h.total_entries}</td>
-                                                        <td className="px-4 py-3 text-[#71717a]">{h.error_message || 'OK'}</td>
+                                                        <td className="px-4 py-3 text-[#a1a1aa]">{h.error_message || 'OK'}</td>
                                                     </tr>
                                                 ))}
                                             </tbody>
@@ -1514,7 +1514,7 @@ export default function SettingsPage() {
                                     <button
                                         onClick={fetchDiagnosticsHealth}
                                         disabled={diagLoading}
-                                        className="text-[#71717a] hover:text-white transition-colors"
+                                        className="text-[#a1a1aa] hover:text-white transition-colors"
                                     >
                                         <AppIcon name="refresh" className={cn("text-sm", diagLoading && "animate-spin")} />
                                     </button>
@@ -1537,7 +1537,7 @@ export default function SettingsPage() {
                             <div className="space-y-8">
                                 <div className="bg-[#121214] border border-[#27272a] rounded p-6">
                                     <h3 className="text-xs font-bold text-white uppercase tracking-[0.25em] mb-4">Infrastructure Diagnostics</h3>
-                                    <p className="text-[10px] text-[#71717a] mb-6">Execution of deep hardware probes, tape drive latency tests, and library inventory calibration.</p>
+                                    <p className="text-[10px] text-[#a1a1aa] mb-6">Execution of deep hardware probes, tape drive latency tests, and library inventory calibration.</p>
                                     <button
                                         onClick={handleRunDiagnostics}
                                         className="w-full py-4 bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center justify-center gap-3 transition-all group"
@@ -1549,7 +1549,7 @@ export default function SettingsPage() {
 
                                 <div className="bg-[#121214] border border-[#27272a] rounded p-6">
                                     <h3 className="text-xs font-bold text-white uppercase tracking-[0.25em] mb-4">Support Bundle</h3>
-                                    <p className="text-[10px] text-[#71717a] mb-6">Generate a redacted archive containing system metrics, hardware logs, and performance statistics for technical analysis.</p>
+                                    <p className="text-[10px] text-[#a1a1aa] mb-6">Generate a redacted archive containing system metrics, hardware logs, and performance statistics for technical analysis.</p>
 
                                     {!bundleResult ? (
                                         <button
@@ -1589,7 +1589,7 @@ export default function SettingsPage() {
                                                 </button>
                                                 <button
                                                     onClick={() => setBundleResult(null)}
-                                                    className="py-3 bg-[#18181b] border border-[#27272a] text-[#71717a] font-bold rounded text-[9px] uppercase tracking-widest hover:text-white transition-all"
+                                                    className="py-3 bg-[#18181b] border border-[#27272a] text-[#a1a1aa] font-bold rounded text-[9px] uppercase tracking-widest hover:text-white transition-all"
                                                 >
                                                     Clear
                                                 </button>
@@ -1612,7 +1612,7 @@ export default function SettingsPage() {
                         {/* Catalog Management */}
                         <div className="bg-[#121214] border border-[#27272a] rounded p-6">
                             <h3 className="text-xs font-bold text-white uppercase tracking-[0.25em] mb-4">Catalog Operations</h3>
-                            <p className="text-[10px] text-[#71717a] mb-6">Manage the internal file catalog database. Regular exports are recommended for disaster recovery.</p>
+                            <p className="text-[10px] text-[#a1a1aa] mb-6">Manage the internal file catalog database. Regular exports are recommended for disaster recovery.</p>
 
                             <div className="space-y-3">
                                 <button
@@ -1684,7 +1684,7 @@ export default function SettingsPage() {
                                             <div className="flex items-center justify-between">
                                                 <div className="flex-1 pr-4">
                                                     <span className="block text-[10px] font-bold text-white uppercase tracking-wider mb-1">Auto-Detect Slots</span>
-                                                    <span className="block text-[9px] text-[#71717a] leading-tight">Identify mail slots via SCSI Element Geometry descriptors (recommended)</span>
+                                                    <span className="block text-[9px] text-[#a1a1aa] leading-tight">Identify mail slots via SCSI Element Geometry descriptors (recommended)</span>
                                                 </div>
                                                 <label className="flex items-center cursor-pointer group shrink-0">
                                                     <div className="relative">
@@ -1704,7 +1704,7 @@ export default function SettingsPage() {
                                                 <div className="flex items-center justify-between pt-2 animate-in fade-in slide-in-from-top-1">
                                                     <div className="flex-1 pr-4">
                                                         <span className="block text-[10px] font-bold text-white uppercase tracking-wider mb-1">Start Index (Manual)</span>
-                                                        <span className="block text-[9px] text-[#71717a] leading-tight">Slots from this index to the end will be treated as mail slots</span>
+                                                        <span className="block text-[9px] text-[#a1a1aa] leading-tight">Slots from this index to the end will be treated as mail slots</span>
                                                     </div>
                                                     <div className="flex items-center gap-2">
                                                         <input 
@@ -1813,9 +1813,9 @@ export default function SettingsPage() {
                             <div className="flex items-center justify-between border-b border-[#27272a] pb-4">
                                 <div>
                                     <h3 className="text-xs font-bold text-white uppercase tracking-[0.25em]">Key Management</h3>
-                                    <p className="text-[10px] text-[#71717a] mt-1 font-bold uppercase tracking-wider">Encryption Key Provider</p>
+                                    <p className="text-[10px] text-[#a1a1aa] mt-1 font-bold uppercase tracking-wider">Encryption Key Provider</p>
                                 </div>
-                                <div className={cn("px-2 py-1 rounded border text-[9px] font-bold uppercase tracking-widest", kmsConfig.type === 'vault' ? "bg-primary/10 text-primary border-primary/20" : "bg-[#27272a] text-[#71717a] border-[#3f3f46]")}>
+                                <div className={cn("px-2 py-1 rounded border text-[9px] font-bold uppercase tracking-widest", kmsConfig.type === 'vault' ? "bg-primary/10 text-primary border-primary/20" : "bg-[#27272a] text-[#a1a1aa] border-[#3f3f46]")}>
                                     {kmsConfig.type}
                                 </div>
                             </div>
@@ -1823,7 +1823,7 @@ export default function SettingsPage() {
                             <div className="space-y-4">
                                 <div className="p-3 rounded bg-[#18181b] border border-[#27272a]">
                                     <label className="flex items-center justify-between cursor-pointer group">
-                                        <span className="text-[10px] font-bold text-[#71717a] group-hover:text-white uppercase tracking-widest transition-colors">Enable Vault Provider</span>
+                                        <span className="text-[10px] font-bold text-[#a1a1aa] group-hover:text-white uppercase tracking-widest transition-colors">Enable Vault Provider</span>
                                         <div className="relative">
                                             <input
                                                 type="checkbox"
@@ -1843,11 +1843,11 @@ export default function SettingsPage() {
                                             <AppIcon name="security" className="text-primary text-lg" />
                                             <div className="flex-1">
                                                 <p className="text-[10px] font-bold text-white uppercase tracking-wider">Vault Integration Verified and Secure</p>
-                                                <p className="text-[9px] text-[#71717a] mt-0.5">External KMS communication is encrypted and audit-logged.</p>
+                                                <p className="text-[9px] text-[#a1a1aa] mt-0.5">External KMS communication is encrypted and audit-logged.</p>
                                             </div>
                                         </div>
                                         <div className="space-y-2">
-                                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Vault Address</label>
+                                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Vault Address</label>
                                             <input
                                                 type="text"
                                                 value={kmsConfig.vault_addr}
@@ -1857,7 +1857,7 @@ export default function SettingsPage() {
                                             />
                                         </div>
                                         <div className="space-y-2">
-                                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Mount Path</label>
+                                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Mount Path</label>
                                             <input
                                                 type="text"
                                                 value={kmsConfig.mount_path}
@@ -1868,7 +1868,7 @@ export default function SettingsPage() {
                                         </div>
                                         <div className="space-y-2">
                                             <div className="flex justify-between">
-                                                <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Vault Token</label>
+                                                <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Vault Token</label>
                                                 {kmsConfig.vault_token_configured && <span className="text-[9px] text-primary uppercase tracking-wider font-bold">Configured</span>}
                                             </div>
                                             <input
@@ -1884,7 +1884,7 @@ export default function SettingsPage() {
 
                                 {kmsConfig.type === 'local' && (
                                     <div className="pt-4 border-t border-[#27272a]">
-                                        <p className="text-[10px] text-[#71717a] mb-4">Rotate the local master key. Existing backups remain readable with their specific keys protected by the previous master key, which is kept in the key history.</p>
+                                        <p className="text-[10px] text-[#a1a1aa] mb-4">Rotate the local master key. Existing backups remain readable with their specific keys protected by the previous master key, which is kept in the key history.</p>
                                         <button
                                             onClick={handleRotateKmsKey}
                                             className="w-full py-3 bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center justify-center gap-2 transition-all group"
@@ -1916,7 +1916,7 @@ export default function SettingsPage() {
                             <div className="flex items-center justify-between border-b border-[#27272a] pb-4">
                                 <div>
                                     <h3 className="text-xs font-bold text-white uppercase tracking-[0.25em]">Performance Tuning</h3>
-                                    <p className="text-[10px] text-[#71717a] mt-1 font-bold uppercase tracking-wider">Streaming Pipeline (Beta)</p>
+                                    <p className="text-[10px] text-[#a1a1aa] mt-1 font-bold uppercase tracking-wider">Streaming Pipeline (Beta)</p>
                                 </div>
                                 <span className="bg-warning/10 text-warning border border-warning/20 px-2 py-0.5 rounded text-[8px] font-bold uppercase tracking-widest">Experimental</span>
                             </div>
@@ -1924,7 +1924,7 @@ export default function SettingsPage() {
                             <div className="space-y-4">
                                 <div className="p-3 rounded bg-[#18181b] border border-[#27272a]">
                                     <label className="flex items-center justify-between cursor-pointer group">
-                                        <span className="text-[10px] font-bold text-[#71717a] group-hover:text-white uppercase tracking-widest transition-colors">Enable Streaming Backup</span>
+                                        <span className="text-[10px] font-bold text-[#a1a1aa] group-hover:text-white uppercase tracking-widest transition-colors">Enable Streaming Backup</span>
                                         <div className="relative">
                                             <input
                                                 type="checkbox"
@@ -1941,7 +1941,7 @@ export default function SettingsPage() {
                                 {streamingConfig.enabled && (
                                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4 animate-in fade-in slide-in-from-top-2">
                                         <div className="space-y-2">
-                                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Max Queue Size (GB)</label>
+                                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Max Queue Size (GB)</label>
                                             <input
                                                 type="number"
                                                 value={streamingConfig.max_queue_size_gb}
@@ -1950,7 +1950,7 @@ export default function SettingsPage() {
                                             />
                                         </div>
                                         <div className="space-y-2">
-                                            <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest px-1">Producer Threads</label>
+                                            <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Producer Threads</label>
                                             <input
                                                 type="number"
                                                 value={streamingConfig.producer_threads}

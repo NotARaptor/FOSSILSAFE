@@ -198,7 +198,7 @@ export function ContextPanel({
                     <div className="absolute -right-6 -top-6 h-24 w-24 rounded-full bg-primary/5 blur-xl group-hover:bg-primary/10 transition-colors"></div>
                     <div className="flex justify-between items-start mb-2 relative z-10">
                         <div>
-                            <div className="text-[9px] uppercase text-[#71717a] font-mono font-bold tracking-widest mb-1">Archive ID</div>
+                            <div className="text-[9px] uppercase text-[#a1a1aa] font-mono font-bold tracking-widest mb-1">Archive ID</div>
                             <div className="text-xl font-bold text-primary font-mono tracking-tighter uppercase">{tape.barcode}</div>
                         </div>
                         <div className="h-10 w-10 min-w-10 rounded bg-[#18181b] flex items-center justify-center text-primary border border-primary/20 shadow-glow">
@@ -218,7 +218,7 @@ export function ContextPanel({
                     </div>
                     <div className="grid grid-cols-2 gap-4 border-t border-[#27272a] pt-4 relative z-10">
                         <div>
-                            <div className="text-[9px] text-[#71717a] uppercase font-mono font-bold tracking-widest">State</div>
+                            <div className="text-[9px] text-[#a1a1aa] uppercase font-mono font-bold tracking-widest">State</div>
                             <div className={cn(
                                 "text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 mt-1",
                                 tape.location_type === 'drive' ? "text-primary" : (
@@ -239,7 +239,7 @@ export function ContextPanel({
                             </div>
                         </div>
                         <div>
-                            <div className="text-[9px] text-[#71717a] uppercase font-mono font-bold tracking-widest">Position</div>
+                            <div className="text-[9px] text-[#a1a1aa] uppercase font-mono font-bold tracking-widest">Position</div>
                             <div className="text-[10px] font-bold text-white uppercase tracking-wider font-mono mt-1">{locationStr}</div>
                         </div>
                     </div>
@@ -269,7 +269,7 @@ export function ContextPanel({
                             <AppIcon name="lock_open" className="text-sm" />
                             <span className="text-[10px] font-bold uppercase tracking-[0.15em]">Apply WORM Lock</span>
                         </button>
-                        <p className="text-[8px] text-[#71717a] mt-2 italic px-2">WARNING: WORM locks are permanent and prevent all data modification or erasure.</p>
+                        <p className="text-[8px] text-[#a1a1aa] mt-2 italic px-2">WARNING: WORM locks are permanent and prevent all data modification or erasure.</p>
                     </div>
                 )}
 
@@ -346,7 +346,7 @@ export function ContextPanel({
                         onClick={() => setActiveTab('manifest')}
                         className={cn(
                             "flex-1 py-2 text-[10px] font-bold uppercase tracking-widest transition-all border-b-2",
-                            activeTab === 'manifest' ? "border-primary text-primary" : "border-transparent text-[#71717a] hover:text-white"
+                            activeTab === 'manifest' ? "border-primary text-primary" : "border-transparent text-[#a1a1aa] hover:text-white"
                         )}
                     >
                         Object Manifest
@@ -355,7 +355,7 @@ export function ContextPanel({
                         onClick={() => setActiveTab('health')}
                         className={cn(
                             "flex-1 py-2 text-[10px] font-bold uppercase tracking-widest transition-all border-b-2",
-                            activeTab === 'health' ? "border-primary text-primary" : "border-transparent text-[#71717a] hover:text-white"
+                            activeTab === 'health' ? "border-primary text-primary" : "border-transparent text-[#a1a1aa] hover:text-white"
                         )}
                     >
                         Hardware Health
@@ -376,10 +376,10 @@ export function ContextPanel({
                         </div>
                         <div className="rounded overflow-hidden border border-[#27272a] bg-[#09090b]">
                             <div className="bg-[#18181b] px-3 py-2 border-b border-[#27272a] flex justify-between items-center">
-                                <div className="text-[9px] font-mono text-[#71717a] truncate uppercase">
+                                <div className="text-[9px] font-mono text-[#a1a1aa] truncate uppercase">
                                     {`/root/archive/${tape.barcode}`}
                                 </div>
-                                <AppIcon name="folder_open" className="text-[#71717a] text-sm" />
+                                <AppIcon name="folder_open" className="text-[#a1a1aa] text-sm" />
                             </div>
                             <div className="max-h-64 overflow-y-auto custom-scrollbar">
                                 {manifestLoading ? (
@@ -387,17 +387,17 @@ export function ContextPanel({
                                         <div className="size-4 border-2 border-primary/20 border-t-primary rounded-full animate-spin"></div>
                                     </div>
                                 ) : manifest.length === 0 ? (
-                                    <div className="p-4 text-center text-[10px] text-[#71717a] uppercase tracking-wider">
+                                    <div className="p-4 text-center text-[10px] text-[#a1a1aa] uppercase tracking-wider">
                                         {tape.is_cleaning_tape ? 'No Objects (Cleaning Medium)' : 'No objects found'}
                                     </div>
                                 ) : (
                                     manifest.map((file, i) => (
                                         <div key={file.name + i} className="px-3 py-2.5 flex items-center justify-between hover:bg-white/5 border-b border-[#27272a]/50 last:border-0 transition-colors">
                                             <div className="flex items-center gap-3 overflow-hidden">
-                                                <AppIcon name={file.icon} className="text-[#71717a] text-[16px]" />
+                                                <AppIcon name={file.icon} className="text-[#a1a1aa] text-[16px]" />
                                                 <span className="text-[10px] text-[#e4e4e7] font-mono truncate">{file.name}</span>
                                             </div>
-                                            <span className="text-[9px] text-[#71717a] font-mono uppercase tracking-widest ml-2">{file.size}</span>
+                                            <span className="text-[9px] text-[#a1a1aa] font-mono uppercase tracking-widest ml-2">{file.size}</span>
                                         </div>
                                     ))
                                 )}
@@ -412,10 +412,10 @@ export function ContextPanel({
                         </div>
                         <div className="rounded overflow-hidden border border-[#27272a] bg-[#09090b]">
                             <div className="bg-[#18181b] px-3 py-2 border-b border-[#27272a] flex justify-between items-center">
-                                <div className="text-[9px] font-mono text-[#71717a] truncate uppercase">
+                                <div className="text-[9px] font-mono text-[#a1a1aa] truncate uppercase">
                                     TapeAlerts (LTO-SPEC 0x2E)
                                 </div>
-                                <AppIcon name="monitor_heart" className="text-[#71717a] text-sm" />
+                                <AppIcon name="monitor_heart" className="text-[#a1a1aa] text-sm" />
                             </div>
                             <div className="max-h-64 overflow-y-auto custom-scrollbar">
                                 {alertsLoading ? (
@@ -430,7 +430,7 @@ export function ContextPanel({
                                             </div>
                                         </div>
                                         <div className="text-[10px] text-white font-bold uppercase tracking-wider mb-1">Hardware Nominal</div>
-                                        <div className="text-[9px] text-[#71717a] uppercase tracking-widest leading-loose">No critical or warning alerts detected on this medium.</div>
+                                        <div className="text-[9px] text-[#a1a1aa] uppercase tracking-widest leading-loose">No critical or warning alerts detected on this medium.</div>
                                     </div>
                                 ) : (
                                     alerts.map((alert, i) => (
@@ -439,7 +439,7 @@ export function ContextPanel({
                                                 <div className={cn(
                                                     "mt-0.5",
                                                     alert.severity === 'critical' ? "text-destructive" :
-                                                        alert.severity === 'warning' ? "text-warning" : "text-[#71717a]"
+                                                        alert.severity === 'warning' ? "text-warning" : "text-[#a1a1aa]"
                                                 )}>
                                                     <AppIcon
                                                         name={alert.severity === 'critical' ? 'report' : alert.severity === 'warning' ? 'warning' : 'info'}
@@ -453,7 +453,7 @@ export function ContextPanel({
                                                             {formatLocalTimestamp(alert.created_at)}
                                                         </div>
                                                     </div>
-                                                    <div className="text-[9px] text-[#71717a] leading-relaxed mt-1">{alert.message}</div>
+                                                    <div className="text-[9px] text-[#a1a1aa] leading-relaxed mt-1">{alert.message}</div>
                                                 </div>
                                             </div>
                                         </div>
@@ -512,7 +512,7 @@ export function ContextPanel({
                             <h3 className="text-white text-sm font-bold uppercase tracking-widest">Erase {tape?.barcode}</h3>
                         </div>
                         <div className="p-4 space-y-2">
-                            <p className="text-[11px] text-[#71717a] uppercase tracking-wider font-bold mb-3">Select Erase Mode</p>
+                            <p className="text-[11px] text-[#a1a1aa] uppercase tracking-wider font-bold mb-3">Select Erase Mode</p>
                             {([
                                 { value: 'quick' as EraseMode, label: 'Quick Erase', time: '~5 sec', desc: 'Writes EOD marker at BOT. Data still recoverable.', icon: 'bolt' },
                                 { value: 'format' as EraseMode, label: 'Reformat (LTFS)', time: '~30 sec', desc: 'Fresh LTFS filesystem. Ready for immediate use.', icon: 'format_paint' },
@@ -528,7 +528,7 @@ export function ContextPanel({
                                         </div>
                                         <span className={`text-[10px] font-mono ${eraseMode === opt.value ? 'text-primary' : 'text-[#52525b]'}`}>{opt.time}</span>
                                     </div>
-                                    <p className="text-[10px] text-[#71717a] mt-1 ml-7">{opt.desc}</p>
+                                    <p className="text-[10px] text-[#a1a1aa] mt-1 ml-7">{opt.desc}</p>
                                 </button>
                             ))}
                         </div>

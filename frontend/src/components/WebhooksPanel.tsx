@@ -137,7 +137,7 @@ export default function WebhooksPanel() {
             <header className="flex items-center justify-between">
                 <div>
                     <h3 className="text-xs font-bold text-white uppercase tracking-[0.25em]">Workflow Automations</h3>
-                    <p className="text-[10px] text-[#71717a] mt-1 font-bold uppercase tracking-wider">Configure real-time event notifications via secure webhooks</p>
+                    <p className="text-[10px] text-[#a1a1aa] mt-1 font-bold uppercase tracking-wider">Configure real-time event notifications via secure webhooks</p>
                 </div>
                 {!isAdding && (
                     <button
@@ -176,7 +176,7 @@ export default function WebhooksPanel() {
                     <div className="grid grid-cols-2 gap-6">
                         <div className="space-y-4">
                             <div>
-                                <label className="block text-[10px] font-bold text-[#71717a] uppercase tracking-widest mb-2">Endpoint Name</label>
+                                <label className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest mb-2">Endpoint Name</label>
                                 <input
                                     type="text"
                                     value={name}
@@ -186,7 +186,7 @@ export default function WebhooksPanel() {
                                 />
                             </div>
                             <div>
-                                <label className="block text-[10px] font-bold text-[#71717a] uppercase tracking-widest mb-2">Target URL</label>
+                                <label className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest mb-2">Target URL</label>
                                 <input
                                     type="url"
                                     value={url}
@@ -196,7 +196,7 @@ export default function WebhooksPanel() {
                                 />
                             </div>
                             <div>
-                                <label className="block text-[10px] font-bold text-[#71717a] uppercase tracking-widest mb-2">Signing Secret (HMAC-SHA256)</label>
+                                <label className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest mb-2">Signing Secret (HMAC-SHA256)</label>
                                 <div className="relative">
                                     <input
                                         type="password"
@@ -211,7 +211,7 @@ export default function WebhooksPanel() {
                         </div>
 
                         <div>
-                            <label className="block text-[10px] font-bold text-[#71717a] uppercase tracking-widest mb-4">Event Subscription</label>
+                            <label className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest mb-4">Event Subscription</label>
                             <div className="grid grid-cols-1 gap-2">
                                 {EVENT_SOURCES.map(event => (
                                     <button
@@ -228,7 +228,7 @@ export default function WebhooksPanel() {
                                             <event.icon className={cn("size-4", event.color)} />
                                             <div>
                                                 <div className="text-[10px] font-bold text-white uppercase tracking-wider">{event.label}</div>
-                                                <div className="text-[8px] text-[#71717a] font-mono">{event.id}</div>
+                                                <div className="text-[8px] text-[#a1a1aa] font-mono">{event.id}</div>
                                             </div>
                                         </div>
                                         {selectedEvents.includes(event.id) && <Plus className="size-3 text-primary rotate-45" />}
@@ -241,7 +241,7 @@ export default function WebhooksPanel() {
                     <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#27272a]">
                         <button
                             onClick={() => setIsAdding(false)}
-                            className="px-4 py-2 text-[10px] font-bold text-[#71717a] uppercase tracking-widest hover:text-white transition-colors"
+                            className="px-4 py-2 text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest hover:text-white transition-colors"
                         >
                             Cancel
                         </button>
@@ -271,7 +271,7 @@ export default function WebhooksPanel() {
                             <LinkIcon className="size-8 text-[#3f3f46]" />
                         </div>
                         <h4 className="text-[11px] font-bold text-white uppercase tracking-widest">No Active Automations</h4>
-                        <p className="text-[10px] text-[#71717a] mt-2 max-w-xs mx-auto">Webhooks enable your FossilSafe appliance to talk to your SIEM, chat ops, or custom recovery scripts.</p>
+                        <p className="text-[10px] text-[#a1a1aa] mt-2 max-w-xs mx-auto">Webhooks enable your FossilSafe appliance to talk to your SIEM, chat ops, or custom recovery scripts.</p>
                     </div>
                 ) : (
                     webhooks.map(webhook => {
@@ -300,7 +300,7 @@ export default function WebhooksPanel() {
                                         <p className="text-[10px] font-mono text-[#3f3f46] truncate max-w-sm mt-1">{webhook.url}</p>
                                         <div className="flex items-center gap-2 mt-2">
                                             {Array.isArray(eventTypes) && eventTypes.map((e: string) => (
-                                                <span key={e} className="text-[8px] font-bold text-[#71717a] uppercase border border-[#27272a] px-1.5 py-0.5 rounded">{e}</span>
+                                                <span key={e} className="text-[8px] font-bold text-[#a1a1aa] uppercase border border-[#27272a] px-1.5 py-0.5 rounded">{e}</span>
                                             ))}
                                         </div>
                                     </div>

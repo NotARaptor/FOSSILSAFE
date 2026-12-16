@@ -15,7 +15,7 @@ export function ThroughputWidget({ job }: ThroughputWidgetProps) {
         return (
             <div className="bg-[#121214] border border-[#27272a] rounded-md p-4 flex flex-col justify-between group hover:border-[#3f3f46] transition-colors h-full">
                 <div className="flex justify-between items-start mb-2">
-                    <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#71717a]">Active Job</span>
+                    <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#a1a1aa]">Active Job</span>
                     <AppIcon name="check_circle" className="text-muted-foreground text-xl" />
                 </div>
                 <div className="flex flex-col gap-1">
@@ -59,7 +59,7 @@ export function ThroughputWidget({ job }: ThroughputWidgetProps) {
             <div className="absolute -top-10 -right-10 w-32 h-32 bg-primary/5 blur-3xl rounded-full animate-pulse pointer-events-none"></div>
 
             <div className="flex justify-between items-start mb-2">
-                <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#71717a]">Active Job</span>
+                <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#a1a1aa]">Active Job</span>
                 <AppIcon name="sync" className="text-warning text-xl animate-spin" style={{ animationDuration: '3s', animationDirection: 'reverse' }} />
             </div>
 
@@ -75,14 +75,14 @@ export function ThroughputWidget({ job }: ThroughputWidgetProps) {
 
                 <div className="flex justify-between items-end border-t border-[#27272a]/50 pt-2">
                     <div className="flex flex-col">
-                        <span className="text-[9px] text-[#71717a] uppercase font-bold tracking-wider">Speed</span>
+                        <span className="text-[9px] text-[#a1a1aa] uppercase font-bold tracking-wider">Speed</span>
                         <div className="flex items-baseline gap-1">
                             <span className="text-sm font-bold font-mono text-white">{speedVal}</span>
                             <span className="text-[9px] text-muted-foreground font-mono">{speedUnit}</span>
                         </div>
                     </div>
                     <div className="flex flex-col items-end">
-                        <span className="text-[9px] text-[#71717a] uppercase font-bold tracking-wider">ETA</span>
+                        <span className="text-[9px] text-[#a1a1aa] uppercase font-bold tracking-wider">ETA</span>
                         <span className="text-sm font-mono text-primary font-bold">{formatEta(job.eta_seconds)}</span>
                     </div>
                 </div>

@@ -28,7 +28,7 @@ export function Checkbox({ checked, onChange, label, className, ...props }: Chec
                     {checked && <Check className="size-3 text-black stroke-[3px]" />}
                 </div>
             </div>
-            {label && <span className="text-[10px] font-bold text-[#71717a] uppercase tracking-wider group-hover:text-white transition-colors">{label}</span>}
+            {label && <span className="text-[10px] font-bold text-[#a1a1aa] uppercase tracking-wider group-hover:text-white transition-colors">{label}</span>}
         </label>
     )
 }

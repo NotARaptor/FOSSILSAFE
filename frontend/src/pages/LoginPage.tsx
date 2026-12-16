@@ -117,7 +117,7 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
                 <div className="bg-[#121214] border border-[#27272a] rounded-lg overflow-hidden shadow-2xl p-8">
                     <div className="text-center mb-6">
                         <h1 className="text-xl font-bold text-white uppercase tracking-tight">FossilSafe</h1>
-                        <p className="text-xs text-[#71717a] mt-1">Open-Source LTO Backup System</p>
+                        <p className="text-xs text-[#a1a1aa] mt-1">Open-Source LTO Backup System</p>
                     </div>
 
                     {error && (
@@ -187,7 +187,7 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
                         <div className="mt-6 pt-6 border-t border-[#27272a]">
                             <button
                                 onClick={() => window.location.href = '/api/auth/sso/login'}
-                                className="w-full py-3 bg-[#18181b] border border-[#27272a] text-[#71717a] hover:text-white font-bold rounded text-[10px] uppercase tracking-widest transition-all flex items-center justify-center gap-2"
+                                className="w-full py-3 bg-[#18181b] border border-[#27272a] text-[#a1a1aa] hover:text-white font-bold rounded text-[10px] uppercase tracking-widest transition-all flex items-center justify-center gap-2"
                             >
                                 <AppIcon name="login" className="text-sm" />
                                 Login with SSO
@@ -198,7 +198,7 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
 
                 {/* Footer */}
                 <div className="text-center mt-6 text-[10px] font-mono uppercase tracking-widest">
-                    <a href="https://fossilsafe.io" target="_blank" rel="noopener noreferrer" className="text-[#71717a] hover:text-primary transition-colors">
+                    <a href="https://fossilsafe.io" target="_blank" rel="noopener noreferrer" className="text-[#a1a1aa] hover:text-primary transition-colors">
                         fossilsafe.io
                     </a>
                 </div>

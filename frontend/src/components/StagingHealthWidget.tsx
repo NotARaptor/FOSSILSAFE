@@ -11,7 +11,7 @@ export function StagingHealthWidget({ job }: StagingHealthWidgetProps) {
         return (
             <div className="bg-[#121214] border border-[#27272a] rounded-md p-4 flex flex-col justify-between group h-full">
                 <div className="flex justify-between items-start mb-2">
-                    <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#71717a]">Staging Health</span>
+                    <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#a1a1aa]">Staging Health</span>
                     <AppIcon name="database" className="text-[#3f3f46] text-xl" />
                 </div>
                 <div className="flex flex-col gap-1">
@@ -43,14 +43,14 @@ export function StagingHealthWidget({ job }: StagingHealthWidgetProps) {
             )}
 
             <div className="flex justify-between items-start mb-2">
-                <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#71717a]">Pipeline Engine</span>
+                <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#a1a1aa]">Pipeline Engine</span>
                 <div className="flex gap-1 items-center">
                     <div className={cn(
                         "w-1.5 h-1.5 rounded-full animate-pulse",
                         isUnderrun ? "bg-destructive shadow-[0_0_8px_red]" :
                             isOptimal ? "bg-[#38bdf8] shadow-[0_0_8px_#38bdf8]" : "bg-warning shadow-[0_0_8px_orange]"
                     )}></div>
-                    <span className="text-[9px] font-mono text-[#71717a] uppercase tracking-tighter">
+                    <span className="text-[9px] font-mono text-[#a1a1aa] uppercase tracking-tighter">
                         {isUnderrun ? "Underrun Risk" : isOptimal ? "Streaming Optimal" : "Buffering"}
                     </span>
                 </div>
@@ -59,18 +59,18 @@ export function StagingHealthWidget({ job }: StagingHealthWidgetProps) {
             <div className="flex flex-col gap-3">
                 <div className="grid grid-cols-2 gap-2">
                     <div className="flex flex-col">
-                        <span className="text-[9px] text-[#71717a] uppercase font-bold tracking-wider mb-0.5">Feeder</span>
+                        <span className="text-[9px] text-[#a1a1aa] uppercase font-bold tracking-wider mb-0.5">Feeder</span>
                         <span className="text-xs font-mono font-bold text-white">{formatSpeed(job.feeder_rate_bps)}</span>
                     </div>
                     <div className="flex flex-col items-end">
-                        <span className="text-[9px] text-[#71717a] uppercase font-bold tracking-wider mb-0.5">Ingest</span>
+                        <span className="text-[9px] text-[#a1a1aa] uppercase font-bold tracking-wider mb-0.5">Ingest</span>
                         <span className="text-xs font-mono font-bold text-[#38bdf8]">{formatSpeed(job.ingest_rate_bps)}</span>
                     </div>
                 </div>
 
                 <div className="space-y-1.5">
                     <div className="flex justify-between items-center text-[9px] uppercase font-bold tracking-wider">
-                        <span className="text-[#71717a]">NVMe Buffer Health</span>
+                        <span className="text-[#a1a1aa]">NVMe Buffer Health</span>
                         <span className={cn(
                             "font-mono",
                             isUnderrun ? "text-destructive" : isOptimal ? "text-[#38bdf8]" : "text-warning"

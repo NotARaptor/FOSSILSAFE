@@ -161,7 +161,7 @@ export default function SelfTestPage() {
                     </div>
                     <div>
                         <h1 className="text-lg font-bold text-white uppercase tracking-widest">Appliance Self-Test</h1>
-                        <p className="text-xs text-[#71717a] font-medium font-mono uppercase tracking-tight">System hardware, permissions, and tape path verification</p>
+                        <p className="text-xs text-[#a1a1aa] font-medium font-mono uppercase tracking-tight">System hardware, permissions, and tape path verification</p>
                     </div>
                 </div>
 
@@ -207,7 +207,7 @@ export default function SelfTestPage() {
 
                     <div className="bg-[#121214] border border-[#27272a] rounded-md p-4 flex flex-col gap-4">
                         <div className="flex flex-col gap-1">
-                            <span className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em]">Hardware Statistics</span>
+                            <span className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Hardware Statistics</span>
                             <div className="h-px w-full bg-[#27272a]"></div>
                         </div>
                         <div className="grid grid-cols-2 gap-4">
@@ -264,7 +264,7 @@ export default function SelfTestPage() {
                                                         <div className="flex flex-col">
                                                             <div className="flex items-center gap-2">
                                                                 <span className="text-[11px] font-bold text-white font-mono uppercase">ID-{report.id}</span>
-                                                                <span className="text-[9px] text-[#71717a] font-bold uppercase tracking-wider">{new Date(report.timestamp).toLocaleString()}</span>
+                                                                <span className="text-[9px] text-[#a1a1aa] font-bold uppercase tracking-wider">{new Date(report.timestamp).toLocaleString()}</span>
                                                             </div>
                                                             <span className="text-[10px] text-zinc-400 font-medium">{report.summary}</span>
                                                         </div>
@@ -296,7 +296,7 @@ export default function SelfTestPage() {
                                                         </div>
                                                         <button
                                                             onClick={() => setExpandedReport(expandedReport === report.id ? null : report.id)}
-                                                            className="size-7 flex items-center justify-center rounded bg-[#18181b] border border-[#27272a] text-[#71717a] hover:text-white transition-colors"
+                                                            className="size-7 flex items-center justify-center rounded bg-[#18181b] border border-[#27272a] text-[#a1a1aa] hover:text-white transition-colors"
                                                         >
                                                             {expandedReport === report.id ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
                                                         </button>
@@ -305,7 +305,7 @@ export default function SelfTestPage() {
 
                                                 {expandedReport === report.id && (
                                                     <div className="px-4 pb-4 animate-in slide-in-from-top-2 duration-300">
-                                                        <div className="bg-black/40 border border-[#27272a] rounded p-3 font-mono text-[9px] text-[#71717a] flex flex-col gap-2">
+                                                        <div className="bg-black/40 border border-[#27272a] rounded p-3 font-mono text-[9px] text-[#a1a1aa] flex flex-col gap-2">
                                                             <div className="flex justify-between items-center border-b border-[#27272a] pb-1">
                                                                 <span className="uppercase font-bold tracking-widest text-primary/70">System Paths</span>
                                                             </div>

@@ -195,7 +195,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                         <ArchiveRestore className="text-primary size-5" />
                         <div>
                             <h2 className="text-sm font-bold text-white uppercase tracking-wider">Restore Data Flow</h2>
-                            <p className="text-[10px] text-[#71717a] font-mono uppercase">Media Retrieval Sequence</p>
+                            <p className="text-[10px] text-[#a1a1aa] font-mono uppercase">Media Retrieval Sequence</p>
                         </div>
                     </div>
                     <button type="button" aria-label="Close restore wizard" onClick={onClose} className="text-[#a1a1aa] hover:text-white transition-colors">
@@ -218,7 +218,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                         <div className="p-8 space-y-6 flex-1 overflow-y-auto">
                             <div className="space-y-2">
                                 <h3 className="text-xs font-bold text-white uppercase tracking-widest">Select Source Medium</h3>
-                                <p className="text-[10px] text-[#71717a]">Identify the tape cartridge containing the required archive sets.</p>
+                                <p className="text-[10px] text-[#a1a1aa]">Identify the tape cartridge containing the required archive sets.</p>
                             </div>
 
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -246,7 +246,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                                             <CassetteTape className={cn(
                                                 "size-8 transition-colors",
                                                 selectedTape?.barcode === tape.barcode ? "text-primary" :
-                                                    tape.status === 'offline' ? "text-[#52525b]" : "text-[#3f3f46] group-hover:text-[#71717a]"
+                                                    tape.status === 'offline' ? "text-[#52525b]" : "text-[#3f3f46] group-hover:text-[#a1a1aa]"
                                             )} />
                                             <div className="flex-1">
                                                 <div className="flex items-center justify-between">
@@ -255,7 +255,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                                                         <span className="text-[9px] font-bold text-[#52525b] uppercase tracking-wider bg-[#27272a] px-1.5 py-0.5 rounded">Offline</span>
                                                     )}
                                                 </div>
-                                                <div className="text-[9px] text-[#71717a] uppercase tracking-widest mt-0.5">{tape.alias || 'No Alias'}</div>
+                                                <div className="text-[9px] text-[#a1a1aa] uppercase tracking-widest mt-0.5">{tape.alias || 'No Alias'}</div>
                                             </div>
                                         </div>
                                     </div>
@@ -269,7 +269,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                                         <CassetteTape className="size-8 text-primary" />
                                     </div>
                                     <h3 className="text-lg font-bold text-white uppercase tracking-widest mb-2">Insert Tape Required</h3>
-                                    <p className="text-xs text-[#71717a] max-w-sm mb-8 leading-relaxed">
+                                    <p className="text-xs text-[#a1a1aa] max-w-sm mb-8 leading-relaxed">
                                         The selected archive volume <span className="text-white font-mono font-bold">{hardwarePrompt.barcode}</span> is currently offline.
                                         Please insert the cartridge into the mail slot or any available drive to continue.
                                     </p>
@@ -284,7 +284,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                                             stopPolling()
                                             setHardwarePrompt({ barcode: '', isOpen: false })
                                         }}
-                                        className="px-6 py-2 border border-[#27272a] hover:bg-[#27272a] text-[#71717a] hover:text-white text-xs font-bold uppercase tracking-widest rounded transition-colors"
+                                        className="px-6 py-2 border border-[#27272a] hover:bg-[#27272a] text-[#a1a1aa] hover:text-white text-xs font-bold uppercase tracking-widest rounded transition-colors"
                                     >
                                         Cancel Detection
                                     </button>
@@ -297,12 +297,12 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                         <div className="p-8 space-y-6 flex-1 flex flex-col overflow-hidden">
                             <div className="space-y-2">
                                 <h3 className="text-xs font-bold text-white uppercase tracking-widest">Browse Archive Contents</h3>
-                                <p className="text-[10px] text-[#71717a]">Select specific files or directories to restore from <span className="text-white font-mono">{selectedTape?.barcode}</span>.</p>
+                                <p className="text-[10px] text-[#a1a1aa]">Select specific files or directories to restore from <span className="text-white font-mono">{selectedTape?.barcode}</span>.</p>
                             </div>
 
                             {/* Search Input */}
                             <div className="relative">
-                                <AppIcon name="search" className="absolute left-3 top-1/2 -translate-y-1/2 text-[#71717a] text-sm" />
+                                <AppIcon name="search" className="absolute left-3 top-1/2 -translate-y-1/2 text-[#a1a1aa] text-sm" />
                                 <input
                                     type="text"
                                     className="w-full bg-black/40 border border-[#27272a] rounded px-9 py-2 text-[11px] font-mono text-white focus:border-primary/50 outline-none transition-all"
@@ -317,7 +317,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                                 {isFetchingFiles ? (
                                     <div className="flex-1 flex flex-col items-center justify-center p-4">
                                         <div className="size-4 border-2 border-primary border-t-transparent rounded-full animate-spin mb-2" />
-                                        <p className="text-[10px] text-[#71717a] font-mono">Indexing tape contents...</p>
+                                        <p className="text-[10px] text-[#a1a1aa] font-mono">Indexing tape contents...</p>
                                     </div>
                                 ) : availableFiles.length > 0 ? (
                                     <div className="flex-1 overflow-y-auto p-2 space-y-1">
@@ -382,12 +382,12 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                         <div className="p-8 space-y-8 flex-1 overflow-y-auto">
                             <div className="space-y-2">
                                 <h3 className="text-xs font-bold text-white uppercase tracking-widest">Deployment Destination</h3>
-                                <p className="text-[10px] text-[#71717a]">Specify the target directory for the restored data assets.</p>
+                                <p className="text-[10px] text-[#a1a1aa]">Specify the target directory for the restored data assets.</p>
                             </div>
 
                             <div className="space-y-4">
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-[0.2em] px-1">Target Path</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em] px-1">Target Path</label>
                                     <input
                                         type="text"
                                         value={destinationPath}
@@ -425,7 +425,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
 
                                 <div className="p-4 rounded bg-primary/5 border border-primary/20 flex gap-4 items-start">
                                     <Info className="text-primary size-3.5 mt-0.5" />
-                                    <p className="text-[10px] text-[#71717a] leading-relaxed">
+                                    <p className="text-[10px] text-[#a1a1aa] leading-relaxed">
                                         Data will be restored with original permissions. Ensure the target filesystem has sufficient capacity for approx. <span className="text-white">{formatApproxBytes(selectedBytes)}</span>.
                                     </p>
                                 </div>
@@ -437,14 +437,14 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                         <div className="p-8 space-y-8 flex-1 overflow-y-auto">
                             <div className="space-y-2 text-center pb-4">
                                 <h3 className="text-xs font-bold text-white uppercase tracking-widest">Mission Confirmation</h3>
-                                <p className="text-[10px] text-[#71717a]">Verify the retrieval parameters before initiating extraction.</p>
+                                <p className="text-[10px] text-[#a1a1aa]">Verify the retrieval parameters before initiating extraction.</p>
                             </div>
 
                             <div className="max-w-md mx-auto space-y-4">
                                 <div className="bg-[#09090b] border border-[#27272a] rounded overflow-hidden">
                                     <div className="px-4 py-3 bg-[#18181b] border-b border-[#27272a] flex justify-between items-center">
-                                        <span className="text-[8px] font-bold text-[#71717a] uppercase tracking-widest">Parameter</span>
-                                        <span className="text-[8px] font-bold text-[#71717a] uppercase tracking-widest">Value</span>
+                                        <span className="text-[8px] font-bold text-[#a1a1aa] uppercase tracking-widest">Parameter</span>
+                                        <span className="text-[8px] font-bold text-[#a1a1aa] uppercase tracking-widest">Value</span>
                                     </div>
                                     <div className="p-4 space-y-4">
                                         <div className="flex justify-between items-center">
@@ -494,7 +494,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                 <div className="px-8 py-6 bg-[#09090b]/50 border-t border-[#27272a] flex justify-between items-center">
                     <button
                         onClick={step === 'SOURCE' ? onClose : handleBack}
-                        className="px-6 py-2.5 text-[#71717a] hover:text-white text-[10px] font-bold uppercase tracking-widest transition-colors flex items-center gap-2"
+                        className="px-6 py-2.5 text-[#a1a1aa] hover:text-white text-[10px] font-bold uppercase tracking-widest transition-colors flex items-center gap-2"
                     >
                         {step === 'SOURCE' ? <X className="size-3.5" /> : <ArrowLeft className="size-3.5" />}
                         {step === 'SOURCE' ? 'Abort' : 'Previous Phase'}

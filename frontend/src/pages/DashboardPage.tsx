@@ -438,7 +438,7 @@ export default function DashboardPage() {
                 {/* Card 1: Tapes Online */}
                 <div className="bg-[#121214] border border-[#27272a] rounded-md p-4 flex flex-col justify-between group hover:border-primary/30 transition-colors">
                     <div className="flex justify-between items-start mb-2">
-                        <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#71717a]">Tapes Online</span>
+                        <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#a1a1aa]">Tapes Online</span>
                         <CassetteTape className={`size-5 ${isLive ? 'text-primary' : 'text-[#3f3f46]'}`} />
                     </div>
                     <div className="flex items-baseline gap-2">
@@ -448,7 +448,7 @@ export default function DashboardPage() {
                     <div className={`mt-3 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider ${isLive ? 'text-primary' : 'text-[#3f3f46]'}`}>
                         <Activity className="size-3.5" />
                         <span>{tapes.filter(t => t.status === 'in_use').length} in use</span>
-                        <span className="text-[#71717a] font-normal lowercase ml-1">now</span>
+                        <span className="text-[#a1a1aa] font-normal lowercase ml-1">now</span>
                     </div>
                 </div>
 
@@ -458,7 +458,7 @@ export default function DashboardPage() {
                 {/* Card 3: Archive Capacity */}
                 <div className="bg-[#121214] border border-[#27272a] rounded-md p-4 flex flex-col justify-between group hover:border-primary/30 transition-colors">
                     <div className="flex justify-between items-start mb-2">
-                        <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#71717a]">Archive Capacity</span>
+                        <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#a1a1aa]">Archive Capacity</span>
                         <Database className="text-muted-foreground size-5" />
                     </div>
                     <div className="flex items-baseline gap-1">
@@ -466,7 +466,7 @@ export default function DashboardPage() {
                         <span className="text-xs text-muted-foreground font-mono">{usedCapacity.split(' ')[1] || ''} / {totalCapacity}</span>
                     </div>
                     <div className="mt-3 flex items-center justify-between text-[10px] font-bold uppercase tracking-wider">
-                        <span className="text-[#71717a]">{usedPercent}% Full</span>
+                        <span className="text-[#a1a1aa]">{usedPercent}% Full</span>
                         <div className="flex items-center gap-1.5">
                             <span className={cn("size-1.5 rounded-full", isLive ? "bg-primary animate-pulse shadow-[0_0_5px_rgba(25,230,100,0.5)]" : "bg-destructive")}></span>
                             <span className={isLive ? "text-primary" : "text-destructive"}>{isLive ? 'Live' : 'Offline'}</span>
@@ -477,7 +477,7 @@ export default function DashboardPage() {
                 {/* Card 4: System Resources */}
                 <div className="bg-[#121214] border border-[#27272a] rounded-md p-4 flex flex-col justify-between group hover:border-primary/30 transition-colors">
                     <div className="flex justify-between items-start mb-2">
-                        <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#71717a]">System Resources</span>
+                        <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#a1a1aa]">System Resources</span>
                         <Activity className="text-muted-foreground size-5" />
                     </div>
                     <div className="flex flex-col gap-2 mt-1">
@@ -932,7 +932,7 @@ export default function DashboardPage() {
                     <div className="bg-[#18181b]/90 backdrop-blur-md border border-primary/30 rounded-full px-6 py-3 shadow-[0_0_50px_rgba(25,230,100,0.15)] flex items-center gap-6">
                         <div className="flex items-center gap-2 pr-6 border-r border-white/10">
                             <span className="text-primary font-bold font-mono text-lg">{selectedBarcodes.length}</span>
-                            <span className="text-[10px] text-[#71717a] font-bold uppercase tracking-widest">Tapes Selected</span>
+                            <span className="text-[10px] text-[#a1a1aa] font-bold uppercase tracking-widest">Tapes Selected</span>
                         </div>
 
                         <div className="flex items-center gap-2">
@@ -983,7 +983,7 @@ export default function DashboardPage() {
 
                             <button
                                 onClick={() => setSelectedBarcodes([])}
-                                className="px-3 py-1.5 text-[#71717a] hover:text-white text-[10px] font-bold uppercase tracking-widest"
+                                className="px-3 py-1.5 text-[#a1a1aa] hover:text-white text-[10px] font-bold uppercase tracking-widest"
                             >
                                 Cancel
                             </button>
@@ -1007,7 +1007,7 @@ export default function DashboardPage() {
                             </h3>
                         </div>
                         <div className="p-4 space-y-3">
-                            <p className="text-[11px] text-[#71717a] uppercase tracking-wider font-bold mb-2">Select Erase Mode</p>
+                            <p className="text-[11px] text-[#a1a1aa] uppercase tracking-wider font-bold mb-2">Select Erase Mode</p>
                             {([
                                 { value: 'quick' as const, label: 'Quick Erase', time: '~5 seconds', desc: 'Writes EOD marker at start of tape. Data not physically removed.', icon: 'bolt' },
                                 { value: 'format' as const, label: 'Reformat (LTFS)', time: '~30 seconds', desc: 'Reinitializes LTFS filesystem. Tape ready for immediate use.', icon: 'format_paint' },
@@ -1029,7 +1029,7 @@ export default function DashboardPage() {
                                         </div>
                                         <span className={`text-[10px] font-mono ${eraseModal.mode === opt.value ? 'text-primary' : 'text-[#52525b]'}`}>{opt.time}</span>
                                     </div>
-                                    <p className="text-[10px] text-[#71717a] mt-1 ml-7">{opt.desc}</p>
+                                    <p className="text-[10px] text-[#a1a1aa] mt-1 ml-7">{opt.desc}</p>
                                 </button>
                             ))}
                         </div>
@@ -1095,7 +1095,7 @@ export default function DashboardPage() {
                                     <button
                                         type="button"
                                         onClick={() => setEraseModal(prev => ({ ...prev, isOpen: false }))}
-                                        className="px-3 py-2 text-[#71717a] hover:text-white text-[10px] font-bold uppercase tracking-wider"
+                                        className="px-3 py-2 text-[#a1a1aa] hover:text-white text-[10px] font-bold uppercase tracking-wider"
                                     >
                                         Cancel
                                     </button>

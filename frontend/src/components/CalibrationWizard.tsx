@@ -124,7 +124,7 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                         <Settings className="size-5 text-primary animate-spin-slow" />
                         <div>
                             <h2 className="text-sm font-bold text-white uppercase tracking-wider">Drive Calibration Wizard</h2>
-                            <p className="text-[10px] text-[#71717a] font-mono uppercase">Physical-to-Logical Mapping</p>
+                            <p className="text-[10px] text-[#a1a1aa] font-mono uppercase">Physical-to-Logical Mapping</p>
                         </div>
                     </div>
                     <button type="button" aria-label="Close drive calibration wizard" onClick={handleClose} className="text-[#a1a1aa] hover:text-white transition-colors">
@@ -149,7 +149,7 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                             </div>
                             <div className="space-y-2">
                                 <h3 className="text-lg font-bold text-white">Why Calibrate?</h3>
-                                <p className="text-xs text-[#71717a] leading-relaxed max-w-sm mx-auto">
+                                <p className="text-xs text-[#a1a1aa] leading-relaxed max-w-sm mx-auto">
                                     Sometimes the operating system assigns tape drives (e.g. <code>/dev/nst0</code>) in a different
                                     order than the physical library slots. This wizard ensures FossilSafe talks to the correct drive hardware.
                                 </p>
@@ -172,13 +172,13 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                     {step === 'prepare' && (
                         <div className="flex-1 space-y-6">
                             <div className="bg-[#09090b] border border-[#27272a] rounded-lg p-4 space-y-4">
-                                <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-widest text-[#71717a]">
+                                <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-widest text-[#a1a1aa]">
                                     <span>Hardware Detected</span>
                                     <span className="text-white">{physicalDriveCount} Physical Drives</span>
                                 </div>
 
                                 <div className="space-y-2">
-                                    <label className="text-[9px] font-bold text-[#71717a] uppercase tracking-widest block px-1">Calibration Target (Tape)</label>
+                                    <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest block px-1">Calibration Target (Tape)</label>
                                     <select
                                         value={selectedBarcode}
                                         onChange={(e) => setSelectedBarcode(e.target.value)}
@@ -189,12 +189,12 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                                             <option key={t.barcode} value={t.barcode}>{t.barcode} (Slot {t.slot})</option>
                                         ))}
                                     </select>
-                                    <p className="text-[9px] text-[#71717a] italic">Choose a tape that is currently available in a storage slot.</p>
+                                    <p className="text-[9px] text-[#a1a1aa] italic">Choose a tape that is currently available in a storage slot.</p>
                                 </div>
                             </div>
 
                             <div className="space-y-2">
-                                <div className="text-[10px] font-bold text-[#71717a] uppercase tracking-widest px-1">Detected Logical Paths</div>
+                                <div className="text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Detected Logical Paths</div>
                                 <div className="grid grid-cols-2 gap-2">
                                     {potentialPaths.map(path => (
                                         <div key={path} className="px-3 py-2 bg-black/40 border border-[#27272a] rounded font-mono text-[10px] text-[#a1a1aa]">
@@ -214,7 +214,7 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                                     Step {currentIdentifyingIndex + 1} of {physicalDriveCount}
                                 </div>
                                 <h3 className="text-2xl font-black text-white">Identify Physical Drive {currentIdentifyingIndex}</h3>
-                                <p className="text-xs text-[#71717a] max-w-xs leading-relaxed">
+                                <p className="text-xs text-[#a1a1aa] max-w-xs leading-relaxed">
                                     Clicking identify will move tape <strong>{selectedBarcode}</strong> to
                                     Data Transfer Element <strong>{currentIdentifyingIndex}</strong>.
                                 </p>
@@ -228,7 +228,7 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                                     </div>
                                     <div className="space-y-1">
                                         <div className="text-[10px] font-bold text-primary uppercase tracking-[0.2em] animate-pulse">Running mechanical diagnostics...</div>
-                                        <div className="text-[9px] text-[#71717a] font-mono">Poll: tapeinfo -f /dev/nstX</div>
+                                        <div className="text-[9px] text-[#a1a1aa] font-mono">Poll: tapeinfo -f /dev/nstX</div>
                                     </div>
                                 </div>
                             ) : (
@@ -255,7 +255,7 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                         <div className="flex-1 space-y-6">
                             <div className="text-center">
                                 <h3 className="text-lg font-bold text-white">Review Final Mapping</h3>
-                                <p className="text-xs text-[#71717a]">Ensure these logical devices correctly correspond to the physical drives.</p>
+                                <p className="text-xs text-[#a1a1aa]">Ensure these logical devices correctly correspond to the physical drives.</p>
                             </div>
 
                             <div className="space-y-2">
@@ -266,7 +266,7 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                                                 {mtx}
                                             </div>
                                             <div>
-                                                <div className="text-[10px] font-bold text-[#71717a] uppercase tracking-widest mb-0.5">Physical Drive {mtx}</div>
+                                                <div className="text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest mb-0.5">Physical Drive {mtx}</div>
                                                 <div className="text-xs font-mono text-white">{logical}</div>
                                             </div>
                                         </div>
@@ -292,7 +292,7 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                             </div>
                             <div className="space-y-2">
                                 <h3 className="text-2xl font-black text-white">Calibration Complete</h3>
-                                <p className="text-sm text-[#71717a] max-w-sm">
+                                <p className="text-sm text-[#a1a1aa] max-w-sm">
                                     Physical drive mappings have been persistsed to disk.
                                     Your multi-drive setup is now ready for production.
                                 </p>
@@ -312,7 +312,7 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                     <div className="flex items-center justify-between px-6 py-4 border-t border-[#27272a] bg-[#18181b]">
                         <button
                             onClick={handleClose}
-                            className="text-[10px] font-bold uppercase tracking-widest text-[#71717a] hover:text-white"
+                            className="text-[10px] font-bold uppercase tracking-widest text-[#a1a1aa] hover:text-white"
                         >
                             Cancel
                         </button>
