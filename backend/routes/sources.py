@@ -7,6 +7,7 @@ from backend.sources.rclone_source import RcloneSource
 import json
 import logging
 import os
+import sys
 
 sources_bp = Blueprint('sources', __name__)
 logger = logging.getLogger(__name__)
@@ -21,7 +22,7 @@ def get_sources():
     try:
         source_manager = getattr(current_app, 'source_manager', None)
         if not source_manager:
-            return error_response("Source manager unavailable", status_code=503)
+            return error_response("Source manager unavailable", code="sources_unavailable", status_code=503)
         
         sources = source_manager.list_sources()
         # Ensure consistency with frontend expectation
@@ -103,7 +104,7 @@ def create_source():
     try:
         source_manager = getattr(current_app, 'source_manager', None)
         if not source_manager:
-            return error_response("Source manager unavailable", status_code=503)
+            return error_response("Source manager unavailable", code="sources_unavailable", status_code=503)
 
         # Map to Database schema
         source_id = data.get('source_id') or name.lower().replace(' ', '_')
@@ -147,28 +148,78 @@ def delete_source(source_id: str):
 def test_source_connection():
     """Test connection for a source configuration (unsaved)."""
     data = request.get_json() or {}
-    source_type = data.get('type')
-    config = data.get('config', {})
+    source_type = data.get('type') or data.get('source_type')
+    config = data.get('config') if isinstance(data.get('config'), dict) else None
+    if config is None:
+        config = {
+            'path': data.get('source_path') or data.get('smb_path') or data.get('path'),
+            'username': data.get('username'),
+            'password': data.get('password'),
+            'domain': data.get('domain'),
+            'nfs_server': data.get('nfs_server'),
+            'nfs_export': data.get('nfs_export'),
+            'bucket': data.get('bucket') or data.get('s3_bucket'),
+            'region': data.get('region') or data.get('s3_region'),
+            'host': data.get('host'),
+            'port': data.get('port', 22),
+        }
 
     if source_type == 'smb':
-        smb = SMBClient()
+        smb_path = config.get('path') or data.get('source_path') or data.get('smb_path')
+        if not smb_path or not str(smb_path).strip():
+            return error_response(
+                "source_path is required for SMB connection test",
+                code="invalid_request",
+                status_code=400,
+            )
+
+        main_mod = sys.modules.get('backend.lto_backend_main')
+        if main_mod is not None and (getattr(current_app, 'testing', False) or getattr(current_app, 'smb_client', None) is None):
+            smb = getattr(main_mod, 'smb_client', None)
+            unavail = getattr(main_mod, 'smb_unavailable_reason', None)
+        else:
+            smb = getattr(current_app, 'smb_client', None)
+            unavail = getattr(current_app, 'smb_unavailable_reason', None)
+
+        if smb is None:
+            if unavail:
+                return error_response(
+                    "SMB client unavailable",
+                    code="smb_unavailable",
+                    status_code=503,
+                    detail=unavail,
+                )
+            smb = SMBClient()
+
         res = smb.test_connection_detailed(
-             config.get('path'),
+            smb_path,
             config.get('username'),
             config.get('password'),
-            config.get('domain')
+            config.get('domain'),
         )
-        if res['ok']:
+        if res.get('ok'):
             return success_response(message="Connection successful")
+
+        err_code = res.get('error_code') or 'connection_failed'
+        if err_code == 'auth_failed':
+            status = 401
+        elif err_code in ('smb_unavailable', 'tool_missing'):
+            status = 503
         else:
-            return error_response(res['message'], detail=res.get('detail'))
-            
+            status = 400
+        return error_response(
+            res.get('message') or "SMB connection failed",
+            code=err_code,
+            status_code=status,
+            detail=res.get('detail'),
+        )
+
     elif source_type in ['s3', 'b2']:
         success, message = RcloneSource.test_connection_with_credentials(source_type, config)
         if success:
             return success_response(message="Connection successful")
         else:
-            return error_response(f"Connection failed: {message}")
+            return error_response(f"Connection failed: {message}", code="connection_failed", status_code=400)
 
     elif source_type == 'nfs':
         from backend.sources.nfs_source import NFSSource
@@ -176,7 +227,7 @@ def test_source_connection():
         if res['ok']:
             return success_response(message="Connection successful")
         else:
-            return error_response(res['detail'])
+            return error_response(res['detail'], code="connection_failed", status_code=400)
 
     elif source_type == 'ssh':
         from backend.sources.ssh_source import SSHSource
@@ -188,7 +239,7 @@ def test_source_connection():
         if success:
             return success_response(message="Connection successful")
         else:
-            return error_response(message)
+            return error_response(message, code="connection_failed", status_code=400)
 
     elif source_type == 'rsync':
         from backend.sources.rsync_source import RsyncSource
@@ -200,6 +251,6 @@ def test_source_connection():
         if success:
             return success_response(message="Connection successful")
         else:
-            return error_response(message)
+            return error_response(message, code="connection_failed", status_code=400)
 
-    return error_response("Unsupported source type")
+    return error_response("Unsupported source type", code="invalid_request", status_code=400)

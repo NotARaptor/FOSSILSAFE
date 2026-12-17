@@ -22,8 +22,12 @@ class SMBFixtureIntegrationTests(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         os.environ["FOSSILSAFE_SKIP_DEP_CHECK"] = "1"
         os.environ["FOSSILSAFE_AUTOSTART_SERVICES"] = "0"
-        os.environ["FOSSILSAFE_REQUIRE_API_KEY"] = "false"
+        os.environ["FOSSILSAFE_REQUIRE_API_KEY"] = "true"
         os.environ["FOSSILSAFE_DATA_DIR"] = self.tmpdir.name
+        config_path = os.path.join(self.tmpdir.name, "config.json")
+        with open(config_path, "w") as handle:
+            handle.write('{"api_key": "test-key"}')
+        os.environ["FOSSILSAFE_CONFIG_PATH"] = config_path
 
         from backend import lto_backend_main
         importlib.reload(lto_backend_main)
@@ -50,7 +54,7 @@ class SMBFixtureIntegrationTests(unittest.TestCase):
 
     def test_smb_selftest_endpoint(self):
         self._skip_if_missing_tools()
-        response = self.client.post("/api/diagnostics/smb_selftest", json={})
+        response = self.client.post("/api/diagnostics/smb_selftest", json={}, headers={"X-API-Key": "test-key"})
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()
         self.assertTrue(payload["success"])
@@ -78,7 +82,7 @@ class SMBFixtureIntegrationTests(unittest.TestCase):
                     "stderr": "",
                     "message": "smbclient available",
                 }
-                response = self.client.post("/api/diagnostics/smb_selftest", json={})
+                response = self.client.post("/api/diagnostics/smb_selftest", json={}, headers={"X-API-Key": "test-key"})
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()
         self.assertTrue(payload["success"])
@@ -94,7 +98,7 @@ class SMBFixtureIntegrationTests(unittest.TestCase):
                 "username": fixture.username,
                 "password": fixture.password,
                 "scan_mode": "full",
-            })
+            }, headers={"X-API-Key": "test-key"})
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()
         self.assertTrue(payload["success"])

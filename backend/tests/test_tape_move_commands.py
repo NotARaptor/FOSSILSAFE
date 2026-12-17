@@ -11,6 +11,8 @@ class TapeMoveCommandTests(unittest.TestCase):
         controller.drive_only_mode = False
         result = CommandResult(command=[], stdout="", stderr="", returncode=0, duration=0.1, timed_out=False)
 
+        controller._refresh_inventory_cache = mock.Mock()
+        controller._ensure_valid_changer = mock.Mock()
         with mock.patch.object(controller, "_resolve_mtx_path", return_value="mtx"):
             controller.command_runner.run = mock.Mock(return_value=result)
             controller.move_tape({"type": "slot", "value": 1}, {"type": "slot", "value": 2})

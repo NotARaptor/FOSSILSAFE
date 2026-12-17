@@ -8,9 +8,6 @@ import time
 # Add project root to path
 sys.path.append(os.getcwd())
 
-# Mock modules
-sys.modules['backend.smb_client'] = MagicMock()
-
 from backend.services.job_service import JobService
 
 class TestJobStateTransitions(unittest.TestCase):
@@ -41,26 +38,19 @@ class TestJobStateTransitions(unittest.TestCase):
         data = {
             'name': 'Test Job',
             'job_type': 'backup',
-            'source_id': '1'
+            'source_id': '1',
+            'preflight_passed': True,
         }
         
         # Mock DB create_job to return a specific ID
         job_id = 101
         self.mock_db.create_job.return_value = job_id
         
-        # Mock the license service module that will be imported inside create_job
-        mock_ls = MagicMock()
-        mock_ls.has_capability.return_value = True
-        mock_ls.license_service.current_license = {}
-
-        with patch.dict(sys.modules, {'backend.services.license_service': mock_ls}):
-             with patch('backend.services.job_service.validate_job_name', return_value=(True, None)):
-                with patch('backend.services.job_service.validate_smb_path', return_value=(True, None)):
-                    
-                    success, returned_id = self.service.create_job(data)
-                    
-                    self.assertTrue(success)
-                    self.assertEqual(returned_id, job_id)
+        with patch('backend.services.job_service.validate_job_name', return_value=(True, None)):
+            with patch('backend.services.job_service.validate_smb_path', return_value=(True, None)):
+                success, returned_id = self.service.create_job(data)
+                self.assertTrue(success)
+                self.assertEqual(returned_id, job_id)
 
     def test_cancel_job_running(self):
         """Test cancelling a running job"""

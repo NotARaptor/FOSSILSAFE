@@ -1,10 +1,57 @@
-from typing import Optional
+import hmac
+from typing import Optional, Tuple
 
 ARCHIVAL_POLICY_NONE = 'none'
 ARCHIVAL_POLICY_DELETE_SOURCE = 'delete_source'
 
 _NON_DESTRUCTIVE_ALIASES = {'', 'none', 'standard', 'keep_source'}
 _DESTRUCTIVE_ALIASES = {'delete_source', 'delete_source_after_verify'}
+
+SUPPORTED_CHECKSUM_LENGTHS = {
+    'md5': 32,
+    'sha1': 40,
+    'sha256': 64,
+    'sha512': 128,
+}
+_LENGTH_TO_ALGORITHM = {length: alg for alg, length in SUPPORTED_CHECKSUM_LENGTHS.items()}
+
+
+def parse_recorded_checksum(checksum: Optional[str]) -> Tuple[str, str]:
+    """
+    Validate and parse a persisted file checksum string into (algorithm, hex_digest).
+
+    Accepts either `alg:hex` or unprefixed hex digests whose length uniquely matches a
+    supported algorithm (md5=32, sha1=40, sha256=64, sha512=128). Raises ValueError on
+    missing, unsupported, truncated, or non-hex checksums so callers fail closed.
+    """
+    if not isinstance(checksum, str) or not checksum.strip():
+        raise ValueError("Missing recorded checksum")
+
+    raw = checksum.strip()
+    if ':' in raw:
+        alg_part, digest_part = raw.split(':', 1)
+        alg = alg_part.strip().lower()
+        digest = digest_part.strip().lower()
+        if alg not in SUPPORTED_CHECKSUM_LENGTHS:
+            raise ValueError(f"Unsupported checksum algorithm: {alg!r}")
+    else:
+        digest = raw.lower()
+        alg = _LENGTH_TO_ALGORITHM.get(len(digest))
+        if not alg:
+            raise ValueError(f"Unsupported or ambiguous checksum length: {len(digest)}")
+
+    expected_len = SUPPORTED_CHECKSUM_LENGTHS[alg]
+    if len(digest) != expected_len or not all(ch in '0123456789abcdef' for ch in digest):
+        raise ValueError(f"Invalid {alg} hex digest")
+
+    return alg, digest
+
+
+def verify_checksum_digest(actual_hex: Optional[str], expected_hex: str) -> bool:
+    """Constant-time comparison of normalized lowercase hex digests."""
+    if not isinstance(actual_hex, str) or not isinstance(expected_hex, str):
+        return False
+    return hmac.compare_digest(actual_hex.strip().lower(), expected_hex.strip().lower())
 
 
 def normalize_archival_policy(policy: Optional[str]) -> str:

@@ -43,8 +43,12 @@ class ApiDryRunTests(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         os.environ["FOSSILSAFE_SKIP_DEP_CHECK"] = "1"
         os.environ["FOSSILSAFE_AUTOSTART_SERVICES"] = "0"
-        os.environ["FOSSILSAFE_REQUIRE_API_KEY"] = "false"
+        os.environ["FOSSILSAFE_REQUIRE_API_KEY"] = "true"
         os.environ["FOSSILSAFE_DATA_DIR"] = self.tmpdir.name
+        config_path = os.path.join(self.tmpdir.name, "config.json")
+        with open(config_path, "w") as handle:
+            handle.write('{"api_key": "test-key"}')
+        os.environ["FOSSILSAFE_CONFIG_PATH"] = config_path
 
         from backend import lto_backend_main
         importlib.reload(lto_backend_main)
@@ -69,7 +73,7 @@ class ApiDryRunTests(unittest.TestCase):
             "password": "pass",
             "domain": "DOMAIN",
         })
-        response = self.client.post("/api/jobs/dryrun", json={"source_id": "source-1"})
+        response = self.client.post("/api/jobs/dryrun", json={"source_id": "source-1"}, headers={"X-API-Key": "test-key"})
         # Accept 200 (success) or 400/503 (service/db unavailable in test environment)
         if response.status_code in (400, 503):
             self.skipTest(f"Dry run endpoint unavailable in test environment: {response.status_code}")
@@ -93,7 +97,7 @@ class ApiDryRunTests(unittest.TestCase):
             "password": "bad",
             "domain": "",
         })
-        response = self.client.post("/api/jobs/dryrun", json={"source_id": "source-2"})
+        response = self.client.post("/api/jobs/dryrun", json={"source_id": "source-2"}, headers={"X-API-Key": "test-key"})
         # Accept 400 or 401 for auth failure
         self.assertIn(response.status_code, [400, 401, 503])
         data = response.get_json()

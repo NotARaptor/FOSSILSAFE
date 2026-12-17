@@ -6,7 +6,7 @@ from backend.tape.runner import CommandResult
 
 
 class TapeMoveTests(unittest.TestCase):
-    def test_drive_to_slot_unload_argument_order(self):
+    def test_drive_to_slot_unload_argument_order_default_slot_drive(self):
         controller = TapeLibraryController(
             device="/dev/nst0",
             changer="/dev/sg1",
@@ -32,13 +32,13 @@ class TapeMoveTests(unittest.TestCase):
             barcode=None,
         )
 
-        controller._run_mtx_command.assert_called_once_with(["unload", "0", "3"])
+        controller._run_mtx_command.assert_called_once_with(["unload", "3", "0"])
 
-    def test_drive_to_slot_unload_argument_order_slot_drive(self):
+    def test_drive_to_slot_unload_argument_order_drive_slot(self):
         controller = TapeLibraryController(
             device="/dev/nst0",
             changer="/dev/sg1",
-            config={"tape": {"mtx_unload_order": "slot_drive"}},
+            config={"tape": {"mtx_unload_order": "drive_slot"}},
             state={},
         )
         controller.drive_only_mode = False
@@ -60,7 +60,7 @@ class TapeMoveTests(unittest.TestCase):
             barcode=None,
         )
 
-        controller._run_mtx_command.assert_called_once_with(["unload", "3", "0"])
+        controller._run_mtx_command.assert_called_once_with(["unload", "0", "3"])
 
 
 if __name__ == "__main__":

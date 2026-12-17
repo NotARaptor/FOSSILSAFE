@@ -9,6 +9,9 @@ from backend.tape_controller import TapeLibraryController
 @pytest.fixture
 def mock_db():
     db = MagicMock(spec=Database)
+    db.get_tape.return_value = {'barcode': 'B001', 'worm_lock': False, 'status': 'available'}
+    db.is_tape_locked.return_value = False
+    db.create_job.return_value = 123
     db.get_tapes_by_utilization.return_value = [
         {'barcode': 'A001', 'capacity_bytes': 1000, 'used_bytes': 100, 'utilization': 10.0},
         {'barcode': 'A002', 'capacity_bytes': 1000, 'used_bytes': 200, 'utilization': 20.0}
@@ -54,12 +57,11 @@ def test_start_reclaim_job(mock_thread, service, mock_db):
     mock_thread.return_value.start.assert_called_once()
     
     # Verify DB job creation
-    conn = mock_db._get_conn.return_value
-    cursor = conn.cursor.return_value
-    cursor.execute.assert_called()
-    args = cursor.execute.call_args
-    assert 'INSERT INTO jobs' in args[0][0]
-    assert json.dumps(['B001', 'A001', 'A002']) in str(args[0][1])
+    mock_db.create_job.assert_called_once_with(
+        name="Reclaim -> B001",
+        job_type="reclaim",
+        tapes=["B001", "A001", "A002"],
+    )
 
 @patch('shutil.copy2')
 @patch('os.walk')

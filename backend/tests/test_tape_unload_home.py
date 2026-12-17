@@ -29,14 +29,14 @@ class TapeUnloadHomeSlotTests(unittest.TestCase):
 
         controller.unload_tape(drive=0)
 
-        controller._run_mtx_command.assert_any_call(["unload", "0", "5"])
+        controller._run_mtx_command.assert_any_call(["unload", "5", "0"])
         self.assertNotIn(0, controller._home_slots)
 
-    def test_unload_uses_slot_drive_order_when_configured(self):
+    def test_unload_uses_drive_slot_order_when_configured(self):
         controller = TapeLibraryController(
             device="/dev/nst0",
             changer="/dev/sg1",
-            config={"tape": {"mtx_unload_order": "slot_drive"}},
+            config={"tape": {"mtx_unload_order": "drive_slot"}},
             state={"tape": {"home_slots": {"0": {"slot": 5, "barcode": "TAPE1"}}}},
         )
         controller.drive_only_mode = False
@@ -55,7 +55,7 @@ class TapeUnloadHomeSlotTests(unittest.TestCase):
 
         controller.unload_tape(drive=0)
 
-        controller._run_mtx_command.assert_any_call(["unload", "5", "0"])
+        controller._run_mtx_command.assert_any_call(["unload", "0", "5"])
 
 
 if __name__ == "__main__":

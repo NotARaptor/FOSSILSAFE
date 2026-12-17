@@ -3,11 +3,13 @@
 SMB Client Module - Handles SMB/CIFS file operations
 """
 
+import hashlib
 import os
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 import tempfile
 import shutil
 import logging
@@ -35,7 +37,11 @@ class SMBClient:
     SMB/CIFS client for accessing network shares.
     Uses smbclient command-line tool for reliability.
     """
-    
+
+    # smbclient CLI runs stateless subprocesses (allinfo / get - / del) and cannot
+    # guarantee file identity and replacement protection between validation and deletion.
+    supports_atomic_verified_delete = False
+
     def __init__(self):
         self.mounted_shares = {}
 
@@ -51,6 +57,26 @@ class SMBClient:
             path = path.rstrip('/')
             
         return path
+
+    def _split_share_and_port(self, share_path: str, port: Optional[int] = None) -> Tuple[str, Optional[int]]:
+        """Normalize SMB share path and split optional inline `:port` into (//host/share, port)."""
+        normalized = self._normalize_path(share_path)
+        if not normalized:
+            return normalized, port
+        match = re.match(r'^//([^/:]+):(\d+)(/.*)$', normalized)
+        if match:
+            host, inline_port, share_suffix = match.groups()
+            resolved_port = port if port is not None else int(inline_port)
+            return f"//{host}{share_suffix}", resolved_port
+        return normalized, port
+
+    @staticmethod
+    def _smbclient_utc_env() -> Dict[str, str]:
+        """Environment dict forcing deterministic UTC/C timestamp output from smbclient."""
+        env = os.environ.copy()
+        env['TZ'] = 'UTC'
+        env['LC_ALL'] = 'C'
+        return env
 
     def _escape_smb_path(self, path: str) -> str:
         """Escape a path for use in smbclient -c commands."""
@@ -495,81 +521,287 @@ class SMBClient:
                 self._cleanup_credentials_file(creds_file)
     
     def delete_file(self, share_path: str, username: str, password: str,
-                   remote_path: str, domain: str = None) -> bool:
+                   remote_path: str, domain: str = None, port: Optional[int] = None,
+                   treat_missing_as_success: bool = True) -> bool:
         """
         Delete a file from the SMB share.
         
         Args:
-            share_path: UNC path like //server/share
+            share_path: UNC path like //server/share (optionally //server:port/share)
             username: SMB username
             password: SMB password
             remote_path: Path to file on share
             domain: Optional domain
+            port: Optional SMB port override
+            treat_missing_as_success: If False, NT_STATUS_NO_SUCH_FILE fails closed.
             
         Returns:
-            True if deletion successful or file doesn't exist
+            True if deletion succeeded
         """
-        share_path = self._normalize_path(share_path)
+        share_path, resolved_port = self._split_share_and_port(share_path, port)
+        creds_file = None
         try:
-            creds_file = self._write_credentials_file(username, password, domain)
-            # Use del command
             escaped_path = self._escape_smb_path(remote_path)
-            cmd = ['smbclient', share_path, '-A', creds_file, '-c', f'del {escaped_path}']
+            cmd = ['smbclient', share_path]
+            if resolved_port is not None:
+                cmd.extend(['-p', str(resolved_port)])
+            if username or password:
+                creds_file = self._write_credentials_file(username, password, domain)
+                cmd.extend(['-A', creds_file])
+            else:
+                cmd.append('-N')
+            cmd.extend(['-c', f'del {escaped_path}'])
             
             result = subprocess.run(
                 cmd,
                 capture_output=True,
                 timeout=30,
-                text=True
+                text=True,
+                env=self._smbclient_utc_env(),
             )
             
-            # success if 0, or if file not found (already gone)
-            success = result.returncode == 0
-            if not success:
-               # specific check for 'NT_STATUS_NO_SUCH_FILE' or similar if needed
-               # but smbclient might return non-zero.
-               if "NT_STATUS_NO_SUCH_FILE" in result.stdout or "NT_STATUS_OBJECT_NAME_NOT_FOUND" in result.stdout:
-                   return True
+            combined = "\n".join(filter(None, [result.stdout, result.stderr]))
+            if result.returncode == 0:
+                if "NT_STATUS_" in combined:
+                    if ("NT_STATUS_NO_SUCH_FILE" in combined or "NT_STATUS_OBJECT_NAME_NOT_FOUND" in combined):
+                        return bool(treat_missing_as_success)
+                    return False
+                return True
+
+            if "NT_STATUS_NO_SUCH_FILE" in combined or "NT_STATUS_OBJECT_NAME_NOT_FOUND" in combined:
+                return bool(treat_missing_as_success)
             
-            return success
+            return False
             
         except Exception as e:
             print(f"SMB delete failed: {e}")
             return False
         finally:
-            if 'creds_file' in locals():
+            if creds_file:
                 self._cleanup_credentials_file(creds_file)
 
+    @staticmethod
+    def _parse_smb_timestamp(raw: str) -> Optional[float]:
+        """Parse an SMB allinfo timestamp string into a UTC POSIX epoch float, or None."""
+        text = (raw or "").strip()
+        if not text:
+            return None
+        for fmt in (
+            "%a %b %d %I:%M:%S %p %Y %Z",
+            "%a %b %d %I:%M:%S %p %Y %z",
+            "%a %b %d %H:%M:%S %Y %Z",
+            "%a %b %d %H:%M:%S %Y %z",
+            "%Y-%m-%d %H:%M:%S %Z",
+            "%Y-%m-%d %H:%M:%S %z",
+            "%Y-%m-%dT%H:%M:%SZ",
+        ):
+            try:
+                dt = datetime.strptime(text, fmt)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                continue
+        for fmt in ("%a %b %d %I:%M:%S %p %Y", "%a %b %d %H:%M:%S %Y", "%Y-%m-%d %H:%M:%S"):
+            try:
+                return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                continue
+        return None
+
     def stat_file(self, share_path: str, username: str, password: str,
-                  remote_path: str, domain: str = None):
-        """Return {'size': int, 'mtime': float | None} for a remote SMB file, or None if missing/unavailable."""
-        share_path = self._normalize_path(share_path)
+                  remote_path: str, domain: str = None, port: Optional[int] = None) -> Optional[Dict]:
+        """
+        Retrieve authoritative remote SMB file metadata via `smbclient ... -c "allinfo <path>"`.
+
+        Returns:
+          - {'missing': True} if the server reports NT_STATUS_NO_SUCH_FILE / OBJECT_NAME_NOT_FOUND
+          - dict with size, mtime, create_time_raw, write_time_raw, change_time_raw,
+            file_id, is_dir, is_reparse
+          - None on connection failure, timeout, permission error, or unparseable output
+        """
+        share_path, resolved_port = self._split_share_and_port(share_path, port)
         if not remote_path:
             return None
+        creds_file = None
         try:
-            creds_file = self._write_credentials_file(username, password, domain)
             escaped_path = self._escape_smb_path(remote_path)
-            cmd = ['smbclient', share_path, '-A', creds_file, '-c', f'ls {escaped_path}']
-            result = subprocess.run(cmd, capture_output=True, timeout=20, text=True)
+            cmd = ['smbclient', share_path]
+            if resolved_port is not None:
+                cmd.extend(['-p', str(resolved_port)])
+            if username or password:
+                creds_file = self._write_credentials_file(username, password, domain)
+                cmd.extend(['-A', creds_file])
+            else:
+                cmd.append('-N')
+            cmd.extend(['-c', f'allinfo {escaped_path}'])
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=20,
+                text=True,
+                env=self._smbclient_utc_env(),
+            )
+            combined = "\n".join(filter(None, [result.stdout, result.stderr]))
             if result.returncode != 0:
-                if "NT_STATUS_NO_SUCH_FILE" in result.stdout or "NT_STATUS_OBJECT_NAME_NOT_FOUND" in result.stdout:
+                if "NT_STATUS_NO_SUCH_FILE" in combined or "NT_STATUS_OBJECT_NAME_NOT_FOUND" in combined:
                     return {'missing': True}
                 return None
-            target_name = os.path.basename(remote_path)
+
+            if "NT_STATUS_NO_SUCH_FILE" in combined or "NT_STATUS_OBJECT_NAME_NOT_FOUND" in combined:
+                return {'missing': True}
+
+            size = None
+            create_time_raw = None
+            write_time_raw = None
+            change_time_raw = None
+            file_id = None
+            is_dir = False
+            is_reparse = False
+
             for line in result.stdout.splitlines():
                 stripped = line.strip()
-                if not stripped or stripped.startswith('blocks of size'):
+                if not stripped:
                     continue
-                if stripped.startswith(target_name + ' '):
-                    parts = stripped[len(target_name):].split()
-                    for tok in parts:
-                        if tok.isdigit():
-                            return {'size': int(tok), 'mtime': None}
-            return None
+                lower = stripped.lower()
+                if lower.startswith("create_time:"):
+                    create_time_raw = stripped.split(":", 1)[1].strip() or None
+                elif lower.startswith("write_time:"):
+                    write_time_raw = stripped.split(":", 1)[1].strip() or None
+                elif lower.startswith("change_time:"):
+                    change_time_raw = stripped.split(":", 1)[1].strip() or None
+                elif lower.startswith("file_id:"):
+                    file_id = stripped.split(":", 1)[1].strip() or None
+                elif lower.startswith("attributes:"):
+                    attr_val = stripped.split(":", 1)[1].strip()
+                    attr_letters = attr_val.split("(")[0].strip().upper()
+                    is_dir = "D" in attr_letters
+                    is_reparse = ("R" in attr_letters) or ("REPARSE" in attr_val.upper())
+                elif lower.startswith("stream:") and "::$data" in lower:
+                    m = re.search(r",\s*(\d+)\s+bytes\b", stripped, flags=re.IGNORECASE)
+                    if m:
+                        size = int(m.group(1))
+
+            if size is None and not (is_dir or is_reparse):
+                return None
+
+            mtime = self._parse_smb_timestamp(write_time_raw or "")
+            return {
+                'size': size,
+                'mtime': mtime,
+                'create_time_raw': create_time_raw,
+                'write_time_raw': write_time_raw,
+                'change_time_raw': change_time_raw,
+                'file_id': file_id,
+                'is_dir': is_dir,
+                'is_reparse': is_reparse,
+            }
         except Exception:
             return None
         finally:
-            if 'creds_file' in locals():
+            if creds_file:
+                self._cleanup_credentials_file(creds_file)
+
+    def stream_checksum(
+        self,
+        share_path: str,
+        username: str,
+        password: str,
+        remote_path: str,
+        domain: str = None,
+        algorithm: str = 'sha256',
+        chunk_size: int = 1048576,
+        cancel_check=None,
+        expected_size: Optional[int] = None,
+        port: Optional[int] = None,
+    ) -> Dict:
+        """Stream a remote SMB file via stdout pipe in bounded chunks and compute its checksum."""
+        share_path, resolved_port = self._split_share_and_port(share_path, port)
+        if not remote_path:
+            return {'ok': False, 'error': 'Empty remote_path', 'bytes_read': 0}
+
+        try:
+            hasher = hashlib.new(algorithm)
+        except Exception as exc:
+            return {'ok': False, 'error': f'Unsupported hash algorithm: {exc}', 'bytes_read': 0}
+
+        creds_file = None
+        proc = None
+        bytes_read = 0
+        try:
+            escaped_path = self._escape_smb_path(remote_path)
+            cmd = ['smbclient', share_path]
+            if resolved_port is not None:
+                cmd.extend(['-p', str(resolved_port)])
+            if username or password:
+                creds_file = self._write_credentials_file(username, password, domain)
+                cmd.extend(['-A', creds_file])
+            else:
+                cmd.append('-N')
+            cmd.extend(['-c', f'get {escaped_path} -'])
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self._smbclient_utc_env())
+
+            while True:
+                if cancel_check and cancel_check():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        proc.kill()
+                    return {'ok': False, 'cancelled': True, 'error': 'Cancelled during SMB checksum stream', 'bytes_read': bytes_read}
+
+                chunk = None
+                chunk = proc.stdout.read(chunk_size) if proc.stdout else b''
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                bytes_read += len(chunk)
+
+            if cancel_check and cancel_check():
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                return {'ok': False, 'cancelled': True, 'error': 'Cancelled during SMB checksum stream', 'bytes_read': bytes_read}
+
+            rc = proc.wait(timeout=30)
+            stderr_text = ""
+            if proc.stderr:
+                raw_err = proc.stderr.read() or b""
+                stderr_text = raw_err.decode('utf-8', errors='replace').strip() if isinstance(raw_err, (bytes, bytearray)) else str(raw_err).strip()
+
+            if rc != 0 or "NT_STATUS_" in stderr_text:
+                return {'ok': False, 'error': stderr_text or f'smbclient exited with code {rc}', 'bytes_read': bytes_read}
+
+            if expected_size is not None and int(bytes_read) != int(expected_size):
+                return {
+                    'ok': False,
+                    'error': f'Incomplete SMB stream read: got {bytes_read} bytes, expected {expected_size}',
+                    'bytes_read': bytes_read,
+                }
+
+            return {
+                'ok': True,
+                'checksum': hasher.hexdigest(),
+                'bytes_read': bytes_read,
+                'algorithm': algorithm,
+            }
+        except Exception as exc:
+            if proc and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            return {'ok': False, 'error': str(exc), 'bytes_read': bytes_read}
+        finally:
+            for stream in (getattr(proc, 'stdout', None), getattr(proc, 'stderr', None)):
+                if stream:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            if creds_file:
                 self._cleanup_credentials_file(creds_file)
 
     def delete_empty_dirs(self, share_path: str, username: str, password: str,

@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 # Backend Imports
 from backend.backup_engine import BackupEngine
 from backend.streaming_pipeline import StreamingBackupPipeline
-from backend.async_file_walker import AsyncFileWalker
+from backend.utils.async_file_walker import AsyncFileWalker
 
 class TestBackupEngineLogic:
     """Core logic for BackupEngine queue management and job planning"""

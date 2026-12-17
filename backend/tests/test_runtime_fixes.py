@@ -71,6 +71,9 @@ class FakeInventoryController:
     def scan_barcodes(self):
         return [{"barcode": "TAPE001", "slot": 2, "status": "available"}]
 
+    def scan_library(self, mode="fast"):
+        return self.scan_barcodes()
+
 
 @unittest.skipIf(not FLASK_AVAILABLE, "Flask not installed")
 class ApiRuntimeFixesTests(unittest.TestCase):
@@ -78,8 +81,12 @@ class ApiRuntimeFixesTests(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         os.environ["FOSSILSAFE_SKIP_DEP_CHECK"] = "1"
         os.environ["FOSSILSAFE_AUTOSTART_SERVICES"] = "0"
-        os.environ["FOSSILSAFE_REQUIRE_API_KEY"] = "false"
+        os.environ["FOSSILSAFE_REQUIRE_API_KEY"] = "true"
         os.environ["FOSSILSAFE_DATA_DIR"] = self.tmpdir.name
+        config_path = os.path.join(self.tmpdir.name, "config.json")
+        with open(config_path, "w") as handle:
+            handle.write('{"api_key": "test-key"}')
+        os.environ["FOSSILSAFE_CONFIG_PATH"] = config_path
 
         from backend import lto_backend_main
         importlib.reload(lto_backend_main)
@@ -102,7 +109,7 @@ class ApiRuntimeFixesTests(unittest.TestCase):
         self.assertEqual(controller.command_runner.timeouts["mt_erase"], 7200)
 
     def test_dry_run_no_sources_returns_error(self):
-        response = self.client.post("/api/jobs/dryrun", json={"smb_path": "//server/share"})
+        response = self.client.post("/api/jobs/dryrun", json={"smb_path": "//server/share"}, headers={"X-API-Key": "test-key"})
         # Accept 400 or 503 depending on hardware/db availability
         self.assertIn(response.status_code, [400, 503])
         data = response.get_json()
@@ -111,7 +118,7 @@ class ApiRuntimeFixesTests(unittest.TestCase):
         self.assertIn(data["error"]["code"], ["NO_SOURCES", "bad_request", "INTERNAL_ERROR", "service_unavailable"])
 
     def test_unload_endpoints_return_json(self):
-        response = self.client.post("/api/library/unload", json={})
+        response = self.client.post("/api/library/unload", json={}, headers={"X-API-Key": "test-key"})
         self.assertTrue(response.is_json)
         data = response.get_json()
         # Accept either success or graceful failure (hardware may not be available)
@@ -124,7 +131,7 @@ class ApiRuntimeFixesTests(unittest.TestCase):
                 break
             time.sleep(0.05)
 
-        response = self.client.post("/api/library/force-unload", json={})
+        response = self.client.post("/api/library/force-unload", json={}, headers={"X-API-Key": "test-key"})
         self.assertTrue(response.is_json)
         data = response.get_json()
         # Accept either success or graceful failure
@@ -138,7 +145,7 @@ class ApiRuntimeFixesTests(unittest.TestCase):
             backup_engine=None,
         )
         autopilot._check_library_inventory()
-        autopilot._last_inventory_scan_at = time.time() - 20
+        autopilot._last_inventory_scan_at = time.time() - 61
         autopilot._check_library_inventory()
         mismatch_alerts = [
             alert
@@ -150,7 +157,7 @@ class ApiRuntimeFixesTests(unittest.TestCase):
     def test_jobs_endpoint_returns_503_when_db_unavailable(self):
         self.lto_backend_main.db = None
         self.lto_backend_main.db_unavailable_reason = "Database init failed"
-        response = self.client.get("/api/jobs")
+        response = self.client.get("/api/jobs", headers={"X-API-Key": "test-key"})
         self.assertEqual(response.status_code, 503)
         data = response.get_json()
         self.assertFalse(data["success"])
@@ -158,9 +165,10 @@ class ApiRuntimeFixesTests(unittest.TestCase):
         self.assertIn(data["error"]["code"], ["db_unavailable", "INTERNAL_ERROR", "service_unavailable"])
 
     def test_sources_endpoint_returns_503_when_unavailable(self):
+        self.app.source_manager = None
         self.lto_backend_main.source_manager = None
         self.lto_backend_main.source_manager_unavailable_reason = "Source init failed"
-        response = self.client.get("/api/sources")
+        response = self.client.get("/api/sources", headers={"X-API-Key": "test-key"})
         self.assertEqual(response.status_code, 503)
         data = response.get_json()
         self.assertFalse(data["success"])
@@ -181,6 +189,7 @@ class ApiRuntimeFixesTests(unittest.TestCase):
                 "username": "user",
                 "password": "bad",
             },
+            headers={"X-API-Key": "test-key"},
         )
         # Accept 400 or 401 for auth failure
         self.assertIn(response.status_code, [400, 401])
@@ -195,7 +204,7 @@ class ApiRuntimeFixesTests(unittest.TestCase):
 
         self.app.add_url_rule("/api/test-boom", "test_boom", boom)
         with mock.patch.object(self.app.logger, "exception") as mocked:
-            response = self.client.get("/api/test-boom")
+            response = self.client.get("/api/test-boom", headers={"X-API-Key": "test-key"})
             self.assertEqual(response.status_code, 500)
             mocked.assert_called()
             self.assertIn("request_id=", mocked.call_args[0][0])

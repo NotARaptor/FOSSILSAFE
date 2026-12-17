@@ -37,17 +37,20 @@ class ApiKeyAuthTests(unittest.TestCase):
     def tearDown(self):
         self.tmpdir.cleanup()
 
-    def test_status_requires_api_key(self):
+    def test_status_requires_api_key_header_and_rejects_query_key(self):
         response = self.client.get("/api/system/info")
         self.assertEqual(response.status_code, 401)
 
         response = self.client.get("/api/system/info?api_key=test-key")
+        self.assertEqual(response.status_code, 401)
+
+        response = self.client.get("/api/system/info", headers={"X-API-Key": "test-key"})
         self.assertEqual(response.status_code, 200)
 
         response = self.client.get("/api/system/info", headers={"X-API-Key": "bad-key"})
         self.assertEqual(response.status_code, 403)
 
-    def test_diagnostics_download_with_query_key(self):
+    def test_diagnostics_download_with_header_key_and_rejects_query_key(self):
         json_path = os.path.join(self.tmpdir.name, "diag.json")
         text_path = os.path.join(self.tmpdir.name, "diag.txt")
         with open(json_path, "w") as handle:
@@ -63,7 +66,13 @@ class ApiKeyAuthTests(unittest.TestCase):
             report_text_path=text_path,
         )
 
-        response = self.client.get(f"/api/diagnostics/reports/{report_id}/download?kind=json&api_key=test-key")
+        rejected = self.client.get(f"/api/diagnostics/reports/{report_id}/download?kind=json&api_key=test-key")
+        self.assertEqual(rejected.status_code, 401)
+
+        response = self.client.get(
+            f"/api/diagnostics/reports/{report_id}/download?kind=json",
+            headers={"X-API-Key": "test-key"},
+        )
         self.assertEqual(response.status_code, 200)
 
 

@@ -1792,7 +1792,7 @@ def handle_exception(e):
 def handle_unhandled_exception(e):
     """Global exception handler for unhandled errors."""
     # Log the full exception elsewhere, but return a clean JSON to client
-    app.logger.exception("Unhandled exception: %s", e)
+    app.logger.exception("Unhandled exception (request_id=%s): %s", getattr(g, "request_id", None), e)
     return error_response(
         message=str(e),
         code="internal_server_error",

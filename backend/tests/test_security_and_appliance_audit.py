@@ -476,7 +476,7 @@ def test_backup_engine_write_to_tape_sequential_verify_and_archival(tmp_path):
         )
         assert len(bad_failures) == 1
 
-        # Archival policy deletes strictly files written in this job, never manifest skipped files
+        # Non-atomic SMB client refuses automatic deletion and retains source safely
         src_mgr = MagicMock()
         src_mgr.get_source.return_value = {"source_type": "smb", "source_path": "//srv/share", "username": "u", "password": "p"}
         eng.source_manager = src_mgr
@@ -486,9 +486,23 @@ def test_backup_engine_write_to_tape_sequential_verify_and_archival(tmp_path):
         arch_jid = db.create_job("arch", source_id="s1", source_path="//srv/share", tapes=["T1"], job_type="archive", verify=True)
         db.execute("UPDATE jobs SET archival_policy='delete_source', status='completed', verify=1, source_id='s1' WHERE id=?", (arch_jid,))
         db.execute("INSERT INTO backup_snapshots (backup_set_id, job_id, manifest_path, total_files, total_bytes, tape_map) VALUES ('bs1', ?, ?, 1, 10, '{}')", (arch_jid, str(snap_path)))
-        db.add_archived_file(job_id=arch_jid, tape_barcode="T1", file_path="//srv/share/written_now.txt", file_path_on_tape="written_now.txt", file_size=5, checksum="abc")
+        written_sha = hashlib.sha256(b"hello").hexdigest()
+        db.add_archived_file(job_id=arch_jid, tape_barcode="T1", file_path="//srv/share/written_now.txt", file_path_on_tape="written_now.txt", file_size=5, checksum=written_sha, file_mtime=1700000000.0)
         db.commit()
+        smb_res = eng.execute_archival_policy(arch_jid)
+        smb_cli.delete_file.assert_not_called()
+        assert smb_res["deleted"] == 0
+        assert smb_res["retained"] == 1
+        assert db.get_job(arch_jid)["status"] == "warning"
+
+        # Atomic-capable simulated SMB backend deletes strictly written_now.txt
+        smb_cli.supports_atomic_verified_delete = True
+        smb_meta = {"size": 5, "mtime": 1700000000.0, "write_time_raw": "t0", "change_time_raw": "t0", "file_id": "fid1", "is_dir": False, "is_reparse": False}
+        smb_cli.stat_file.return_value = smb_meta
+        smb_cli.stream_checksum.return_value = {"ok": True, "checksum": written_sha, "bytes_read": 5, "algorithm": "sha256"}
         smb_cli.delete_file.return_value = True
+        db.execute("UPDATE jobs SET status='completed' WHERE id=?", (arch_jid,))
+        db.commit()
         eng.execute_archival_policy(arch_jid)
         smb_cli.delete_file.assert_called_once_with("//srv/share", "u", "p", "written_now.txt", "")
     finally:

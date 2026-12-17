@@ -53,8 +53,12 @@ class LibraryDiagTests(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         os.environ["FOSSILSAFE_SKIP_DEP_CHECK"] = "1"
         os.environ["FOSSILSAFE_AUTOSTART_SERVICES"] = "0"
-        os.environ["FOSSILSAFE_REQUIRE_API_KEY"] = "false"
+        os.environ["FOSSILSAFE_REQUIRE_API_KEY"] = "true"
         os.environ["FOSSILSAFE_DATA_DIR"] = self.tmpdir.name
+        config_path = os.path.join(self.tmpdir.name, "config.json")
+        with open(config_path, "w") as handle:
+            handle.write('{"api_key": "test-key"}')
+        os.environ["FOSSILSAFE_CONFIG_PATH"] = config_path
 
         from backend import lto_backend_main
         importlib.reload(lto_backend_main)
@@ -71,7 +75,7 @@ class LibraryDiagTests(unittest.TestCase):
         self.tmpdir.cleanup()
 
     def test_library_diag_endpoint(self):
-        response = self.client.get("/api/diag/library")
+        response = self.client.get("/api/diag/library", headers={"X-API-Key": "test-key"})
         # Accept 200 (success), 404 (endpoint not yet implemented), or 503 (hardware unavailable)
         if response.status_code == 404:
             self.skipTest("Endpoint /api/diag/library not implemented")

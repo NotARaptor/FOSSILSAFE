@@ -6,7 +6,9 @@ for handling large numbers of files and large individual files.
 """
 
 import os
+import inspect
 import signal
+import stat as stat_mod
 import threading
 from collections import defaultdict
 import hashlib
@@ -30,6 +32,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 import logging
 import random
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 from backend.services.hook_service import hook_service
 from backend.drive_reservations import drive_reservations
 
@@ -183,7 +189,11 @@ class BackupEngine:
     Main backup engine with comprehensive sanity checks.
     Handles backup and restore operations to/from LTO tape.
     """
-    
+
+    # POSIX directory handles and advisory flock() cannot guarantee atomic verified
+    # deletion against concurrent replacement between validation and unlink().
+    supports_atomic_local_verified_delete = False
+
     def __init__(self, db, tape_controller, smb_client=None, socketio=None, source_manager=None, library_manager=None, webhook_service=None, spanning_manager=None, duplication_engine=None):
         """Initialize backup engine."""
         self.db = db
@@ -665,22 +675,470 @@ class BackupEngine:
     # Archival Policy (Intelligent Archival)
     # =========================================================================
 
-    def execute_archival_policy(self, job_id: int) -> None:
+    def _is_job_cancelled(self, job_id: int) -> bool:
+        cancel_flag = self.cancel_flags.get(job_id)
+        return bool(cancel_flag and cancel_flag.is_set())
+
+    def _resolve_archive_rel_path(self, file_entry: dict, source_path: str, local: bool = False) -> Optional[str]:
+        rel_path = file_entry.get('file_path_on_tape')
+        if not rel_path and file_entry.get('file_path'):
+            fp = file_entry['file_path']
+            if source_path and fp.startswith(source_path):
+                rel_path = os.path.relpath(fp, source_path)
+            else:
+                rel_path = os.path.basename(fp) if local else fp
+        if not rel_path or rel_path in ('.', '..'):
+            return None
+        norm = os.path.normpath(rel_path).replace('\\', '/')
+        if norm.startswith('/') or norm == '..' or norm.startswith('../'):
+            return None
+        return rel_path
+
+    def _validate_local_no_symlink_components(self, abs_root: str, rel_path: str) -> Optional[str]:
         """
-        Execute archival source deletion strictly after verified archival completion.
+        Walk every path component from abs_root to rel_path using lstat().
+        Returns normalized absolute target path if safe, or None if any component
+        is a symlink or escapes abs_root.
+        """
+        parts = [p for p in Path(rel_path).parts if p not in ('', '.')]
+        if not parts or any(p == '..' for p in parts):
+            return None
+        if os.path.islink(abs_root):
+            return None
+
+        cur = abs_root
+        for part in parts:
+            cur = os.path.join(cur, part)
+            try:
+                lst = os.lstat(cur)
+            except OSError:
+                return None
+            if stat_mod.S_ISLNK(lst.st_mode):
+                return None
+
+        real_target = os.path.realpath(cur)
+        try:
+            if os.path.commonpath([abs_root, real_target]) != abs_root or real_target == abs_root:
+                return None
+        except ValueError:
+            return None
+        return cur
+
+    def _validate_and_delete_local_archive_file(self, job_id: int, abs_root: str, file_entry: dict) -> str:
+        """
+        Fail-closed validation and deletion for a single local archive source file.
+        Returns one of: 'deleted', 'retained_unverified', 'retained_modified', 'failed', 'cancelled'.
+        """
+        from backend.archival_policy import parse_recorded_checksum, verify_checksum_digest
+
+        rel_path = self._resolve_archive_rel_path(file_entry, abs_root, local=True)
+        if not rel_path:
+            self.db.add_job_log(job_id, 'error', f"Refused deletion for invalid relative path: {file_entry.get('file_path_on_tape') or file_entry.get('file_path')}")
+            return 'failed'
+
+        if self._is_job_cancelled(job_id):
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: job cancelled before archival validation")
+            return 'cancelled'
+
+        if getattr(self, 'supports_atomic_local_verified_delete', False) is not True:
+            self.db.add_job_log(
+                job_id,
+                'warning',
+                f"Retained {rel_path}: automatic local source deletion is disabled because POSIX directory handles and advisory locks cannot guarantee atomic verified deletion against replacement",
+            )
+            return 'retained_unverified'
+
+        try:
+            alg, expected_hex = parse_recorded_checksum(file_entry.get('checksum'))
+        except ValueError as err:
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: {err}")
+            return 'retained_unverified'
+
+        rec_size = file_entry.get('file_size')
+        if rec_size is None:
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: missing recorded file_size")
+            return 'retained_unverified'
+
+        target_path = self._validate_local_no_symlink_components(abs_root, rel_path)
+        if not target_path:
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: missing, symlink component, or path escapes source root")
+            return 'failed'
+
+        if fcntl is None or not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_DIRECTORY'):
+            self.db.add_job_log(
+                job_id,
+                'warning',
+                f"Retained {rel_path}: platform lacks atomic directory/flock safeguards required for safe archival deletion",
+            )
+            return 'retained_unverified'
+
+        fd = None
+        dir_fd = None
+        try:
+            open_flags = os.O_RDONLY | os.O_NOFOLLOW
+            fd = os.open(target_path, open_flags)
+            st_open = os.fstat(fd)
+            if not stat_mod.S_ISREG(st_open.st_mode):
+                self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: target is not a regular file")
+                return 'failed'
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: file locked by another writer")
+                return 'retained_modified'
+            except OSError as lock_err:
+                self.db.add_job_log(
+                    job_id,
+                    'warning',
+                    f"Retained {rel_path}: shared lock unavailable for safe archival deletion ({lock_err})",
+                )
+                return 'retained_unverified'
+
+            if st_open.st_size != int(rec_size):
+                self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: size changed ({st_open.st_size} != {rec_size})")
+                return 'retained_modified'
+
+            rec_mtime = file_entry.get('file_mtime')
+            if rec_mtime is not None and abs(float(st_open.st_mtime) - float(rec_mtime)) > 0.01:
+                self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: mtime changed since backup ({st_open.st_mtime:.3f} != {float(rec_mtime):.3f})")
+                return 'retained_modified'
+
+            hasher = hashlib.new(alg)
+            bytes_read = 0
+            stream_chunk_size = min(HASH_CHUNK_SIZE, 1024 * 1024)
+            while True:
+                if self._is_job_cancelled(job_id):
+                    self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: cancelled during checksum revalidation")
+                    return 'cancelled'
+                chunk = None
+                chunk = os.read(fd, stream_chunk_size)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                bytes_read += len(chunk)
+
+            if self._is_job_cancelled(job_id):
+                self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: cancelled after checksum revalidation")
+                return 'cancelled'
+
+            if bytes_read != st_open.st_size:
+                self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: incomplete source read ({bytes_read} != {st_open.st_size})")
+                return 'retained_modified'
+
+            if not verify_checksum_digest(hasher.hexdigest(), expected_hex):
+                self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: {alg} checksum mismatch against archived file")
+                return 'retained_modified'
+
+            st_after_fd = os.fstat(fd)
+            st_after_path = os.lstat(target_path)
+            open_id = (st_open.st_dev, st_open.st_ino, st_open.st_size, st_open.st_mtime_ns, st_open.st_ctime_ns)
+            fd_id = (st_after_fd.st_dev, st_after_fd.st_ino, st_after_fd.st_size, st_after_fd.st_mtime_ns, st_after_fd.st_ctime_ns)
+            path_id = (st_after_path.st_dev, st_after_path.st_ino, st_after_path.st_size, st_after_path.st_mtime_ns, st_after_path.st_ctime_ns)
+
+            if stat_mod.S_ISLNK(st_after_path.st_mode) or open_id != fd_id or open_id != path_id:
+                self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: file modified or replaced during validation")
+                return 'retained_modified'
+
+            parent_dir = os.path.dirname(target_path)
+            leaf_name = os.path.basename(target_path)
+            dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+            dir_fd = os.open(parent_dir, dir_flags)
+            st_dir_leaf = os.lstat(leaf_name, dir_fd=dir_fd)
+            dir_leaf_id = (st_dir_leaf.st_dev, st_dir_leaf.st_ino, st_dir_leaf.st_size, st_dir_leaf.st_mtime_ns, st_dir_leaf.st_ctime_ns)
+            if stat_mod.S_ISLNK(st_dir_leaf.st_mode) or dir_leaf_id != open_id:
+                self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: target changed prior to unlink")
+                return 'retained_modified'
+
+            if self._is_job_cancelled(job_id):
+                self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: cancelled before unlink")
+                return 'cancelled'
+
+            os.unlink(leaf_name, dir_fd=dir_fd)
+            self.db.add_job_log(job_id, 'info', f"Verified and deleted archived source file: {rel_path}")
+            return 'deleted'
+        except OSError as exc:
+            self.db.add_job_log(job_id, 'error', f"Failed validating/deleting local source file {rel_path}: {exc}")
+            return 'failed'
+        finally:
+            if dir_fd is not None:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
+            if fd is not None:
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _has_reliable_smb_identity(stat_dict: Optional[dict]) -> Tuple[bool, str]:
+        """Verify an SMB stat record contains non-empty change-detection and file-identity metadata."""
+        if not isinstance(stat_dict, dict):
+            return False, "stat metadata unavailable"
+
+        missing = []
+        size = stat_dict.get('size')
+        if size is None or isinstance(size, bool) or not isinstance(size, int):
+            missing.append("size")
+
+        mtime = stat_dict.get('mtime')
+        if mtime is None or isinstance(mtime, bool) or not isinstance(mtime, (int, float)):
+            missing.append("mtime")
+
+        write_raw = stat_dict.get('write_time_raw')
+        if not isinstance(write_raw, str) or not write_raw.strip():
+            missing.append("write_time_raw")
+
+        change_raw = stat_dict.get('change_time_raw')
+        if not isinstance(change_raw, str) or not change_raw.strip():
+            missing.append("change_time_raw")
+
+        raw_fid = stat_dict.get('file_id')
+        if not isinstance(raw_fid, str) or raw_fid.strip() in ('', '0', '0x0'):
+            missing.append("file_id")
+
+        if missing:
+            return False, ", ".join(missing)
+        return True, ""
+
+    @staticmethod
+    def _smb_file_identity_matches(pre_stat: dict, post_stat: dict) -> Tuple[bool, str]:
+        """Compare two reliable SMB stat snapshots without ever treating missing fields as equal."""
+        if pre_stat.get('size') != post_stat.get('size'):
+            return False, f"size {pre_stat.get('size')} != {post_stat.get('size')}"
+        if pre_stat.get('mtime') != post_stat.get('mtime'):
+            return False, f"mtime {pre_stat.get('mtime')} != {post_stat.get('mtime')}"
+
+        if str(pre_stat.get('write_time_raw') or '').strip() != str(post_stat.get('write_time_raw') or '').strip():
+            return False, "write_time_raw changed"
+        if str(pre_stat.get('change_time_raw') or '').strip() != str(post_stat.get('change_time_raw') or '').strip():
+            return False, "change_time_raw changed"
+
+        pre_fid = pre_stat.get('file_id')
+        post_fid = post_stat.get('file_id')
+        pre_fid_norm = pre_fid.strip() if isinstance(pre_fid, str) and pre_fid.strip() not in ('', '0', '0x0') else None
+        post_fid_norm = post_fid.strip() if isinstance(post_fid, str) and post_fid.strip() not in ('', '0', '0x0') else None
+        if pre_fid_norm is not None or post_fid_norm is not None:
+            if pre_fid_norm is None or post_fid_norm is None or pre_fid_norm != post_fid_norm:
+                return False, f"file_id {pre_fid_norm!r} != {post_fid_norm!r}"
+
+        pre_ct = pre_stat.get('create_time_raw')
+        post_ct = post_stat.get('create_time_raw')
+        pre_ct_norm = pre_ct.strip() if isinstance(pre_ct, str) and pre_ct.strip() else None
+        post_ct_norm = post_ct.strip() if isinstance(post_ct, str) and post_ct.strip() else None
+        if pre_ct_norm is not None or post_ct_norm is not None:
+            if pre_ct_norm is None or post_ct_norm is None or pre_ct_norm != post_ct_norm:
+                return False, "create_time_raw changed"
+
+        return True, ""
+
+    def _validate_and_delete_smb_archive_file(self, job_id: int, source_path: str, credentials: dict, file_entry: dict) -> str:
+        """
+        Fail-closed metadata + streaming content checksum validation and deletion for SMB source files.
+        Returns one of: 'deleted', 'retained_unverified', 'retained_modified', 'failed', 'cancelled'.
+        """
+        from backend.archival_policy import parse_recorded_checksum, verify_checksum_digest
+
+        rel_path = self._resolve_archive_rel_path(file_entry, source_path, local=False)
+        if not rel_path:
+            self.db.add_job_log(job_id, 'error', f"Refused SMB deletion for invalid relative path: {file_entry.get('file_path_on_tape') or file_entry.get('file_path')}")
+            return 'failed'
+
+        if self._is_job_cancelled(job_id):
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: job cancelled before SMB validation")
+            return 'cancelled'
+
+        try:
+            alg, expected_hex = parse_recorded_checksum(file_entry.get('checksum'))
+        except ValueError as err:
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: {err}")
+            return 'retained_unverified'
+
+        rec_size = file_entry.get('file_size')
+        if rec_size is None:
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: missing recorded file_size")
+            return 'retained_unverified'
+
+        if not self.smb_client or not hasattr(self.smb_client, 'stat_file') or not hasattr(self.smb_client, 'stream_checksum'):
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: SMB metadata/checksum verification unavailable")
+            return 'retained_unverified'
+
+        if getattr(self.smb_client, 'supports_atomic_verified_delete', False) is not True:
+            self.db.add_job_log(
+                job_id,
+                'warning',
+                f"Retained {rel_path}: automatic SMB source deletion is disabled because the SMB transport cannot guarantee file identity and replacement protection between validation and deletion",
+            )
+            return 'retained_unverified'
+
+        try:
+            pre_stat = self.smb_client.stat_file(
+                source_path,
+                credentials['username'],
+                credentials['password'],
+                rel_path,
+                credentials['domain'],
+            )
+        except Exception as exc:
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: SMB metadata lookup failed ({exc})")
+            return 'retained_unverified'
+
+        if not isinstance(pre_stat, dict):
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: SMB metadata unavailable (stat_file returned None)")
+            return 'retained_unverified'
+        if pre_stat.get('missing'):
+            self.db.add_job_log(job_id, 'warning', f"Source file already missing during SMB archival cleanup: {rel_path}")
+            return 'failed'
+        if pre_stat.get('is_dir') or pre_stat.get('is_reparse'):
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: SMB target is directory or reparse point")
+            return 'failed'
+
+        pre_size = pre_stat.get('size')
+        pre_mtime = pre_stat.get('mtime')
+        id_ok, id_reason = self._has_reliable_smb_identity(pre_stat)
+        if not id_ok:
+            self.db.add_job_log(
+                job_id,
+                'warning',
+                f"Retained {rel_path}: reliable SMB file identity unavailable ({id_reason}); automatic deletion disabled for this file",
+            )
+            return 'retained_unverified'
+
+        if int(pre_size) != int(rec_size):
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: SMB source size changed ({pre_size} != {rec_size})")
+            return 'retained_modified'
+
+        rec_mtime = file_entry.get('file_mtime')
+        if rec_mtime is not None and abs(float(pre_mtime) - float(rec_mtime)) > 0.01:
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: SMB mtime changed ({float(pre_mtime):.3f} != {float(rec_mtime):.3f})")
+            return 'retained_modified'
+
+        try:
+            stream_res = self.smb_client.stream_checksum(
+                source_path,
+                credentials['username'],
+                credentials['password'],
+                rel_path,
+                credentials['domain'],
+                algorithm=alg,
+                chunk_size=min(HASH_CHUNK_SIZE, 1024 * 1024),
+                cancel_check=lambda: self._is_job_cancelled(job_id),
+                expected_size=int(pre_size),
+            )
+        except Exception as exc:
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: SMB checksum stream error ({exc})")
+            return 'retained_unverified'
+
+        if not isinstance(stream_res, dict) or not stream_res.get('ok'):
+            if isinstance(stream_res, dict) and stream_res.get('cancelled'):
+                self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: cancelled during SMB checksum verification")
+                return 'cancelled'
+            err_detail = stream_res.get('error') if isinstance(stream_res, dict) else 'invalid response'
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: SMB content verification failed ({err_detail})")
+            return 'retained_unverified'
+
+        if int(stream_res.get('bytes_read', -1)) != int(pre_size):
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: incomplete SMB read ({stream_res.get('bytes_read')} != {pre_size})")
+            return 'retained_modified'
+
+        if not verify_checksum_digest(stream_res.get('checksum'), expected_hex):
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: SMB {alg} checksum mismatch against archived file")
+            return 'retained_modified'
+
+        try:
+            post_stat = self.smb_client.stat_file(
+                source_path,
+                credentials['username'],
+                credentials['password'],
+                rel_path,
+                credentials['domain'],
+            )
+        except Exception as exc:
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: post-hash SMB stat failed ({exc})")
+            return 'retained_modified'
+
+        if not isinstance(post_stat, dict) or post_stat.get('missing') or post_stat.get('is_dir') or post_stat.get('is_reparse'):
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: SMB source metadata lost before deletion")
+            return 'retained_modified'
+
+        post_id_ok, post_id_reason = self._has_reliable_smb_identity(post_stat)
+        if not post_id_ok:
+            self.db.add_job_log(
+                job_id,
+                'warning',
+                f"Retained {rel_path}: reliable SMB file identity unavailable on post-validation check ({post_id_reason}); automatic deletion disabled for this file",
+            )
+            return 'retained_unverified'
+
+        matched, mismatch_reason = self._smb_file_identity_matches(pre_stat, post_stat)
+        if not matched:
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: SMB file modified or replaced during checksum validation ({mismatch_reason})")
+            return 'retained_modified'
+
+        if self._is_job_cancelled(job_id):
+            self.db.add_job_log(job_id, 'warning', f"Retained {rel_path}: cancelled prior to SMB deletion")
+            return 'cancelled'
+
+        delete_kwargs = {}
+        try:
+            sig = inspect.signature(self.smb_client.delete_file)
+            if 'treat_missing_as_success' in sig.parameters:
+                delete_kwargs['treat_missing_as_success'] = False
+        except (TypeError, ValueError):
+            pass
+
+        success = self.smb_client.delete_file(
+            source_path,
+            credentials['username'],
+            credentials['password'],
+            rel_path,
+            credentials['domain'],
+            **delete_kwargs,
+        )
+        if success:
+            self.db.add_job_log(job_id, 'info', f"Verified and deleted archived SMB source file: {rel_path}")
+            return 'deleted'
+
+        self.db.add_job_log(job_id, 'error', f"Failed deleting verified SMB source file: {rel_path}")
+        return 'failed'
+
+    def execute_archival_policy(self, job_id: int, allow_pre_completion: bool = False) -> Dict[str, object]:
+        """
+        Execute fail-closed archival source deletion strictly after verified archival completion.
 
         Refuses deletion when:
         - archival policy is unsupported/ambiguous or non-destructive
         - job_type is not 'archive'
-        - job was cancelled, failed, or did not reach 'completed'
-        - verification was disabled or file checksum is missing
-        - source file size or mtime changed since backup
+        - job was cancelled, failed, or (unless allow_pre_completion=True during finalization) not 'completed'
+        - verification was disabled or file checksum is missing/invalid
+        - current source content hash, size, mtime, or file identity cannot be established
+          to match the verified archived record
         """
         from backend.archival_policy import normalize_archival_policy, ARCHIVAL_POLICY_DELETE_SOURCE
 
+        no_op_result: Dict[str, object] = {
+            'executed': False,
+            'status': 'completed',
+            'message': '',
+            'archived_total': 0,
+            'deleted': 0,
+            'retained': 0,
+            'skipped_modified': 0,
+            'skipped_unverified': 0,
+            'failed': 0,
+            'cancelled': False,
+        }
+
         job = self.db.get_job(job_id)
         if not job:
-            return
+            return no_op_result
 
         raw_policy = job.get('archival_policy')
         try:
@@ -690,11 +1148,12 @@ class BackupEngine:
             self.db.log_entry('error', 'archival', msg)
             self.db.add_job_log(job_id, 'error', msg)
             self.db.add_audit_log('archival_policy_rejected', 'system', msg, level='error', category='archival', detail={'job_id': job_id, 'policy': raw_policy})
-            self.db.update_job_status(job_id, 'warning', msg)
-            return
+            if not allow_pre_completion:
+                self.db.update_job_status(job_id, 'warning', msg)
+            return {**no_op_result, 'executed': True, 'status': 'warning', 'message': msg}
 
         if policy != ARCHIVAL_POLICY_DELETE_SOURCE:
-            return
+            return no_op_result
 
         job_type = str(job.get('job_type') or 'backup').strip().lower()
         if job_type != 'archive':
@@ -702,25 +1161,25 @@ class BackupEngine:
             self.db.log_entry('warning', 'archival', msg)
             self.db.add_job_log(job_id, 'warning', msg)
             self.db.add_audit_log('archival_policy_refused', 'system', msg, level='warning', category='archival', detail={'job_id': job_id, 'job_type': job_type})
-            return
+            return no_op_result
 
-        cancel_flag = self.cancel_flags.get(job_id)
         status = job.get('status')
-        if (cancel_flag and cancel_flag.is_set()) or status != 'completed':
+        status_ok = (status not in ('failed', 'cancelled', 'aborted')) if allow_pre_completion else (status == 'completed')
+        if self._is_job_cancelled(job_id) or not status_ok:
             msg = f"Skipping archival deletion for job {job_id}: status is {status}"
             self.db.log_entry('warning', 'archival', msg)
             self.db.add_job_log(job_id, 'warning', msg)
             self.db.add_audit_log('archival_policy_skipped', 'system', msg, level='warning', category='archival', detail={'job_id': job_id, 'status': status})
-            return
+            return no_op_result
 
         if not job.get('verify'):
             msg = f"Skipping archival deletion for job {job_id}: verification was disabled"
             self.db.log_entry('warning', 'archival', msg)
             self.db.add_job_log(job_id, 'warning', msg)
             self.db.add_audit_log('archival_policy_skipped', 'system', msg, level='warning', category='archival', detail={'job_id': job_id, 'reason': 'verify_disabled'})
-            return
+            return no_op_result
 
-        self.db.log_entry('info', 'archival', f"Executing archival deletion for job {job_id}")
+        self.db.log_entry('info', 'archival', f"Executing fail-closed archival validation for job {job_id}")
         self.db.add_job_log(job_id, 'info', f"Starting verified archival source cleanup for job {job_id}")
 
         source_id = job.get('source_id')
@@ -731,8 +1190,9 @@ class BackupEngine:
             self.db.log_entry('error', 'archival', msg)
             self.db.add_job_log(job_id, 'error', msg)
             self.db.add_audit_log('archival_policy_failed', 'system', msg, level='error', category='archival', detail={'job_id': job_id})
-            self.db.update_job_status(job_id, 'warning', msg)
-            return
+            if not allow_pre_completion:
+                self.db.update_job_status(job_id, 'warning', msg)
+            return {**no_op_result, 'executed': True, 'status': 'warning', 'message': msg}
 
         if source:
             source_type = (source.get('source_type') or ('smb' if source_path.startswith('//') else 'local')).lower()
@@ -747,14 +1207,16 @@ class BackupEngine:
             self.db.log_entry('warning', 'archival', msg)
             self.db.add_job_log(job_id, 'warning', msg)
             self.db.add_audit_log('archival_policy_unsupported_source', 'system', msg, level='warning', category='archival', detail={'job_id': job_id, 'source_type': source_type})
-            self.db.update_job_status(job_id, 'warning', msg)
-            return
+            if not allow_pre_completion:
+                self.db.update_job_status(job_id, 'warning', msg)
+            return {**no_op_result, 'executed': True, 'status': 'warning', 'message': msg}
 
         job_files = self.db.get_files_by_job(job_id) or []
-        deleted_count = 0
-        failed_count = 0
-        skipped_modified = 0
-        skipped_unverified = 0
+        deleted_files: List[str] = []
+        retained_modified: List[str] = []
+        retained_unverified: List[str] = []
+        failed_files: List[str] = []
+        cancelled = False
 
         if source_type == 'smb':
             credentials = {
@@ -762,111 +1224,76 @@ class BackupEngine:
                 'password': (source or {}).get('password', ''),
                 'domain': (source or {}).get('domain', ''),
             }
-
-            for file_entry in job_files:
-                rel_path = file_entry.get('file_path_on_tape')
-                if not rel_path and file_entry.get('file_path'):
-                    fp = file_entry['file_path']
-                    rel_path = os.path.relpath(fp, source_path) if source_path and fp.startswith(source_path) else fp
-                if not rel_path:
-                    continue
-
-                if not file_entry.get('checksum'):
-                    skipped_unverified += 1
-                    self.db.add_job_log(job_id, 'warning', f"Skipped deletion of {rel_path}: missing verified checksum")
-                    continue
-
-                if self.smb_client and hasattr(self.smb_client, 'stat_file'):
-                    stat_info = self.smb_client.stat_file(
-                        source_path,
-                        credentials['username'],
-                        credentials['password'],
-                        rel_path,
-                        credentials['domain'],
-                    )
-                    if isinstance(stat_info, dict):
-                        if stat_info.get('missing'):
-                            failed_count += 1
-                            self.db.add_job_log(job_id, 'warning', f"Source file already missing during archival cleanup: {rel_path}")
-                            continue
-                        rec_size = file_entry.get('file_size')
-                        rec_mtime = file_entry.get('file_mtime')
-                        if rec_size is not None and stat_info.get('size') is not None and int(stat_info['size']) != int(rec_size):
-                            skipped_modified += 1
-                            self.db.add_job_log(job_id, 'warning', f"Skipped deletion of {rel_path}: source size changed after backup ({stat_info['size']} != {rec_size})")
-                            continue
-                        if rec_mtime is not None and stat_info.get('mtime') is not None and float(stat_info['mtime']) > float(rec_mtime) + 1.0:
-                            skipped_modified += 1
-                            self.db.add_job_log(job_id, 'warning', f"Skipped deletion of {rel_path}: source mtime newer than backup snapshot")
-                            continue
-
-                success = self.smb_client.delete_file(
-                    source_path,
-                    credentials['username'],
-                    credentials['password'],
-                    rel_path,
-                    credentials['domain'],
-                )
-                if success:
-                    deleted_count += 1
+            for idx, file_entry in enumerate(job_files):
+                label = file_entry.get('file_path_on_tape') or file_entry.get('file_path') or ''
+                outcome = self._validate_and_delete_smb_archive_file(job_id, source_path, credentials, file_entry)
+                if outcome == 'deleted':
+                    deleted_files.append(label)
+                elif outcome == 'retained_modified':
+                    retained_modified.append(label)
+                elif outcome == 'retained_unverified':
+                    retained_unverified.append(label)
+                elif outcome == 'cancelled':
+                    retained_unverified.append(label)
+                    remaining = [
+                        (rem.get('file_path_on_tape') or rem.get('file_path') or '')
+                        for rem in job_files[idx + 1:]
+                    ]
+                    if remaining:
+                        retained_unverified.extend(remaining)
+                        self.db.add_job_log(
+                            job_id,
+                            'warning',
+                            f"Retained {len(remaining)} unprocessed files due to archival cancellation",
+                        )
+                    cancelled = True
+                    break
                 else:
-                    failed_count += 1
-                    self.db.add_job_log(job_id, 'error', f"Failed deleting source file after archive: {rel_path}")
+                    failed_files.append(label)
 
         elif source_type == 'local':
             abs_root = os.path.realpath(source_path)
-            for file_entry in job_files:
-                rel_path = file_entry.get('file_path_on_tape')
-                if not rel_path and file_entry.get('file_path'):
-                    fp = file_entry['file_path']
-                    rel_path = os.path.relpath(fp, source_path) if fp.startswith(source_path) else os.path.basename(fp)
-                if not rel_path:
-                    continue
+            for idx, file_entry in enumerate(job_files):
+                label = file_entry.get('file_path_on_tape') or file_entry.get('file_path') or ''
+                outcome = self._validate_and_delete_local_archive_file(job_id, abs_root, file_entry)
+                if outcome == 'deleted':
+                    deleted_files.append(label)
+                elif outcome == 'retained_modified':
+                    retained_modified.append(label)
+                elif outcome == 'retained_unverified':
+                    retained_unverified.append(label)
+                elif outcome == 'cancelled':
+                    retained_unverified.append(label)
+                    remaining = [
+                        (rem.get('file_path_on_tape') or rem.get('file_path') or '')
+                        for rem in job_files[idx + 1:]
+                    ]
+                    if remaining:
+                        retained_unverified.extend(remaining)
+                        self.db.add_job_log(
+                            job_id,
+                            'warning',
+                            f"Retained {len(remaining)} unprocessed files due to archival cancellation",
+                        )
+                    cancelled = True
+                    break
+                else:
+                    failed_files.append(label)
 
-                if not file_entry.get('checksum'):
-                    skipped_unverified += 1
-                    self.db.add_job_log(job_id, 'warning', f"Skipped deletion of {rel_path}: missing verified checksum")
-                    continue
-
-                abs_target = os.path.realpath(os.path.join(abs_root, rel_path))
-                try:
-                    if os.path.commonpath([abs_root, abs_target]) != abs_root or abs_target == abs_root:
-                        failed_count += 1
-                        self.db.add_job_log(job_id, 'error', f"Refused deletion outside source root: {rel_path}")
-                        continue
-                except ValueError:
-                    failed_count += 1
-                    continue
-
-                if not os.path.exists(abs_target):
-                    failed_count += 1
-                    self.db.add_job_log(job_id, 'warning', f"Source file missing during archival cleanup: {rel_path}")
-                    continue
-
-                try:
-                    st = os.stat(abs_target)
-                    rec_size = file_entry.get('file_size')
-                    rec_mtime = file_entry.get('file_mtime')
-                    if rec_size is not None and st.st_size != int(rec_size):
-                        skipped_modified += 1
-                        self.db.add_job_log(job_id, 'warning', f"Skipped deletion of {rel_path}: source size changed after backup ({st.st_size} != {rec_size})")
-                        continue
-                    if rec_mtime is not None and st.st_mtime > float(rec_mtime) + 1.0:
-                        skipped_modified += 1
-                        self.db.add_job_log(job_id, 'warning', f"Skipped deletion of {rel_path}: source mtime newer than backup snapshot")
-                        continue
-                    os.remove(abs_target)
-                    deleted_count += 1
-                except OSError as del_err:
-                    failed_count += 1
-                    self.db.add_job_log(job_id, 'error', f"Failed removing local source file {rel_path}: {del_err}")
+        deleted_count = len(deleted_files)
+        skipped_modified = len(retained_modified)
+        skipped_unverified = len(retained_unverified)
+        failed_count = len(failed_files)
+        retained_total = skipped_modified + skipped_unverified + failed_count
 
         summary = (
-            f"Archival complete for job {job_id}: {deleted_count} deleted, "
-            f"{skipped_modified} skipped (modified), {skipped_unverified} skipped (unverified), {failed_count} failed"
+            f"Archival complete for job {job_id}: {len(job_files)} archived, {deleted_count} deleted, "
+            f"{skipped_modified} skipped (modified), {skipped_unverified} skipped (unverified), "
+            f"{failed_count} failed ({retained_total} retained)"
         )
-        has_partial_issues = (failed_count > 0 or skipped_modified > 0 or skipped_unverified > 0)
+        has_partial_issues = (retained_total > 0 or cancelled)
         log_level = 'warning' if has_partial_issues else 'info'
+        final_archival_status = 'warning' if has_partial_issues else 'completed'
         self.db.log_entry(log_level, 'archival', summary)
         self.db.add_job_log(job_id, log_level, summary)
         self.db.add_audit_log(
@@ -877,15 +1304,33 @@ class BackupEngine:
             category='archival',
             detail={
                 'job_id': job_id,
+                'archived_total': len(job_files),
                 'deleted': deleted_count,
+                'retained': retained_total,
                 'skipped_modified': skipped_modified,
                 'skipped_unverified': skipped_unverified,
                 'failed': failed_count,
+                'cancelled': cancelled,
+                'deleted_files': deleted_files[:50],
+                'retained_files': (retained_modified + retained_unverified + failed_files)[:50],
             },
         )
-        if has_partial_issues:
+        if has_partial_issues and not allow_pre_completion:
             self.db.update_job_status(job_id, 'warning', summary)
             self._emit_job_update(job_id, 'warning', summary)
+
+        return {
+            'executed': True,
+            'status': final_archival_status,
+            'message': summary,
+            'archived_total': len(job_files),
+            'deleted': deleted_count,
+            'retained': retained_total,
+            'skipped_modified': skipped_modified,
+            'skipped_unverified': skipped_unverified,
+            'failed': failed_count,
+            'cancelled': cancelled,
+        }
         
     # =========================================================================
     # Sanity Checks
@@ -2231,19 +2676,12 @@ class BackupEngine:
                     )
             else:
                 self._update_progress(job_id, force=True)
-                self.db.update_job_status(job_id, 'completed')
                 self.db.update_job_progress(
-                    job_id, 
-                    files_written=progress.processed_files, 
-                    bytes_written=progress.processed_bytes
+                    job_id,
+                    files_written=progress.processed_files,
+                    bytes_written=progress.processed_bytes,
                 )
-                self.db.log_entry('success', 'backup', 
-                    f"Job {job_id} completed: {progress.processed_files} files, "
-                    f"{progress.processed_bytes} bytes")
-                self._emit_job_update(job_id, 'completed', 'Backup completed successfully')
-                if self.webhook_service:
-                    self.webhook_service.trigger_event("JOB_COMPLETED", {"job_id": job_id})
-                
+
                 confirmed_files = self._filter_confirmed_snapshot_files(plan, succeeded_paths)
                 self._finalize_snapshot(
                     job_id,
@@ -2255,13 +2693,58 @@ class BackupEngine:
                     failed_files=[],
                     write_tape_catalog=False,
                 )
-                
-                # Archival Policy Hook (never runs when errors occurred)
+
+                final_status = 'completed'
+                final_message = 'Backup completed successfully'
+                archival_payload = None
+
+                # Run archival cleanup BEFORE emitting final job completion status or webhooks
                 try:
-                    self.execute_archival_policy(job_id)
+                    archival_result = self.execute_archival_policy(job_id, allow_pre_completion=True)
+                    if isinstance(archival_result, dict) and archival_result.get('executed'):
+                        archival_payload = archival_result
+                        if archival_result.get('status') in ('warning', 'failed'):
+                            final_status = str(archival_result.get('status'))
+                            final_message = str(archival_result.get('message') or 'Archival cleanup completed with warnings')
+                        elif archival_result.get('message'):
+                            final_message = str(archival_result.get('message'))
                 except Exception as e:
-                    logger.error(f"Archival policy execution failed: {e}")
-                    self.db.log_entry('error', 'archival', f"Archival policy execution failed: {e}")
+                    logger.exception(f"Archival policy execution failed for job {job_id}: {e}")
+                    err_msg = f"Archival policy execution failed for job {job_id}: {e}"
+                    self.db.log_entry('error', 'archival', err_msg)
+                    self.db.add_job_log(job_id, 'error', err_msg)
+                    self.db.add_audit_log(
+                        'archival_policy_error',
+                        'system',
+                        err_msg,
+                        level='error',
+                        category='archival',
+                        detail={'job_id': job_id, 'error': str(e)},
+                    )
+                    final_status = 'warning'
+                    final_message = f"Backup completed, but archival cleanup failed: {e}"
+
+                if final_status == 'completed':
+                    self.db.update_job_status(job_id, 'completed', message=final_message)
+                    self.db.log_entry(
+                        'success',
+                        'backup',
+                        f"Job {job_id} completed: {progress.processed_files} files, {progress.processed_bytes} bytes",
+                    )
+                else:
+                    self.db.update_job_status(job_id, final_status, message=final_message, error=final_message)
+                    self.db.log_entry('warning', 'backup', final_message)
+
+                self._emit_job_update(job_id, final_status, final_message)
+                if self.webhook_service:
+                    webhook_data = {
+                        "job_id": job_id,
+                        "status": final_status,
+                        "message": final_message,
+                    }
+                    if archival_payload is not None:
+                        webhook_data["archival"] = archival_payload
+                    self.webhook_service.trigger_event("JOB_COMPLETED", webhook_data)
 
             # Cleanup any tapes not already unloaded in the per-tape loop
             for barcode in tapes:
