@@ -1,7 +1,8 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useCallback } from "react"
 import { useSearchParams } from "react-router-dom"
-import { useDemoMode } from "@/lib/demoMode"
-import { api } from "@/lib/api"
+import { useDemoMode } from "@/lib/demoModeData"
+import { api, Tape, SystemInfo } from "@/lib/api"
+import { getErrorMessage } from "@/lib/errors"
 import { formatStorageBytes } from "@/lib/format"
 import { isCleaningTape, isPlaceholderTape } from "@/lib/media"
 import { ErrorState } from "@/components/ui/ErrorState"
@@ -11,7 +12,7 @@ import RestoreWizard from "@/components/RestoreWizard"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import PromptModal from "@/components/ui/PromptModal"
 import { AppIcon } from "@/components/ui/AppIcon"
-import { useToast } from "@/contexts/ToastContext"
+import { useToast } from "@/contexts/toastStore"
 import {
     CassetteTape,
     Search,
@@ -29,13 +30,49 @@ import {
     HelpCircle
 } from "lucide-react"
 
-const MOCK_TAPES = [
-    { barcode: 'A00124L8', alias: 'Archive_2023_Q1', location: 'Slot 004', status: 'Online', capacity: 93, used: '11.2TB', total: '12.0TB', type: 'LTO-8', date: '2023-10-24', mount_count: 42, error_count: 0, trust: 'trusted' },
-    { barcode: 'A00125L8', alias: 'Backup_Daily_01', location: 'Drive 1', status: 'Busy', capacity: 51, used: '6.1TB', total: '12.0TB', type: 'LTO-8', date: '2023-10-25', mount_count: 12, error_count: 0, trust: 'trusted' },
-    { barcode: 'B00451L7', alias: 'Legal_Hold_2022', location: 'Slot 012', status: 'Offline', capacity: 100, used: '6.0TB', total: '6.0TB', type: 'LTO-7', date: '2022-11-15', mount_count: 8, error_count: 0, trust: 'verified' },
-    { barcode: 'C99102L6', alias: 'Legacy_Project_X', location: 'Vault', status: 'Error', capacity: 88, used: '2.2TB', total: '2.5TB', type: 'LTO-6', date: '2020-05-10', mount_count: 156, error_count: 3, trust: 'untrusted' },
-    { barcode: 'A00126L8', alias: 'Empty_Spare_01', location: 'Slot 002', status: 'Online', capacity: 0, used: '0TB', total: '12.0TB', type: 'LTO-8', date: '--', mount_count: 0, error_count: 0, trust: 'unknown' },
-    { barcode: 'CLN001CU', alias: 'Universal_Cleaner', location: 'Slot 024', status: 'Online', capacity: 0, used: '--', total: '--', type: 'Cleaning', date: '--', mount_count: 5, error_count: 0, trust: 'trusted', is_cleaning: true, cleaning_lives: 45 },
+type ExtendedInventoryTape = Tape & {
+    slot?: number
+    drive_source_slot?: number | string
+    generation?: string
+    last_accessed?: string
+    updated_at?: string
+}
+
+interface TapesPageItem {
+    barcode: string
+    alias?: string
+    location: string
+    location_type: 'slot' | 'drive' | 'mailslot'
+    slot_number?: number
+    drive_id?: string
+    status: string
+    capacity: number
+    capacity_bytes?: number
+    used_bytes?: number
+    used: string
+    total: string
+    type: string
+    date: string
+    mount_count: number
+    error_count: number
+    trust: string
+    trust_status?: Tape['trust_status']
+    ltfs_formatted?: boolean
+    worm_lock?: boolean
+    retention_expires_at?: string
+    is_cleaning?: boolean
+    is_cleaning_tape?: boolean
+    cleaning_lives?: number
+    cleaning_remaining_uses?: number
+}
+
+const MOCK_TAPES: TapesPageItem[] = [
+    { barcode: 'A00124L8', alias: 'Archive_2023_Q1', location: 'Slot 004', location_type: 'slot', status: 'Online', capacity: 93, used: '11.2TB', total: '12.0TB', type: 'LTO-8', date: '2023-10-24', mount_count: 42, error_count: 0, trust: 'trusted' },
+    { barcode: 'A00125L8', alias: 'Backup_Daily_01', location: 'Drive 1', location_type: 'drive', status: 'Busy', capacity: 51, used: '6.1TB', total: '12.0TB', type: 'LTO-8', date: '2023-10-25', mount_count: 12, error_count: 0, trust: 'trusted' },
+    { barcode: 'B00451L7', alias: 'Legal_Hold_2022', location: 'Slot 012', location_type: 'slot', status: 'Offline', capacity: 100, used: '6.0TB', total: '6.0TB', type: 'LTO-7', date: '2022-11-15', mount_count: 8, error_count: 0, trust: 'verified' },
+    { barcode: 'C99102L6', alias: 'Legacy_Project_X', location: 'Vault', location_type: 'slot', status: 'Error', capacity: 88, used: '2.2TB', total: '2.5TB', type: 'LTO-6', date: '2020-05-10', mount_count: 156, error_count: 3, trust: 'untrusted' },
+    { barcode: 'A00126L8', alias: 'Empty_Spare_01', location: 'Slot 002', location_type: 'slot', status: 'Online', capacity: 0, used: '0TB', total: '12.0TB', type: 'LTO-8', date: '--', mount_count: 0, error_count: 0, trust: 'unknown' },
+    { barcode: 'CLN001CU', alias: 'Universal_Cleaner', location: 'Slot 024', location_type: 'slot', status: 'Online', capacity: 0, used: '--', total: '--', type: 'Cleaning', date: '--', mount_count: 5, error_count: 0, trust: 'trusted', is_cleaning: true, is_cleaning_tape: true, cleaning_lives: 45 },
 ];
 
 
@@ -44,7 +81,7 @@ export default function TapesPage() {
     const [searchParams, setSearchParams] = useSearchParams();
     const { isDemoMode } = useDemoMode();
     const { showToast } = useToast();
-    const [tapes, setTapes] = useState<any[]>(isDemoMode ? MOCK_TAPES : []);
+    const [tapes, setTapes] = useState<TapesPageItem[]>(isDemoMode ? MOCK_TAPES : []);
     const [selectedBarcode, setSelectedBarcode] = useState<string | null>(() => {
         const param = searchParams.get('barcode');
         return param || (isDemoMode ? 'A00124L8' : null);
@@ -60,12 +97,12 @@ export default function TapesPage() {
     const [searchQuery, setSearchQuery] = useState('');
     const [statusFilter, setStatusFilter] = useState('all');
     const [mediaTypeFilter, setMediaTypeFilter] = useState('all');
-    const [stats, setStats] = useState<any>(null);
+    const [stats, setStats] = useState<Partial<SystemInfo> | null>(null);
 
     const [manualBarcode, setManualBarcode] = useState('');
     const [manualLoading, setManualLoading] = useState(false);
     const [confirmModal, setConfirmModal] = useState({ isOpen: false, title: '', message: '', onConfirm: () => { }, variant: 'info' as 'info' | 'danger' | 'warning' });
-    const [promptModal, setPromptModal] = useState({ isOpen: false, title: '', message: '', placeholder: '', onConfirm: (_: string) => { }, variant: 'info' as 'info' | 'danger' });
+    const [promptModal, setPromptModal] = useState<{ isOpen: boolean; title: string; message: string; placeholder: string; onConfirm: (val: string) => void | Promise<void>; variant: 'info' | 'danger' }>({ isOpen: false, title: '', message: '', placeholder: '', onConfirm: () => { }, variant: 'info' });
 
     const selectedTape = tapes.find(t => t.barcode === selectedBarcode);
 
@@ -82,7 +119,7 @@ export default function TapesPage() {
         return formatStorageBytes(bytes);
     };
 
-    const inferTapeType = (t: any) => {
+    const inferTapeType = useCallback((t: ExtendedInventoryTape) => {
         if (t.generation && t.generation !== 'Unknown') return t.generation;
         if (t.is_cleaning_tape || t.barcode?.startsWith('CLN') || t.barcode?.toUpperCase().endsWith('CU')) return 'Cleaning';
         const b = (t.barcode || '').toUpperCase();
@@ -93,7 +130,7 @@ export default function TapesPage() {
         if (b.endsWith('L9')) return 'LTO-9';
         if (b.endsWith('LA')) return 'LTO-10';
         return 'LTO';
-    };
+    }, []);
 
     const filteredTapes = tapes.filter(t => {
         if (statusFilter !== 'all') {
@@ -115,7 +152,7 @@ export default function TapesPage() {
         .filter((t) => !isCleaningTape(t))
         .reduce((sum, t) => sum + (Number(t.capacity_bytes) || 0), 0);
 
-    const mapInventoryTapes = (rawList: any[]) =>
+    const mapInventoryTapes = useCallback((rawList: ExtendedInventoryTape[]): TapesPageItem[] =>
         rawList
             .filter((t) => !isPlaceholderTape(t))
             .map((t) => {
@@ -128,8 +165,8 @@ export default function TapesPage() {
                     location: t.location_type === 'drive'
                         ? `Drive ${driveId}`
                         : `Slot ${String(t.slot_number || t.slot || 0).padStart(3, '0')}`,
-                    location_type: t.location_type,
-                    drive_id: driveId,
+                    location_type: t.location_type || 'slot',
+                    drive_id: driveId !== undefined ? String(driveId) : undefined,
                     status: t.location_type === 'drive'
                         ? `Drive ${driveId}`
                         : t.status === 'available'
@@ -153,7 +190,7 @@ export default function TapesPage() {
                     is_cleaning_tape: cleaning,
                     cleaning_lives: t.cleaning_remaining_uses,
                 };
-            });
+            }), [inferTapeType]);
 
     const handleScanLibrary = async () => {
         if (isDemoMode) return;
@@ -168,8 +205,8 @@ export default function TapesPage() {
             } else {
                 showToast('Library scan failed', 'error');
             }
-        } catch (e) {
-            showToast('Failed to scan library', 'error');
+        } catch (err) {
+            showToast(getErrorMessage(err, 'Failed to scan library'), 'error');
         } finally {
             setScanning(false);
         }
@@ -217,8 +254,8 @@ export default function TapesPage() {
                     } else {
                         showToast(res.error || 'Initialization failed', 'error');
                     }
-                } catch (e) {
-                    showToast('Error initializing', 'error');
+                } catch (err) {
+                    showToast(getErrorMessage(err, 'Error initializing'), 'error');
                 } finally {
                     setLoading(false);
                 }
@@ -243,8 +280,8 @@ export default function TapesPage() {
                     } else {
                         showToast(res.error || 'Unload failed', 'error');
                     }
-                } catch (e) {
-                    showToast('Failed to unload tape', 'error');
+                } catch (err) {
+                    showToast(getErrorMessage(err, 'Failed to unload tape'), 'error');
                 } finally {
                     setLoading(false);
                 }
@@ -268,8 +305,8 @@ export default function TapesPage() {
                     } else {
                         showToast(res.error || 'Cleaning failed', 'error');
                     }
-                } catch (e) {
-                    showToast('Failed to start cleaning', 'error');
+                } catch (err) {
+                    showToast(getErrorMessage(err, 'Failed to start cleaning'), 'error');
                 } finally {
                     setLoading(false);
                 }
@@ -287,8 +324,8 @@ export default function TapesPage() {
             } else {
                 showToast(res.error || 'Failed to import tape', 'error');
             }
-        } catch (e) {
-            showToast('Failed to connect to backend', 'error');
+        } catch (err) {
+            showToast(getErrorMessage(err, 'Failed to connect to backend'), 'error');
         } finally {
             setLoading(false);
         }
@@ -310,8 +347,8 @@ export default function TapesPage() {
                     } else {
                         showToast(res.error || 'Failed to export tape', 'error');
                     }
-                } catch (e) {
-                    showToast('Failed to connect to backend', 'error');
+                } catch (err) {
+                    showToast(getErrorMessage(err, 'Failed to connect to backend'), 'error');
                 } finally {
                     setLoading(false);
                 }
@@ -321,9 +358,11 @@ export default function TapesPage() {
 
     useEffect(() => {
         if (isDemoMode) {
-            setTapes(MOCK_TAPES);
-            setSelectedBarcode('A00124L8');
-            setLoading(false);
+            queueMicrotask(() => {
+                setTapes(MOCK_TAPES);
+                setSelectedBarcode('A00124L8');
+                setLoading(false);
+            });
             return;
         }
         const fetchTapes = async () => {
@@ -344,9 +383,9 @@ export default function TapesPage() {
                 setStats(res.data);
             }
         };
-        fetchTapes();
-        fetchStats();
-    }, [isDemoMode]);
+        void fetchTapes();
+        void fetchStats();
+    }, [isDemoMode, mapInventoryTapes]);
 
     const handleRefreshInventory = async () => {
         if (isDemoMode) return;
@@ -687,7 +726,7 @@ export default function TapesPage() {
 
             {/* Right Slide-out Panel (ContextPanel) */}
             <ContextPanel
-                tape={selectedTape}
+                tape={(selectedTape || null) as unknown as Tape | null}
                 isOpen={!!selectedTape}
                 onClose={() => {
                     setSelectedBarcode(null);
@@ -736,6 +775,6 @@ export default function TapesPage() {
     )
 }
 
-function cn(...inputs: any[]) {
+function cn(...inputs: Array<string | false | null | undefined>) {
     return inputs.filter(Boolean).join(' ');
 }

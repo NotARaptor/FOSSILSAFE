@@ -1,12 +1,12 @@
 import { Link, Outlet, useLocation, useNavigate } from "react-router-dom"
 import React, { useState, useEffect } from "react"
 import { cn } from "@/lib/utils"
-import { api } from "@/lib/api"
+import { api, ApiResponse, SystemInfo, Tape, Job, Drive } from "@/lib/api"
 import HelpSystem from "@/components/HelpSystem"
-import { useDemoMode } from "@/lib/demoMode"
-import { useAuth } from "@/contexts/AuthContext"
-import { useSocket } from "@/contexts/SocketProvider"
-import { useToast } from "@/contexts/ToastContext"
+import { useDemoMode } from "@/lib/demoModeData"
+import { useAuth } from "@/contexts/authStore"
+import { useSocket } from "@/contexts/socketStore"
+import { useToast } from "@/contexts/toastStore"
 import { formatStorageBytes, isActiveJobStatus } from "@/lib/format"
 import { isCleaningTape, isPlaceholderTape } from "@/lib/media"
 import { AppIcon } from "@/components/ui/AppIcon"
@@ -65,7 +65,14 @@ const getStatusConfig = (systemStatus: SystemStatus) => {
     }
 };
 
-const SystemTicker = React.memo(({ stats, paused }: { stats: any[]; paused: boolean }) => {
+interface TickerStatItem {
+    label: string
+    value: string | number
+    icon: string
+    urgent?: boolean
+}
+
+const SystemTicker = React.memo(({ stats, paused }: { stats: TickerStatItem[]; paused: boolean }) => {
     return (
         <div className="relative flex items-center h-full overflow-hidden flex-1 group transition-all min-w-0">
             {/* Fade edges */}
@@ -100,11 +107,11 @@ export default function AppLayout() {
     const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
     const [tickerPaused, setTickerPaused] = useState(false);
     const [tapeChangeAlert, setTapeChangeAlert] = useState<{ barcode?: string; message?: string } | null>(null);
-    const [stats, setStats] = useState<any[]>(Array(7).fill({ label: 'LOADING', value: '---', icon: 'refresh' }));
+    const [stats, setStats] = useState<TickerStatItem[]>(Array(7).fill({ label: 'LOADING', value: '---', icon: 'refresh' }));
 
     useEffect(() => {
         if (!socket) return;
-        const handleTapeChange = (data: any) => {
+        const handleTapeChange = (data: { barcode?: string; message?: string } | undefined) => {
             const msg = data?.message || `Media change required${data?.barcode ? `: insert ${data.barcode}` : ''}`;
             setTapeChangeAlert({ barcode: data?.barcode, message: msg });
             showToast(msg, 'warning');
@@ -139,12 +146,14 @@ export default function AppLayout() {
                     api.getDriveHealth()
                 ]);
 
-                const [sysRes, tapeRes, jobRes, driveRes] = results.map(r =>
-                    r.status === 'fulfilled' ? r.value : { success: false }
-                ) as any[];
+                const [sysSettled, tapeSettled, jobSettled, driveSettled] = results;
+                const sysRes: ApiResponse<SystemInfo> = sysSettled.status === 'fulfilled' ? sysSettled.value : { success: false };
+                const tapeRes: ApiResponse<{ tapes: Tape[] }> = tapeSettled.status === 'fulfilled' ? tapeSettled.value : { success: false };
+                const jobRes: ApiResponse<{ jobs: Job[]; counts?: { active: number; history: number; all: number } }> = jobSettled.status === 'fulfilled' ? jobSettled.value : { success: false };
+                const driveRes: ApiResponse<{ drives: Drive[] }> = driveSettled.status === 'fulfilled' ? driveSettled.value : { success: false };
 
                 const getUptime = () => {
-                    if (!sysRes.success || !sysRes.data) return "---";
+                    if (!sysRes.success || sysRes.data?.uptime === undefined) return "---";
                     const upt = sysRes.data.uptime;
                     const days = Math.floor(upt / 86400);
                     const hours = Math.floor((upt % 86400) / 3600);
@@ -153,34 +162,34 @@ export default function AppLayout() {
                 };
 
                 const getLoad = () => {
-                    if (!sysRes.success || !sysRes.data) return "---";
+                    if (!sysRes.success || !Array.isArray(sysRes.data?.load_avg)) return "---";
                     return sysRes.data.load_avg.map((l: number) => l.toFixed(2)).join(' ');
                 };
 
                 const getDrives = () => {
                     if (!driveRes.success || !driveRes.data?.drives) return "---";
-                    const busy = driveRes.data.drives.filter((d: any) => d.status === 'busy').length;
+                    const busy = driveRes.data.drives.filter((d) => d.status === 'busy').length;
                     return `${busy}/${driveRes.data.drives.length} BUSY`;
                 };
 
                 const nonPlaceholderTapes = tapeRes.success && Array.isArray(tapeRes.data?.tapes)
-                    ? tapeRes.data.tapes.filter((t: any) => !isPlaceholderTape(t))
+                    ? tapeRes.data.tapes.filter((t) => !isPlaceholderTape(t))
                     : null;
 
                 const getStorage = () => {
                     if (!nonPlaceholderTapes) return "---";
                     const used = nonPlaceholderTapes
-                        .filter((t: any) => !isCleaningTape(t))
-                        .reduce((acc: number, t: any) => acc + (t.used_bytes || 0), 0);
+                        .filter((t) => !isCleaningTape(t))
+                        .reduce((acc: number, t) => acc + (t.used_bytes || 0), 0);
                     return formatStorageBytes(used);
                 };
 
-                const isCleaningNeeded = driveRes.success && driveRes.data?.drives?.some((d: any) => d.cleaning_needed);
+                const isCleaningNeeded = driveRes.success && driveRes.data?.drives?.some((d) => d.cleaning_needed);
 
                 const activeJobsCount = jobRes.success && jobRes.data?.counts
                     ? jobRes.data.counts.active
                     : (jobRes.success && Array.isArray(jobRes.data?.jobs)
-                        ? jobRes.data.jobs.filter((j: any) => isActiveJobStatus(j.status)).length
+                        ? jobRes.data.jobs.filter((j) => isActiveJobStatus(j.status)).length
                         : "---");
 
                 const newStats = [

@@ -57,10 +57,15 @@ export function buildCronFromForm(
     return customCron.trim() || '* * * * *';
 }
 
-export function getSourceType(source: any): string {
+export interface ScheduleSourceLike {
+    source_type?: string | null;
+    type?: string | null;
+}
+
+export function getSourceType(source: ScheduleSourceLike | null | undefined): string {
     return String(source?.source_type || source?.type || 'smb').toLowerCase();
 }
 
-export function isScheduleSupportedSource(source: any): boolean {
+export function isScheduleSupportedSource(source: ScheduleSourceLike | null | undefined): boolean {
     return getSourceType(source) === 'smb';
 }

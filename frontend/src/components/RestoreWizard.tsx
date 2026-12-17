@@ -1,6 +1,7 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useCallback, useRef } from "react"
 import { cn } from "@/lib/utils"
-import { api, type Tape } from "@/lib/api"
+import { api, type Tape, type CatalogFileRecord } from "@/lib/api"
+import { getErrorMessage } from "@/lib/errors"
 import { formatStorageBytes, formatLocalTimestamp } from "@/lib/format"
 import { isCleaningTape, isPlaceholderTape } from "@/lib/media"
 import {
@@ -35,38 +36,21 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
     const [isLoading, setIsLoading] = useState(false)
     const [error, setError] = useState('')
     const [hardwarePrompt, setHardwarePrompt] = useState<{ barcode: string, isOpen: boolean }>({ barcode: '', isOpen: false })
-    const [pollingInterval, setPollingInterval] = useState<NodeJS.Timeout | null>(null)
+    const pollingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
     // Browse step state
     const [searchQuery, setSearchQuery] = useState('')
-    const [availableFiles, setAvailableFiles] = useState<any[]>([])
+    const [availableFiles, setAvailableFiles] = useState<Array<CatalogFileRecord & { file_mtime?: string; archived_at?: string }>>([])
     const [isFetchingFiles, setIsFetchingFiles] = useState(false)
 
-    // Fetch tapes when wizard opens
-    useEffect(() => {
-        if (isOpen) {
-            fetchTapes()
-        } else {
-            setStep('SOURCE')
-            setSelectedTape(null)
-            setSelectedFileIds([])
-            setAvailableFiles([])
-            setSearchQuery('')
-            setSimulationMode(false)
-            setAllowOverwrite(false)
-            setError('')
+    const stopPolling = useCallback(() => {
+        if (pollingIntervalRef.current) {
+            clearInterval(pollingIntervalRef.current)
+            pollingIntervalRef.current = null
         }
-        return () => stopPolling()
-    }, [isOpen])
+    }, [])
 
-    // Fetch files when entering Browse step
-    useEffect(() => {
-        if (step === 'BROWSE' && selectedTape) {
-            fetchFiles()
-        }
-    }, [step, selectedTape])
-
-    const fetchFiles = async () => {
+    const fetchFiles = useCallback(async () => {
         if (!selectedTape) return
         setIsFetchingFiles(true)
         try {
@@ -82,9 +66,9 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
         } finally {
             setIsFetchingFiles(false)
         }
-    }
+    }, [selectedTape, searchQuery])
 
-    const fetchTapes = async () => {
+    const fetchTapes = useCallback(async () => {
         try {
             const res = await api.getTapes()
             if (res.success && res.data) {
@@ -93,14 +77,31 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
         } catch (err) {
             console.error("Failed to fetch tapes", err)
         }
-    }
+    }, [])
 
-    const stopPolling = () => {
-        if (pollingInterval) {
-            clearInterval(pollingInterval)
-            setPollingInterval(null)
+    // Fetch tapes when wizard opens
+    useEffect(() => {
+        if (isOpen) {
+            void fetchTapes()
+        } else {
+            setStep('SOURCE')
+            setSelectedTape(null)
+            setSelectedFileIds([])
+            setAvailableFiles([])
+            setSearchQuery('')
+            setSimulationMode(false)
+            setAllowOverwrite(false)
+            setError('')
         }
-    }
+        return () => stopPolling()
+    }, [isOpen, fetchTapes, stopPolling])
+
+    // Fetch files when entering Browse step
+    useEffect(() => {
+        if (step === 'BROWSE' && selectedTape) {
+            void fetchFiles()
+        }
+    }, [step, selectedTape, fetchFiles])
 
     const startPollingForTape = (barcode: string) => {
         stopPolling()
@@ -117,7 +118,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                 }
             }
         }, 5000)
-        setPollingInterval(interval)
+        pollingIntervalRef.current = interval
     }
 
     const handleNext = () => {
@@ -154,8 +155,8 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
 
         try {
             const payloadFiles = selectedFileObjects.map((match) => ({
-                id: match.id,
-                file_path: match.file_path_on_tape || match.file_path,
+                id: Number(match.id),
+                file_path: match.file_path_on_tape || match.file_path || '',
             }))
 
             const res = await api.initiateRestore({
@@ -175,7 +176,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                 setError(res.error || 'Failed to start restore job')
             }
         } catch (err) {
-            setError('An error occurred during restore initiation')
+            setError(getErrorMessage(err, 'An error occurred during restore initiation'))
         } finally {
             setIsLoading(false)
         }
@@ -350,7 +351,7 @@ export default function RestoreWizard({ isOpen, onClose, onSuccess }: RestoreWiz
                                                     <div className="text-[10px] font-mono truncate">{file.file_path}</div>
                                                     <div className="flex items-center gap-3 mt-0.5 text-[10px] text-[#a1a1aa] font-mono">
                                                         <span>{formatStorageBytes(Number(file.file_size ?? 0))}</span>
-                                                        <span>{formatLocalTimestamp(file.file_mtime || file.archived_at, 'datetime')}</span>
+                                                        <span>{formatLocalTimestamp(String(file.file_mtime || file.archived_at || ''), 'datetime')}</span>
                                                         {file.job_id != null && <span>JOB-{file.job_id}</span>}
                                                         <span>ID #{file.id}</span>
                                                     </div>

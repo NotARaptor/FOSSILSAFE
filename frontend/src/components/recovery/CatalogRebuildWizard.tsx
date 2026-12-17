@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
-import { useDemoMode } from "@/lib/demoMode"
+import { useDemoMode } from "@/lib/demoModeData"
 import { formatLocalTimestamp, formatStorageBytes } from "@/lib/format"
 import { isEligibleDataTape } from "@/lib/media"
 import { AppIcon } from "@/components/ui/AppIcon"
@@ -15,12 +15,24 @@ interface CatalogRebuildWizardProps {
     tapes?: Array<{ barcode: string; alias?: string; status: string; is_cleaning_tape?: boolean; is_placeholder?: boolean }>
 }
 
+interface CatalogEntry {
+    job_id?: number | string
+    backup_set_id?: string
+    total_files?: number
+    files?: unknown[]
+    total_bytes?: number
+    created_at?: string
+    timestamp?: string
+    _catalog_file?: string
+    _trust_level?: string
+}
+
 interface DiscoveredCatalogReview {
     mode: 'single' | 'all'
     tapeLabel: string
     trustLevel?: string
     verificationMessage?: string
-    catalogs: any[]
+    catalogs: CatalogEntry[]
     librarySummary?: {
         tapes_scanned: number
         catalogs_found: number
@@ -105,11 +117,19 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
                 if (!res.success || !res.data) {
                     throw new Error(res.error || 'Library catalog scan failed')
                 }
+                const summary = res.data.summary ?? {
+                    tapes_scanned: res.data.tapes_scanned ?? eligibleTapes.length,
+                    catalogs_found: res.data.catalogs_found ?? 0,
+                    backup_sets: res.data.backup_sets ?? 0,
+                    total_files: res.data.total_files ?? 0,
+                    total_bytes: res.data.total_bytes ?? 0,
+                    trust_summary: res.data.trust_summary,
+                }
                 setScanResult({
                     mode: 'all',
-                    tapeLabel: `Library Scan (${res.data.tapes_scanned ?? eligibleTapes.length} Tapes)`,
+                    tapeLabel: `Library Scan (${summary.tapes_scanned} Tapes)`,
                     catalogs: [],
-                    librarySummary: res.data,
+                    librarySummary: summary,
                 })
                 setStep('review')
             } else {
@@ -347,7 +367,7 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
                                         {scanResult.catalogs.length === 0 ? (
                                             <div className="text-xs text-[#a1a1aa] py-4 text-center">No catalogs found on {scanResult.tapeLabel}.</div>
                                         ) : (
-                                            scanResult.catalogs.map((cat: any, i: number) => {
+                                            scanResult.catalogs.map((cat: CatalogEntry, i: number) => {
                                                 const filesCount = cat.total_files ?? cat.files?.length ?? 0
                                                 const bytesCount = cat.total_bytes ?? 0
                                                 const createdAt = cat.created_at || cat.timestamp || ''

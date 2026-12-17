@@ -143,7 +143,10 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
                         detail = 'No tape drives reported by controller'
                         break
                     }
-                    const predMap = predRes.success ? ((predRes.data as any)?.data ?? predRes.data ?? {}) : {}
+                    const predRaw = predRes.data as unknown as { data?: Record<string, { score?: number; status?: string; alert_stats?: { total?: number; critical?: number; warning?: number } }> } | Record<string, { score?: number; status?: string; alert_stats?: { total?: number; critical?: number; warning?: number } }> | undefined
+                    const predMap = predRes.success
+                        ? ((predRaw && 'data' in predRaw && predRaw.data ? predRaw.data : predRaw) as Record<string, { score?: number; status?: string; alert_stats?: { total?: number; critical?: number; warning?: number } }>)
+                        : {}
                     const findings: string[] = []
                     for (let idx = 0; idx < drives.length; idx++) {
                         const d = drives[idx]

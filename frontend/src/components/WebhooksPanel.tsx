@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { api } from "@/lib/api";
-import { useDemoMode } from "@/lib/demoMode";
+import { getErrorMessage } from "@/lib/errors";
+import { useDemoMode } from "@/lib/demoModeData";
 import { Loader2, Trash2, Shield, Plus, Activity, CheckCircle2, AlertTriangle, Link as LinkIcon, Lock } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ConfirmationModal from "@/components/ui/ConfirmationModal";
@@ -13,9 +14,17 @@ const EVENT_SOURCES = [
     { id: 'COMPLIANCE_ALARM', label: 'Compliance Violation', icon: Lock, color: 'text-purple-400' }
 ];
 
+interface WebhookEntry {
+    id: number
+    name: string
+    url: string
+    event_types: string[]
+    created_at?: string
+}
+
 export default function WebhooksPanel() {
     const { isDemoMode } = useDemoMode();
-    const [webhooks, setWebhooks] = useState<any[]>([]);
+    const [webhooks, setWebhooks] = useState<WebhookEntry[]>([]);
     const [loading, setLoading] = useState(true);
     const [isAdding, setIsAdding] = useState(false);
 
@@ -30,11 +39,7 @@ export default function WebhooksPanel() {
 
     const [confirmDelete, setConfirmDelete] = useState<{ isOpen: boolean; id: number | null }>({ isOpen: false, id: null });
 
-    useEffect(() => {
-        fetchWebhooks();
-    }, []);
-
-    const fetchWebhooks = async () => {
+    const fetchWebhooks = useCallback(async () => {
         if (isDemoMode) {
             setWebhooks([
                 { id: 1, name: 'Discord Alerts', url: 'https://discord.com/api/webhooks/...', event_types: ['JOB_FAILED', 'TAPE_ALERT'], created_at: new Date().toISOString() },
@@ -55,7 +60,11 @@ export default function WebhooksPanel() {
         } finally {
             setLoading(false);
         }
-    };
+    }, [isDemoMode]);
+
+    useEffect(() => {
+        void fetchWebhooks();
+    }, [fetchWebhooks]);
 
     const handleCreate = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -78,8 +87,8 @@ export default function WebhooksPanel() {
             } else {
                 setFeedback({ type: 'error', message: res.error || 'Failed to create webhook.' });
             }
-        } catch (e: any) {
-            setFeedback({ type: 'error', message: e?.message || 'Failed to create webhook.' });
+        } catch (e: unknown) {
+            setFeedback({ type: 'error', message: getErrorMessage(e, 'Failed to create webhook.') });
         } finally {
             setSubmitting(false);
         }
@@ -109,8 +118,8 @@ export default function WebhooksPanel() {
             } else {
                 setFeedback({ type: 'error', message: `Webhook test failed: ${res.error || 'Unknown error'}` });
             }
-        } catch (e: any) {
-            setFeedback({ type: 'error', message: e?.message || 'Network error testing webhook.' });
+        } catch (e: unknown) {
+            setFeedback({ type: 'error', message: getErrorMessage(e, 'Network error testing webhook.') });
         } finally {
             setTesting(false);
         }

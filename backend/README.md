@@ -47,8 +47,25 @@ This directory contains the Flask/Socket.IO backend services for FossilSafe.
 
 ### Run the API locally
 
+From the repository root with `.venv` configured (`.venv/bin/pip install -r requirements.txt -r requirements-dev.txt`), prepare a writable local dev state directory and launch the API server:
+
 ```bash
-FOSSILSAFE_REQUIRE_API_KEY=false python lto_backend_main.py --host 0.0.0.0 --port 5000
+DEV_DIR="${TMPDIR:-/tmp}/fossilsafe-dev"
+mkdir -p "${DEV_DIR}/staging" "${DEV_DIR}/catalog-backups"
+printf '{"staging_dir":"%s/staging","catalog_backup_dir":"%s/catalog-backups"}\n' "${DEV_DIR}" "${DEV_DIR}" > "${DEV_DIR}/config.json"
+PYTHONPATH=. \
+  FOSSILSAFE_DATA_DIR="${DEV_DIR}" \
+  FOSSILSAFE_CONFIG_PATH="${DEV_DIR}/config.json" \
+  FOSSILSAFE_REQUIRE_API_KEY=false \
+  FOSSILSAFE_SKIP_HARDWARE_INIT=1 \
+  .venv/bin/python backend/lto_backend_main.py --host 127.0.0.1 --port 5000 --db-path "${DEV_DIR}/lto_backup.db"
+```
+
+Run the backend test suite and security audit:
+
+```bash
+PYTHONPATH=. .venv/bin/python -m pytest -rs backend/tests/
+.venv/bin/pip-audit -r requirements.txt
 ```
 
 ## Configuration

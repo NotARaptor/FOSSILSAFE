@@ -7,9 +7,9 @@ import EquipmentPage from '../pages/EquipmentPage'
 import TapesPage from '../pages/TapesPage'
 import DiagnosticsHistory from '../components/DiagnosticsHistory'
 import { ToastProvider } from '../contexts/ToastContext'
-import { api } from '../lib/api'
+import { api, Job, Tape } from '../lib/api'
 
-vi.mock('../lib/demoMode', () => ({
+vi.mock('../lib/demoModeData', () => ({
   useDemoMode: () => ({
     isDemoMode: false,
     mockTapes: [],
@@ -20,7 +20,7 @@ vi.mock('../lib/demoMode', () => ({
 }))
 
 const socketHandlers: Record<string, Array<() => void>> = {}
-vi.mock('../contexts/SocketProvider', () => ({
+vi.mock('../contexts/socketStore', () => ({
   useSocket: () => ({
     socket: {
       on: (ev: string, fn: () => void) => {
@@ -50,8 +50,8 @@ describe('Monitoring trust across Jobs, Dashboard, Equipment, Tapes, and Diagnos
       data: {
         tapes: [
           { barcode: 'HDA044L6', alias: 'MainTape', status: 'available', location_type: 'slot', slot_number: 1, capacity_bytes: 2500000000000, used_bytes: 3211264 },
-          { barcode: 'CLN119CU', alias: 'Cleaner', status: 'available', location_type: 'slot', slot_number: 16, is_cleaning_tape: true, cleaning_remaining_uses: 50, worm_lock: 0 as any },
-          { barcode: '', status: 'offline', location_type: 'drive', is_placeholder: true } as any,
+          { barcode: 'CLN119CU', alias: 'Cleaner', status: 'available', location_type: 'slot', slot_number: 16, is_cleaning_tape: true, cleaning_remaining_uses: 50, worm_lock: false },
+          { barcode: '', status: 'offline', location_type: 'drive', is_placeholder: true } as unknown as Tape,
         ],
       },
     })
@@ -88,14 +88,14 @@ describe('Monitoring trust across Jobs, Dashboard, Equipment, Tapes, and Diagnos
       success: true,
       data: {
         jobs: [
-          { id: 211, name: 'Nightly Verify', status: 'warning', job_type: 'verification', progress: 100, created_at: '2026-12-16T09:00:00' } as any,
-          { id: 212, name: 'Active Archive', status: 'paused', job_type: 'archive', progress: 40, created_at: '2026-12-16T10:00:00Z' } as any,
+          { id: 211, name: 'Nightly Verify', status: 'warning', job_type: 'verification', progress: 100, created_at: '2026-12-16T09:00:00' },
+          { id: 212, name: 'Active Archive', status: 'paused', job_type: 'archive', progress: 40, created_at: '2026-12-16T10:00:00Z' },
         ],
         total: 2,
         counts: { active: 1, history: 1, all: 2 },
-      },
+      } as unknown as { jobs: Job[]; total: number; counts: { active: number; history: number; all: number } },
     })
-    vi.spyOn(api, 'getJob').mockResolvedValue({ success: true, data: { job: {} as any, logs: [] } })
+    vi.spyOn(api, 'getJob').mockResolvedValue({ success: true, data: { job: {} as Job, logs: [] } })
 
     wrap(<JobsPage />, ['/jobs?tab=all'])
 
@@ -118,7 +118,7 @@ describe('Monitoring trust across Jobs, Dashboard, Equipment, Tapes, and Diagnos
     vi.spyOn(api, 'getJobs').mockResolvedValue({
       success: true,
       data: {
-        jobs: [{ id: 210, name: 'Verify Set', status: 'completed', job_type: 'verification', progress: 100, created_at: '2026-12-16T09:00:00' } as any],
+        jobs: [{ id: 210, name: 'Verify Set', status: 'completed', job_type: 'verification', progress: 100, created_at: '2026-12-16T09:00:00' }] as Job[],
         total: 1,
       },
     })

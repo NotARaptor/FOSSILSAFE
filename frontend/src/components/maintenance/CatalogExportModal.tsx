@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
-import { useDemoMode } from "@/lib/demoMode"
+import { useDemoMode } from "@/lib/demoModeData"
 import { AppIcon } from "@/components/ui/AppIcon"
 import { Modal } from "@/components/ui/Modal"
 
@@ -36,7 +36,7 @@ export default function CatalogExportModal({ isOpen, onClose, tapes }: CatalogEx
                     setResult({ success: false, message: res.error || 'Export failed' })
                 }
             } catch (err) {
-                setResult({ success: false, message: 'Network error' })
+                setResult({ success: false, message: err instanceof Error ? err.message : 'Network error' })
             } finally {
                 setIsExporting(false)
             }

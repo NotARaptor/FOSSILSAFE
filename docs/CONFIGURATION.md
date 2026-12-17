@@ -13,7 +13,7 @@ The installer always writes **lowercase** keys and removes any legacy uppercase 
   "api_key": "<required>",
   "backend_bind": "127.0.0.1",
   "backend_port": 5000,
-  "ui_port": 8080,
+  "ui_port": 443,
   "headless": false,
   "db_path": "/var/lib/fossilsafe/lto_backup.db",
   "credential_key_path": "/var/lib/fossilsafe/credential_key.bin",

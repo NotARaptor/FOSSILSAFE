@@ -7,7 +7,7 @@
 │                      Web Browser                            │
 │                    (React/Vite UI)                          │
 └─────────────────┬───────────────────────────────────────────┘
-                  │ HTTP/WebSocket (port 8080)
+                  │ HTTPS/WSS (port 443 via Nginx)
 ┌─────────────────▼───────────────────────────────────────────┐
 │                       Nginx                                 │
 │              (Reverse proxy, static files)                  │
@@ -87,7 +87,7 @@ A top-level `ErrorBoundary` in `frontend/src/components/ErrorBoundary.tsx` ensur
 
 ### Technical Hardening
 
-- **Config Lifecycle**: Non-destructive JSON merge on upgrades (`debian/postinst`).
-- **Package Mode**: `install.sh` skips apt-get when running in .deb context.
+- **Config & Upgrade Lifecycle**: Non-destructive JSON merge and database/state snapshot backup (`/var/backups/fossilsafe/`) with automatic rollback on failure via `scripts/install.sh`.
+- **Fail-Closed Archival Safety**: Automatic source deletion after archive verification is currently disabled (files are retained with warnings) for both local and SMB sources until atomic verified deletion guarantees exist against source replacement.
 - **Automated Log Rotation**: Configurable retention via `/api/logs/cleanup`.
 - **Streaming Safety**: Automated "Stage-Ahead" logic to prevent tape shoe-shining.

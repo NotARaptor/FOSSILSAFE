@@ -14,7 +14,8 @@ import SelfTestPage from "@/pages/SelfTestPage"
 import BackupSetsPage from "@/pages/BackupSetsPage"
 import SetupWizard from "@/pages/SetupWizard"
 import LoginPage from "@/pages/LoginPage"
-import { AuthProvider, useAuth } from "@/contexts/AuthContext"
+import { AuthProvider } from "@/contexts/AuthContext"
+import { useAuth } from "@/contexts/authStore"
 import { DemoModeProvider } from "@/lib/demoMode"
 import { ToastProvider } from "@/contexts/ToastContext"
 
@@ -152,7 +153,7 @@ class ErrorBoundary extends React.Component<{ children: ReactNode }, { hasError:
     return { hasError: true, error };
   }
 
-  componentDidCatch(error: Error, errorInfo: any) {
+  componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
     console.error("Uncaught error:", error, errorInfo);
   }
 

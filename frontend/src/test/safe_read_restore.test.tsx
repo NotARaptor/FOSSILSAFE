@@ -4,13 +4,13 @@ import { MemoryRouter } from 'react-router-dom'
 import CreateJobWizard from '../components/CreateJobWizard'
 import RestorePage from '../pages/RestorePage'
 import RestoreWizard from '../components/RestoreWizard'
-import { api } from '../lib/api'
+import { api, SystemInfo, Tape } from '../lib/api'
 
-vi.mock('../lib/demoMode', () => ({
+vi.mock('../lib/demoModeData', () => ({
   useDemoMode: () => ({ isDemoMode: false }),
 }))
 
-vi.mock('../contexts/SocketProvider', () => ({
+vi.mock('../contexts/socketStore', () => ({
   useSocket: () => ({ socket: null, isConnected: false }),
 }))
 
@@ -43,7 +43,7 @@ const SAMPLE_TAPES = [
     status: 'offline' as const,
     location_type: 'drive' as const,
     is_placeholder: true,
-  } as any,
+  } as unknown as Tape,
 ]
 
 describe('CreateJobWizard safe read & Verify separation', () => {
@@ -59,7 +59,7 @@ describe('CreateJobWizard safe read & Verify separation', () => {
 
     render(
       <MemoryRouter>
-        <CreateJobWizard isOpen={true} onClose={vi.fn()} tapes={SAMPLE_TAPES as any} />
+        <CreateJobWizard isOpen={true} onClose={vi.fn()} tapes={SAMPLE_TAPES} />
       </MemoryRouter>
     )
 
@@ -105,13 +105,29 @@ describe('CreateJobWizard safe read & Verify separation', () => {
       expect(postSpy).toHaveBeenCalledWith('/api/verification/start', { tapes: ['HDA044L6'] })
     })
   })
+
+  it('CreateJobWizard presents fail-closed archive retention guidance without promising automatic deletion', async () => {
+    render(
+      <MemoryRouter>
+        <CreateJobWizard isOpen={true} onClose={vi.fn()} tapes={SAMPLE_TAPES} />
+      </MemoryRouter>
+    )
+
+    expect(screen.getByText('Archive (Verified Retention)')).toBeInTheDocument()
+    expect(screen.getByText('Archive & verify on tape (Source retained)')).toBeInTheDocument()
+    expect(screen.queryByText(/FILES ARE REMOVED/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Delete source/i)).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByText('Archive (Verified Retention)'))
+    expect(await screen.findByText(/automatic source deletion is disabled/i)).toBeInTheDocument()
+  })
 })
 
 describe('RestorePage & RestoreWizard review safety and ID tracking', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
-    vi.spyOn(api, 'getSystemStats').mockResolvedValue({ success: true, data: { total_slots: 24 } as any })
-    vi.spyOn(api, 'getTapes').mockResolvedValue({ success: true, data: { tapes: SAMPLE_TAPES as any } })
+    vi.spyOn(api, 'getSystemStats').mockResolvedValue({ success: true, data: { total_slots: 24 } as SystemInfo })
+    vi.spyOn(api, 'getTapes').mockResolvedValue({ success: true, data: { tapes: SAMPLE_TAPES } })
     vi.spyOn(api, 'getSystemMounts').mockResolvedValue({
       success: true,
       data: { mounts: [{ id: 'local', name: 'Restore Root', path: '/var/lib/fossilsafe/RestoreCase', type: 'local' }] },

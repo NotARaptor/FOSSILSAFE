@@ -1,13 +1,52 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CONFIG_PATH="${FOSSILSAFE_CONFIG_PATH:-/etc/fossilsafe/config.json}"
-BACKEND_PORT="${BACKEND_PORT:-5000}"
-UI_PORT="${UI_PORT:-8080}"
-HEADLESS="${HEADLESS:-0}"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
-CURL_BIN="${CURL_BIN:-curl}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_PATH="${FOSSILSAFE_CONFIG_PATH:-/etc/fossilsafe/config.json}"
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+  if [[ -x "${SCRIPT_DIR}/../venv/bin/python" ]]; then
+    PYTHON_BIN="${SCRIPT_DIR}/../venv/bin/python"
+  else
+    PYTHON_BIN="python3"
+  fi
+fi
+CURL_BIN="${CURL_BIN:-curl}"
+
+if [[ -z "${BACKEND_PORT+x}" || -z "${UI_PORT+x}" || -z "${HEADLESS+x}" ]]; then
+  cfg_backend=""
+  cfg_ui=""
+  cfg_headless=""
+  if [[ -r "${CONFIG_PATH}" ]] && command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
+    IFS='|' read -r cfg_backend cfg_ui cfg_headless < <("${PYTHON_BIN}" - "${CONFIG_PATH}" 2>/dev/null <<'PY' || true
+import json
+import sys
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as handle:
+        data = json.load(handle) or {}
+    backend = data.get("backend_port")
+    ui = data.get("ui_port")
+    headless = data.get("headless")
+    b_str = str(int(backend)) if isinstance(backend, (int, float)) or (isinstance(backend, str) and backend.isdigit()) else ""
+    u_str = str(int(ui)) if isinstance(ui, (int, float)) or (isinstance(ui, str) and ui.isdigit()) else ""
+    if isinstance(headless, bool):
+        h_str = "1" if headless else "0"
+    elif isinstance(headless, (int, float)):
+        h_str = "1" if int(headless) else "0"
+    elif isinstance(headless, str) and headless.strip().lower() in ("1", "true", "yes", "0", "false", "no"):
+        h_str = "1" if headless.strip().lower() in ("1", "true", "yes") else "0"
+    else:
+        h_str = ""
+    print(f"{b_str}|{u_str}|{h_str}")
+except Exception:
+    print("||")
+PY
+)
+  fi
+  BACKEND_PORT="${BACKEND_PORT:-${cfg_backend:-5000}}"
+  UI_PORT="${UI_PORT:-${cfg_ui:-443}}"
+  HEADLESS="${HEADLESS:-${cfg_headless:-0}}"
+fi
 
 EXIT_BACKEND_UNREACHABLE=10
 EXIT_UI_UNREACHABLE=11
@@ -153,11 +192,14 @@ fi
 
 api_key_env_set=0
 api_key_env_value=""
-if [[ -v API_KEY ]]; then
+if [[ -n "${API_KEY+x}" ]]; then
   api_key_env_set=1
   api_key_env_value="${API_KEY}"
 fi
-readarray -t api_key_lines < <("${PYTHON_BIN}" "${SCRIPT_DIR}/smoke_test_helpers.py" load-api-key \
+api_key_lines=()
+while IFS= read -r _line; do
+  api_key_lines+=("${_line}")
+done < <("${PYTHON_BIN}" "${SCRIPT_DIR}/smoke_test_helpers.py" load-api-key \
   --config "${CONFIG_PATH}" --env "${api_key_env_value}" --env-set "${api_key_env_set}")
 API_KEY="${api_key_lines[0]:-}"
 API_KEY_ERROR="${api_key_lines[1]:-}"
@@ -267,7 +309,10 @@ else
   status_payload="$("${CURL_BIN}" -fsS --max-time 5 "http://127.0.0.1:${BACKEND_PORT}/api/status")" \
     || fail_with "${EXIT_UNEXPECTED}" "backend unreachable" "Failed to query /api/status without API key"
 fi
-readarray -t library_lines < <("${PYTHON_BIN}" -c '
+library_lines=()
+while IFS= read -r _line; do
+  library_lines+=("${_line}")
+done < <("${PYTHON_BIN}" -c '
 import json
 import sys
 
@@ -288,48 +333,14 @@ if [[ "${changer_detected}" -eq 1 && "${library_status}" == "offline" ]]; then
       fail_with "${EXIT_UNEXPECTED}" "changer permission denied" "Changer permission denied on ${config_changer_path:-/dev/sg1}; run installer fix or apply udev rules; user ${SERVICE_USER:-fossilsafe} must be in fossilsafe-tape group."
     fi
   fi
-  echo "Library offline; attempting recovery + force unload..." >&2
-  "${CURL_BIN}" -fsS --max-time 15 \
-    "${api_header[@]}" \
-    -H "Content-Type: application/json" \
-    -d '{"force_unload": true}' \
-    "http://127.0.0.1:${BACKEND_PORT}/api/library/recover" >/tmp/fossilsafe_recover.out 2>/dev/null || true
-
-  status_payload="$("${CURL_BIN}" -fsS --max-time 5 "${api_header[@]}" "http://127.0.0.1:${BACKEND_PORT}/api/status")" \
-    || fail_with "${EXIT_UNEXPECTED}" "backend unreachable" "Failed to query /api/status after recovery"
-  readarray -t library_lines < <("${PYTHON_BIN}" -c '
-import json
-import sys
-
-data = json.loads(sys.stdin.read())
-online = data.get("library_online")
-error = data.get("library_error") or data.get("library_info", {}).get("error")
-print("online" if online else "offline")
-if error:
-    print(error)
-' <<<"${status_payload}")
-  library_status="${library_lines[0]:-unknown}"
-  library_error="${library_lines[1]:-}"
-
-  if [[ "${library_status}" == "offline" ]]; then
-    echo "Backend status payload after recovery:" >&2
-    echo "${status_payload}" >&2
+  if [[ "${FOSSILSAFE_STRICT_LIBRARY_CHECK:-0}" == "1" ]]; then
     if [[ -n "${library_error}" ]]; then
-      if echo "${library_error}" | grep -qi "permission denied"; then
-        fail_with "${EXIT_UNEXPECTED}" "changer permission denied" "Changer permission denied on ${config_changer_path:-/dev/sg1}; run installer fix or apply udev rules; user ${SERVICE_USER:-fossilsafe} must be in fossilsafe-tape group."
-      fi
+      fail_with "${EXIT_UNEXPECTED}" "changer offline" "Changer offline: ${library_error}"
     fi
-    if [[ "${FOSSILSAFE_STRICT_LIBRARY_CHECK:-0}" == "1" ]]; then
-      if [[ -n "${library_error}" ]]; then
-        fail_with "${EXIT_UNEXPECTED}" "changer offline" "Changer offline: ${library_error}"
-      fi
-      fail_with "${EXIT_UNEXPECTED}" "changer offline" "Changer offline: library_online false"
-    fi
-    echo "Warning: library still offline after recovery; continuing install." >&2
-    if [[ -n "${library_error}" ]]; then
-      echo "Library error: ${library_error}" >&2
-    fi
+    fail_with "${EXIT_UNEXPECTED}" "changer offline" "Changer offline: library_online false"
   fi
+  echo "Warning: tape changer hardware is degraded/offline (${library_error:-library_online false}); automatic recovery and media operations are disabled during checks." >&2
+  echo "Next action: inspect changer power, door lock, SCSI cabling, and device permissions on ${config_changer_path:-/dev/sg*}, or run recovery manually when safe." >&2
 fi
 
 socketio_ok=1

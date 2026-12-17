@@ -4,7 +4,7 @@ import { Tape, api } from "@/lib/api";
 import { formatLocalTimestamp, formatStorageBytes } from "@/lib/format";
 import { isCleaningTape } from "@/lib/media";
 import { cn } from "@/lib/utils";
-import { useDemoMode } from "@/lib/demoMode";
+import { useDemoMode } from "@/lib/demoModeData";
 import { AppIcon } from "@/components/ui/AppIcon";
 import { Modal } from "@/components/ui/Modal";
 
@@ -31,6 +31,36 @@ const MOCK_MANIFEST = [
     { name: 'logs_2023_q4.zip', size: '89MB', icon: 'folder_zip' },
 ];
 
+interface ManifestItem {
+    name: string
+    size: string
+    icon: string
+}
+
+interface ManifestApiFile {
+    filename?: string
+    file_name?: string
+    name?: string
+    file_path?: string
+    size_readable?: string
+    size?: number
+    file_size?: number
+}
+
+interface TapeAlertItem {
+    alert_name?: string
+    severity?: string
+    message?: string
+    created_at?: string
+}
+
+type ExtendedTape = Tape & {
+    drive_source_slot?: number | string
+    is_cleaning?: boolean
+    cleaning_lives?: number | string
+    trust?: string
+}
+
 export function ContextPanel({
     tape,
     isOpen,
@@ -43,15 +73,16 @@ export function ContextPanel({
 }: ContextPanelProps) {
     const navigate = useNavigate();
     const { isDemoMode } = useDemoMode();
-    const [manifest, setManifest] = useState<any[]>([]);
+    const [manifest, setManifest] = useState<ManifestItem[]>([]);
     const [manifestLoading, setManifestLoading] = useState(false);
-    const [alerts, setAlerts] = useState<any[]>([]);
+    const [alerts, setAlerts] = useState<TapeAlertItem[]>([]);
     const [alertsLoading, setAlertsLoading] = useState(false);
     const [activeTab, setActiveTab] = useState<'manifest' | 'health'>('manifest');
     const [eraseOpen, setEraseOpen] = useState(false);
     const [eraseMode, setEraseMode] = useState<EraseMode>('quick');
     const [eraseConfirm, setEraseConfirm] = useState('');
     const [erasing, setErasing] = useState(false);
+    const tapeDetails = tape as ExtendedTape | null;
 
     const formatBytes = (bytes: number | undefined) => {
         if (bytes === undefined || bytes === null) return "Unknown";
@@ -98,7 +129,7 @@ export function ContextPanel({
                         return;
                     }
 
-                    setManifest((res.data.manifest?.files || []).map((f: any) => ({
+                    setManifest((res.data.manifest?.files || []).map((f: ManifestApiFile) => ({
                         name: f.filename || f.file_name || f.name || f.file_path || 'Unknown',
                         size: f.size_readable || (f.size ? `${(f.size / (1024 * 1024)).toFixed(1)}MB` : (f.file_size ? `${(f.file_size / (1024 * 1024)).toFixed(1)}MB` : '0B')),
                         icon: (f.filename || f.file_name || '')?.endsWith('.pdf') ? 'description' :
@@ -109,14 +140,14 @@ export function ContextPanel({
                 } else {
                     setManifest([]);
                 }
-            } catch (err) {
+            } catch {
                 setManifest([]);
             } finally {
                 setManifestLoading(false);
             }
         };
-        fetchManifest();
-    }, [tape?.barcode, isOpen, isDemoMode, tape?.is_cleaning_tape]);
+        void fetchManifest();
+    }, [tape, isOpen, isDemoMode]);
 
     // Fetch alerts
     useEffect(() => {
@@ -144,8 +175,8 @@ export function ContextPanel({
             }
         };
 
-        fetchAlerts();
-    }, [tape?.barcode, isOpen, activeTab, isDemoMode]);
+        void fetchAlerts();
+    }, [tape, isOpen, activeTab, isDemoMode]);
 
     const handleExportManifest = () => {
         if (manifest.length === 0 || !tape) return;
@@ -222,19 +253,19 @@ export function ContextPanel({
                             <div className={cn(
                                 "text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 mt-1",
                                 tape.location_type === 'drive' ? "text-primary" : (
-                                    (tape as any).status === 'offline' || (tape as any).status === 'Offline' ? "text-white" :
-                                        (tape as any).status === 'in_use' || (tape as any).status === 'Busy' ? "text-warning" : "text-primary"
+                                    String(tape.status).toLowerCase() === 'offline' ? "text-white" :
+                                        (tape.status === 'in_use' || String(tape.status) === 'Busy') ? "text-warning" : "text-primary"
                                 )
                             )}>
                                 <div className={cn(
                                     "size-1.5 rounded-full animate-pulse",
                                     tape.location_type === 'drive' ? "bg-primary" : (
-                                        (tape as any).status === 'offline' || (tape as any).status === 'Offline' ? "bg-white/50" :
-                                            (tape as any).status === 'in_use' || (tape as any).status === 'Busy' ? "bg-warning" : "bg-primary"
+                                        String(tape.status).toLowerCase() === 'offline' ? "bg-white/50" :
+                                            (tape.status === 'in_use' || String(tape.status) === 'Busy') ? "bg-warning" : "bg-primary"
                                     )
                                 )}></div>
                                 <span className={tape.location_type === 'drive' ? 'text-primary' : ''}>
-                                    {tape.location_type === 'drive' ? `Drive ${tape.drive_id || (tape as any).drive_source_slot || 0}` : tape.status}
+                                    {tape.location_type === 'drive' ? `Drive ${tape.drive_id || tapeDetails?.drive_source_slot || 0}` : tape.status}
                                 </span>
                             </div>
                         </div>
@@ -260,7 +291,7 @@ export function ContextPanel({
                     </div>
                 )}
 
-                {onLock && !tape.worm_lock && !(tape as any).is_cleaning_tape && !(tape as any).is_cleaning && (
+                {onLock && !tape.worm_lock && !tape.is_cleaning_tape && !tapeDetails?.is_cleaning && (
                     <div className="mb-6">
                         <button
                             onClick={() => onLock(tape.barcode)}
@@ -284,7 +315,7 @@ export function ContextPanel({
                         },
                         {
                             label: 'Remaining Uses',
-                            value: `${(tape as any).cleaning_remaining_uses ?? (tape as any).cleaning_lives ?? '--'}`,
+                            value: `${tape.cleaning_remaining_uses ?? tapeDetails?.cleaning_lives ?? '--'}`,
                             sub: 'Cycles Remaining',
                             color: 'text-primary'
                         },
@@ -309,9 +340,9 @@ export function ContextPanel({
                     )) : [
                         {
                             label: 'Trust Status',
-                            value: (tape.trust_status || (tape as any).trust || 'Unknown').toUpperCase(),
+                            value: (tape.trust_status || tapeDetails?.trust || 'Unknown').toUpperCase(),
                             sub: 'Verification Level',
-                            color: ((tape as any).trust_status || (tape as any).trust) === 'trusted' ? 'text-primary' : ((tape as any).trust_status || (tape as any).trust) === 'untrusted' ? 'text-destructive-text' : 'text-white'
+                            color: (tape.trust_status || tapeDetails?.trust) === 'trusted' ? 'text-primary' : (tape.trust_status || tapeDetails?.trust) === 'untrusted' ? 'text-destructive-text' : 'text-white'
                         },
                         {
                             label: 'Total Capacity',
@@ -541,7 +572,7 @@ export function ContextPanel({
                                 try {
                                     const res = await api.wipeTape(tape.barcode, 0, eraseMode);
                                     if (!res.success) console.error('Erase failed:', res.error);
-                                } catch (err: any) { console.error(err); }
+                                } catch (err: unknown) { console.error(err); }
                                 finally { setErasing(false); setEraseOpen(false); setEraseConfirm(''); }
                             }}>
                                 <div className="flex gap-2">

@@ -45,7 +45,7 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
                     const csrfData = await csrfRes.json();
                     csrfToken = csrfData.data?.csrf_token || csrfData.csrf_token || null;
                 }
-            } catch (e) {
+            } catch {
                 console.warn('Could not parse CSRF token, backend might be starting up');
             }
 
@@ -63,12 +63,19 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
                 })
             })
             
-            let data: any;
+            let data: {
+                success?: boolean;
+                error?: string | { message?: string };
+                require_2fa?: boolean;
+                token?: string;
+                data?: { token?: string; user?: { id: number; username: string; role: string; has_2fa: boolean } };
+                user?: { id: number; username: string; role: string; has_2fa: boolean };
+            };
             const contentType = res.headers.get("content-type") || "";
             if (contentType.includes("application/json")) {
                 try {
                     data = await res.json();
-                } catch (e) {
+                } catch {
                     data = { success: false, error: "FossilSafe backend is starting up or temporarily unavailable. This can take 15-30 seconds during boot. Please wait..." };
                 }
             } else {
@@ -90,11 +97,16 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
             }
 
             if (!res.ok || !data.success) {
-                throw new Error(data.error?.message || data.error || 'Login failed')
+                const errText = typeof data.error === 'string' ? data.error : data.error?.message;
+                throw new Error(errText || 'Login failed');
             }
 
-            localStorage.setItem('token', data.data.token)
-            onLogin(data.data.token, data.data.username, data.data.role)
+            const token = data.data?.token || data.token || '';
+            const userObj = data.data?.user;
+            const uname = userObj?.username || username;
+            const role = userObj?.role || 'operator';
+            localStorage.setItem('token', token);
+            onLogin(token, uname, role);
         } catch (err: unknown) {
             console.error('Login error:', err);
             setError(err instanceof Error ? err.message : 'Login failed')

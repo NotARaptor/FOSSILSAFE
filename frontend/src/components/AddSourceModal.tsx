@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { api } from "@/lib/api"
+import { getErrorMessage } from "@/lib/errors"
 import { cn } from "@/lib/utils"
 import { AppIcon } from "@/components/ui/AppIcon"
 import { Modal } from "@/components/ui/Modal"
@@ -15,7 +16,7 @@ type SourceType = 'smb' | 'nfs' | 's3' | 'ssh' | 'rsync' | 'local'
 export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSourceModalProps) {
     const [name, setName] = useState('')
     const [type, setType] = useState<SourceType>('smb')
-    const [config, setConfig] = useState<any>({})
+    const [config, setConfig] = useState<Record<string, string>>({})
     const [loading, setLoading] = useState(false)
     const [testing, setTesting] = useState(false)
     const [error, setError] = useState('')
@@ -40,7 +41,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
     if (!isOpen) return null
 
     const handleConfigChange = (key: string, value: string) => {
-        setConfig((prev: any) => ({ ...prev, [key]: value }))
+        setConfig((prev) => ({ ...prev, [key]: value }))
     }
 
     const handleTest = async () => {
@@ -58,7 +59,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                 setTestResult({ success: false, message: res.error || 'Connection failed' })
             }
         } catch (err) {
-            setTestResult({ success: false, message: 'Network error' })
+            setTestResult({ success: false, message: getErrorMessage(err, 'Network error') })
         } finally {
             setTesting(false)
         }
@@ -87,7 +88,7 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                 setError(res.error || 'Failed to create source')
             }
         } catch (err) {
-            setError('Network error')
+            setError(getErrorMessage(err, 'Network error'))
         } finally {
             setLoading(false)
         }

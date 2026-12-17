@@ -1,30 +1,16 @@
-import { createContext, useContext, useState, useEffect, ReactNode } from 'react'
-
-interface User {
-    id: number
-    username: string
-    role: string
-    has_2fa: boolean
-}
-
-interface AuthContextType {
-    user: User | null
-    token: string | null
-    isAuthenticated: boolean
-    isLoading: boolean
-    login: (token: string, user: User) => void
-    logout: () => void
-    checkAuth: () => Promise<boolean>
-}
-
-const AuthContext = createContext<AuthContextType | null>(null)
+import { useState, useEffect, useCallback, ReactNode } from 'react'
+import { AuthContext, AuthUser } from './authStore'
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-    const [user, setUser] = useState<User | null>(null)
-    const [token, setToken] = useState<string | null>(() => localStorage.getItem('token'))
+    const [user, setUser] = useState<AuthUser | null>(null)
+    const [token, setToken] = useState<string | null>(() =>
+        typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function'
+            ? localStorage.getItem('token')
+            : null
+    )
     const [isLoading, setIsLoading] = useState(true)
 
-    const checkAuth = async (): Promise<boolean> => {
+    const checkAuth = useCallback(async (): Promise<boolean> => {
         let storedToken = localStorage.getItem('token')
         if (!storedToken) {
             const cookieMatch = document.cookie.match(/(?:^|;\s*)sso_token=([^;]+)/)
@@ -66,9 +52,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         setIsLoading(false)
         return false
-    }
+    }, [])
 
-    const login = (newToken: string, newUser: User) => {
+    const login = (newToken: string, newUser: AuthUser) => {
         localStorage.setItem('token', newToken)
         setToken(newToken)
         setUser(newUser)
@@ -105,15 +91,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     useEffect(() => {
-        checkAuth()
+        let cancelled = false
+        queueMicrotask(() => {
+            if (!cancelled) {
+                void checkAuth()
+            }
+        })
         const onUnauthorized = () => {
             localStorage.removeItem('token')
             setToken(null)
             setUser(null)
         }
         window.addEventListener('fossilsafe:unauthorized', onUnauthorized)
-        return () => window.removeEventListener('fossilsafe:unauthorized', onUnauthorized)
-    }, [])
+        return () => {
+            cancelled = true
+            window.removeEventListener('fossilsafe:unauthorized', onUnauthorized)
+        }
+    }, [checkAuth])
 
     return (
         <AuthContext.Provider value={{
@@ -128,12 +122,4 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             {children}
         </AuthContext.Provider>
     )
-}
-
-export function useAuth() {
-    const context = useContext(AuthContext)
-    if (!context) {
-        throw new Error('useAuth must be used within an AuthProvider')
-    }
-    return context
 }

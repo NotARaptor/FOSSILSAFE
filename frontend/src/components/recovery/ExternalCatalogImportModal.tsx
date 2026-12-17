@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
-import { useDemoMode } from "@/lib/demoMode"
+import { useDemoMode } from "@/lib/demoModeData"
 import { isEligibleDataTape } from "@/lib/media"
 import { AppIcon } from "@/components/ui/AppIcon"
 import { Modal } from "@/components/ui/Modal"

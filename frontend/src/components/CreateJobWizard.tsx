@@ -1,9 +1,10 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useCallback } from "react"
 import { Link } from "react-router-dom"
 
 import { cn, format_bytes } from "@/lib/utils"
-import { api, type Tape } from "@/lib/api"
-import { useDemoMode } from "@/lib/demoMode"
+import { api, type Tape, type SourceItem, type CatalogFileRecord } from "@/lib/api"
+import { getErrorMessage } from "@/lib/errors"
+import { useDemoMode } from "@/lib/demoModeData"
 import { isEligibleDataTape, validateTapeForOperation } from "@/lib/media"
 import BrowserUploadStep from "./BrowserUploadStep"
 import { TapeSelect } from "./TapeSelect"
@@ -23,10 +24,10 @@ interface CreateJobWizardProps {
 const JOB_TYPES: Array<{ id: JobType; label: string; icon: string; description: string; detail: string; risk: 'low' | 'high' | 'neutral' }> = [
     {
         id: 'archive',
-        label: 'Archive (Move)',
+        label: 'Archive (Verified Retention)',
         icon: 'inventory_2',
-        description: 'Move data to tape (Delete source)',
-        detail: 'MOVES data to tape. FILES ARE REMOVED from source after verification. Use for long-term storage of finished projects.',
+        description: 'Archive & verify on tape (Source retained)',
+        detail: 'Archives data to tape with mandatory verification. Under current fail-closed safety, automatic source deletion is disabled for local and SMB sources; verified files are retained on disk and logged with retention warnings for manual cleanup.',
         risk: 'high'
     },
     {
@@ -55,6 +56,44 @@ const JOB_TYPES: Array<{ id: JobType; label: string; icon: string; description: 
     },
 ]
 
+interface PreflightResults {
+    result?: {
+        valid?: boolean
+        errors?: string[]
+        message?: string
+        estimates?: {
+            sufficient_tapes?: boolean
+            available_tapes?: number
+            tapes_needed_compressed?: number
+            total_bytes?: number
+        }
+    }
+    passed?: boolean
+    errors?: string[]
+    warnings?: string[]
+    estimated_size?: number
+    estimated_files?: number
+    tape_capacity_bytes?: number
+    tape_free_bytes?: number
+}
+
+interface HookItem {
+    id?: number | string
+    name: string
+    command?: string
+    [key: string]: unknown
+}
+
+interface CapacityValidationResult {
+    sufficient?: boolean
+    total_available?: number
+    shortage?: number
+    fits?: boolean
+    required_bytes?: number
+    available_bytes?: number
+    message?: string
+}
+
 export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = [] }: CreateJobWizardProps) {
     const [step, setStep] = useState<WizardStep>('type')
     const [jobType, setJobType] = useState<JobType | null>(null)
@@ -62,7 +101,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
     const [selectedSourceId, setSelectedSourceId] = useState<string | number | null>(null)
     const [sourceTab, setSourceTab] = useState<'managed' | 'manual' | 'upload'>('managed')
     const [uploadGroupId, setUploadGroupId] = useState('')
-    const [sources, setSources] = useState<any[]>([])
+    const [sources, setSources] = useState<SourceItem[]>([])
     const [selectedTape, setSelectedTape] = useState('')
     const [compression, setCompression] = useState(true)
     const [encryption, setEncryption] = useState<'none' | 'software' | 'hardware'>('none')
@@ -72,13 +111,13 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
     const [statusNotice, setStatusNotice] = useState('')
     const [formatConfirmBarcode, setFormatConfirmBarcode] = useState<string | null>(null)
     const [confirmArchive, setConfirmArchive] = useState(false)
-    const [preflightResults, setPreflightResults] = useState<any>(null)
+    const [preflightResults, setPreflightResults] = useState<PreflightResults | null>(null)
     const [isPreflighting, setIsPreflighting] = useState(false)
-    const [availableHooks, setAvailableHooks] = useState<{ pre: any[], post: any[] }>({ pre: [], post: [] })
+    const [availableHooks, setAvailableHooks] = useState<{ pre: HookItem[], post: HookItem[] }>({ pre: [], post: [] })
     const [preHook, setPreHook] = useState('')
     const [postHook, setPostHook] = useState('')
     const [estimatedSize, setEstimatedSize] = useState<number | null>(null)
-    const [capacityResult, setCapacityResult] = useState<any>(null)
+    const [capacityResult, setCapacityResult] = useState<CapacityValidationResult | null>(null)
     const [isValidatingCapacity, setIsValidatingCapacity] = useState(false)
     const { isDemoMode } = useDemoMode()
 
@@ -164,7 +203,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
     const currentStepIndex = Math.max(0, steps.indexOf(step))
     const progress = ((currentStepIndex + 1) / steps.length) * 100
 
-    const resetOperationState = () => {
+    const resetOperationState = useCallback(() => {
         setSourcePath('')
         setSelectedSourceId(null)
         setSourceTab('managed')
@@ -180,13 +219,13 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
         setEstimatedSize(null)
         setCapacityResult(null)
         setError('')
-    }
+    }, [])
 
-    const resetWizard = () => {
+    const resetWizard = useCallback(() => {
         setStep('type')
         setJobType(null)
         resetOperationState()
-    }
+    }, [resetOperationState])
 
     const handleSelectJobType = (nextType: JobType) => {
         if (jobType !== nextType) {
@@ -197,9 +236,9 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
 
     useEffect(() => {
         if (!isOpen) {
-            resetWizard()
+            queueMicrotask(() => resetWizard())
         }
-    }, [isOpen])
+    }, [isOpen, resetWizard])
 
     const handleClose = () => {
         resetWizard()
@@ -263,8 +302,8 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                 }
 
                 handleChangeStep(1)
-            } catch (e: any) {
-                setError(e.message || "Failed to validate source")
+            } catch (e: unknown) {
+                setError(getErrorMessage(e, "Failed to validate source"))
             } finally {
                 setIsLoading(false)
             }
@@ -301,7 +340,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
             } else {
                 setStep('hooks') // Still proceed even if fetch fails
             }
-        } catch (e) {
+        } catch {
             setStep('hooks')
         } finally {
             setIsLoading(false)
@@ -328,8 +367,8 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
             } else {
                 throw new Error(res.error || "Preflight failed")
             }
-        } catch (e: any) {
-            setError(e.message || "Preflight failed")
+        } catch (e: unknown) {
+            setError(getErrorMessage(e, "Preflight failed"))
         } finally {
             setIsPreflighting(false)
         }
@@ -396,8 +435,8 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
             } else {
                 throw new Error(res.error || "Format failed")
             }
-        } catch (e: any) {
-            setError(e.message || "Format failed")
+        } catch (e: unknown) {
+            setError(getErrorMessage(e, "Format failed"))
         } finally {
             setIsLoading(false)
         }
@@ -429,9 +468,9 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                     throw new Error(`No cataloged files found on tape ${selectedTape} to restore`)
                 }
                 const res = await api.initiateRestore({
-                    files: tapeFiles.map((f: any) => ({
+                    files: tapeFiles.map((f: CatalogFileRecord) => ({
                         ...(f.id != null ? { id: f.id } : {}),
-                        file_path: f.file_path_on_tape || f.file_path
+                        file_path: f.file_path_on_tape || f.file_path || ''
                     })),
                     destination: sourcePath,
                     tape_barcode: selectedTape,
@@ -674,7 +713,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                         key={source.id}
                                                         onClick={() => {
                                                             setSelectedSourceId(source.id);
-                                                            setSourcePath(source.config.path || (source.config.bucket ? `s3://${source.config.bucket}` : ''));
+                                                            setSourcePath(source.config?.path || (source.config?.bucket ? `s3://${source.config.bucket}` : ''));
                                                         }}
                                                         className={cn(
                                                             "flex items-center gap-3 p-3 rounded border text-left transition-all",
@@ -697,7 +736,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                         <div>
                                                             <div className="text-xs font-bold text-white mb-0.5">{source.name}</div>
                                                             <div className="text-[10px] text-[#a1a1aa] font-mono truncate max-w-[200px] flex items-center gap-1">
-                                                                {source.config.path || source.config.bucket || 'No path configured'}
+                                                                {source.config?.path || source.config?.bucket || 'No path configured'}
                                                             </div>
                                                         </div>
                                                         {selectedSourceId === source.id && (
@@ -865,14 +904,14 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                     {isValidatingCapacity && <span className="text-[8px] animate-pulse text-primary font-mono">CALCULATING...</span>}
                                                 </div>
                                                 <div className="text-[10px] text-[#a1a1aa] mt-1">
-                                                    Source: <span className="font-mono text-[#a1a1aa]">{format_bytes(estimatedSize)}</span>
+                                                    Source: <span className="font-mono text-[#a1a1aa]">{format_bytes(estimatedSize || 0)}</span>
                                                     <span className="mx-2 opacity-30">|</span>
                                                     Selectable: <span className="font-mono text-[#a1a1aa]">{format_bytes(capacityResult?.total_available || 0)}</span>
                                                 </div>
                                                 {!isValidatingCapacity && capacityResult && !capacityResult.sufficient && (
                                                     <div className="text-[10px] text-destructive-text font-bold mt-1.5 flex items-center gap-1">
                                                         <AppIcon name="error" className="text-[12px]" />
-                                                        INSUFFICIENT SPACE: Need {format_bytes(capacityResult.shortage)} more.
+                                                        INSUFFICIENT SPACE: Need {format_bytes(capacityResult.shortage || 0)} more.
                                                     </div>
                                                 )}
                                                 {!isValidatingCapacity && capacityResult?.sufficient && (
@@ -992,7 +1031,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                 <div className="flex items-center gap-6">
                                                     <div className="flex flex-col">
                                                         <span className="text-[8px] font-bold text-[#a1a1aa] uppercase tracking-tight">Total Est. Size</span>
-                                                        <span className="text-sm font-mono text-white font-bold">{format_bytes(preflightResults.result?.estimates?.total_bytes)}</span>
+                                                        <span className="text-sm font-mono text-white font-bold">{format_bytes(preflightResults.result?.estimates?.total_bytes || 0)}</span>
                                                     </div>
                                                     <div className="h-8 w-px bg-[#27272a]"></div>
                                                     <div className="flex flex-col">
@@ -1096,15 +1135,15 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                 <div className="space-y-2">
                                     <div className="text-[10px] font-bold text-[#a1a1aa] uppercase tracking-wider px-1">Encryption Mode</div>
                                     <div className="grid grid-cols-3 gap-2">
-                                        {[
+                                        {([
                                             { id: 'none', label: 'None', icon: 'lock_open' },
                                             { id: 'software', label: 'Software', icon: 'enhanced_encryption' },
                                             { id: 'hardware', label: 'Hardware', icon: 'key' }
-                                        ].map((type) => (
+                                        ] as const).map((type) => (
                                             <button
                                                 key={type.id}
                                                 type="button"
-                                                onClick={() => setEncryption(type.id as any)}
+                                                onClick={() => setEncryption(type.id)}
                                                 className={cn(
                                                     "flex flex-col items-center justify-center p-2 rounded border transition-all gap-1",
                                                     encryption === type.id
@@ -1173,18 +1212,18 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
 
                             {/* Archive Warning */}
                             {jobType === 'archive' && (
-                                <div className="p-4 bg-destructive/5 border border-destructive/20 rounded-lg">
+                                <div className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-lg">
                                     <label className="flex items-start gap-4 cursor-pointer">
                                         <input
                                             type="checkbox"
                                             checked={confirmArchive}
                                             onChange={(e) => setConfirmArchive(e.target.checked)}
-                                            className="mt-1 accent-destructive"
+                                            className="mt-1 accent-primary"
                                         />
                                         <div>
-                                            <div className="text-[10px] font-bold text-destructive uppercase tracking-widest mb-1">Destructive Confirmation</div>
-                                            <p className="text-[10px] text-destructive/70 leading-relaxed font-medium">
-                                                I understand that all source files will be **deleted** from disk after the archive is verified on tape.
+                                            <div className="text-[10px] font-bold text-amber-300 uppercase tracking-widest mb-1">Archive Policy Confirmation</div>
+                                            <p className="text-[10px] text-amber-200/90 leading-relaxed font-medium">
+                                                I authorize the Archive policy and record operator acknowledgment. Automatic source deletion is currently disabled under fail-closed safety (source files are retained with audit warnings after verification; manual cleanup is required).
                                             </p>
                                         </div>
                                     </label>

@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react"
 import { api, Tape } from "@/lib/api"
-import { useDemoMode } from "@/lib/demoMode"
+import { useDemoMode } from "@/lib/demoModeData"
 import { isEligibleDataTape } from "@/lib/media"
 import CatalogRebuildWizard from "@/components/recovery/CatalogRebuildWizard"
 import EmergencyDumpModal from "@/components/recovery/EmergencyDumpModal"

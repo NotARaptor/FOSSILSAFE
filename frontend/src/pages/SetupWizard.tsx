@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react"
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
+import { getErrorMessage } from "@/lib/errors"
 import { QRCodeSVG } from "qrcode.react"
 import { AppIcon } from "@/components/ui/AppIcon"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
@@ -111,7 +112,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
         try {
             // Include API Key if in secure mode
-            const payload: any = { username, password }
+            const payload: { username: string; password: string; api_key?: string } = { username, password }
             if (setupMode === 'secure') {
                 payload.api_key = apiKey
             }
@@ -153,8 +154,8 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             } else {
                 throw new Error(res.error || "Failed to generate 2FA")
             }
-        } catch (e: any) {
-            setError(e.message)
+        } catch (e: unknown) {
+            setError(getErrorMessage(e, "Failed to generate 2FA"))
         } finally {
             setIsLoading(false)
         }
@@ -173,8 +174,8 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             } else {
                 setError(res.error || "Invalid code")
             }
-        } catch (e: any) {
-            setError(e.message || "Failed to verify 2FA")
+        } catch (e: unknown) {
+            setError(getErrorMessage(e, "Failed to verify 2FA"))
         } finally {
             setIsLoading(false)
         }
@@ -215,8 +216,8 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             } else {
                 setError(res.error || "Failed to start tape initialization")
             }
-        } catch (e: any) {
-            setError(e.message || "Failed to start tape initialization")
+        } catch (e: unknown) {
+            setError(getErrorMessage(e, "Failed to start tape initialization"))
         } finally {
             setIsLoading(false)
         }

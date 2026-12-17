@@ -97,12 +97,133 @@ export interface Snapshot {
     created_at: string
 }
 
+export interface SystemInfo {
+    version?: string
+    hostname?: string
+    uptime?: number
+    load_avg?: [number, number, number]
+    hardware_available?: boolean
+    hardware_reason?: string | null
+    cpu_percent?: number
+    ram_percent?: number
+    memory_percent?: number
+    cache_disk_percent?: number
+    disk_percent?: number
+    total_capacity_bytes?: number
+    used_capacity_bytes?: number
+    tapes_online?: number
+    total_slots?: number
+    mailslot_enabled?: boolean
+    mailslot_count?: number
+    drives?: { total: number; busy: number }
+    jobs?: { active: number }
+    library_info?: { name?: string; slots?: number; drive_only?: boolean }
+}
+
+export interface Drive {
+    id: string
+    type: string
+    serial?: string
+    status: 'idle' | 'busy' | 'error' | 'offline' | 'reading' | 'writing'
+    current_tape?: string
+    head_hours?: number
+    cleaning_needed?: boolean
+}
+
+export interface NotificationSettings {
+    smtp?: { enabled?: boolean; host?: string; port?: number; user?: string; password?: string; encryption?: string }
+    webhook?: { enabled?: boolean; webhook_url?: string; webhook_type?: string }
+    snmp?: { enabled?: boolean; target_host?: string; port?: number; community?: string }
+}
+
+export interface ScheduleRecord {
+    id: string | number
+    name: string
+    cron: string
+    job_type?: string
+    source_id?: string | number
+    compression?: string
+    enabled?: boolean
+    last_run?: string
+    next_run?: string
+    archival_policy?: string
+    confirm_archive_delete?: boolean
+}
+
+export interface SourceItem {
+    id: number
+    name: string
+    type?: string
+    source_type?: string
+    source_path?: string
+    config?: Record<string, string | undefined>
+    created_at?: string
+}
+
+export interface DiagnosticReportRecord {
+    id: number
+    timestamp: string
+    created_at?: string
+    overall?: string
+    overall_status?: 'pass' | 'fail' | 'warning' | string
+    status?: string
+    summary: string
+    checks?: Array<{ name: string; status: string; message: string }>
+    report_json_path?: string
+    report_text_path?: string
+}
+
+export interface LibraryRebuildSummary {
+    tapes_scanned: number
+    catalogs_found: number
+    backup_sets: number
+    total_files: number
+    total_bytes: number
+    trust_summary?: { trusted: number; partial: number; untrusted: number }
+}
+
+export interface CatalogFileRecord {
+    id?: number
+    filename?: string
+    file_name?: string
+    name?: string
+    file_path?: string
+    file_path_on_tape?: string
+    file_size?: number
+    size?: number
+    size_readable?: string
+    created_at?: string
+    archived_at?: string
+    job_id?: number
+    backup_job_id?: number
+    snapshot_id?: number
+    tape_barcode?: string
+    barcode?: string
+    is_encrypted?: boolean
+    checksum?: string
+}
+
+export interface TapeAlertRecord {
+    alert_name?: string
+    severity?: string
+    message?: string
+    created_at?: string
+}
+
+export interface WebhookRecord {
+    id: number
+    name: string
+    url: string
+    event_types: string[]
+    created_at?: string
+}
+
 export interface GraphNode {
     id: string
     type: 'set' | 'snapshot' | 'tape'
     label: string
     trust?: 'verified' | 'online' | 'unknown' | 'partial' | 'untrusted'
-    data?: any
+    data?: Record<string, unknown>
 }
 
 export interface GraphEdge {
@@ -127,6 +248,14 @@ export class ApiClient {
         } catch {
             return null
         }
+    }
+
+    private extractErrorMessage(err: unknown, fallback: string): string {
+        if (typeof err === 'string' && err) return err
+        if (err && typeof err === 'object' && 'message' in err && typeof err.message === 'string' && err.message) {
+            return err.message
+        }
+        return fallback
     }
 
     private async request<T>(
@@ -161,12 +290,20 @@ export class ApiClient {
                 credentials: 'include'
             })
 
-            let data: any;
+            let data: {
+                error?: string | { message?: string; code?: string };
+                code?: string;
+                detail?: string;
+                message?: string;
+                data?: unknown;
+                success?: boolean;
+                [key: string]: unknown;
+            };
             const contentType = res.headers?.get?.("content-type") || "";
             if (contentType.includes("application/json")) {
                 try {
                     data = await res.json();
-                } catch (e) {
+                } catch {
                     data = { error: "FossilSafe backend is starting up or temporarily unavailable. This can take 15-30 seconds during boot. Please wait..." };
                 }
             } else {
@@ -190,14 +327,14 @@ export class ApiClient {
                             window.dispatchEvent(new CustomEvent('fossilsafe:unauthorized'));
                         }
                     }
-                    return { success: false, error: data.error?.message || data.error || 'Session expired' };
+                    return { success: false, error: this.extractErrorMessage(data.error, 'Session expired') };
                 }
 
                 return {
                     success: false,
-                    error: data.error?.message || data.error || 'Request failed',
-                    code: data.code,
-                    detail: data.detail
+                    error: this.extractErrorMessage(data.error, 'Request failed'),
+                    code: typeof data.code === 'string' ? data.code : undefined,
+                    detail: typeof data.detail === 'string' ? data.detail : undefined
                 }
             }
 
@@ -231,7 +368,7 @@ export class ApiClient {
         return this.request<T>(endpoint, { ...options, method: 'GET' })
     }
 
-    async post<T>(endpoint: string, body?: any, options: RequestInit = {}) {
+    async post<T>(endpoint: string, body?: unknown, options: RequestInit = {}) {
         return this.request<T>(endpoint, {
             ...options,
             method: 'POST',
@@ -239,7 +376,7 @@ export class ApiClient {
         })
     }
 
-    async put<T>(endpoint: string, body?: any, options: RequestInit = {}) {
+    async put<T>(endpoint: string, body?: unknown, options: RequestInit = {}) {
         return this.request<T>(endpoint, {
             ...options,
             method: 'PUT',
@@ -270,7 +407,7 @@ export class ApiClient {
         return res
     }
 
-    async setup(data: any) {
+    async setup(data: { username: string; password: string; api_key?: string }) {
         return this.request<{ token: string; username: string; role: string; has_2fa: boolean }>('/api/auth/setup', {
             method: 'POST',
             body: JSON.stringify(data)
@@ -315,10 +452,10 @@ export class ApiClient {
     }
 
     async getNotificationSettings() {
-        return this.request<{ settings: any }>(`/api/notifications/settings`)
+        return this.request<{ settings: NotificationSettings }>(`/api/notifications/settings`)
     }
 
-    async updateNotificationSettings(settings: any) {
+    async updateNotificationSettings(settings: NotificationSettings) {
         return this.request<void>(`/api/notifications/settings`, {
             method: 'POST',
             body: JSON.stringify(settings)
@@ -350,7 +487,7 @@ export class ApiClient {
         client_id: string;
         client_secret: string;
     }) {
-        return this.request<{ message: string; config: any }>('/api/auth/sso/config', {
+        return this.request<{ message: string; config: Record<string, unknown> }>('/api/auth/sso/config', {
             method: 'POST',
             body: JSON.stringify(config)
         })
@@ -365,7 +502,7 @@ export class ApiClient {
         }
         return this.request<{
             jobs: Job[]
-            total: number
+            total?: number
             counts?: { active: number; history: number; all: number }
             limit?: number
             offset?: number
@@ -392,18 +529,36 @@ export class ApiClient {
     }
 
     async runPreflight(jobData: Partial<Job>) {
-        return this.request<any>('/api/jobs/preflight', {
+        return this.request<{
+            result?: {
+                valid?: boolean
+                errors?: string[]
+                message?: string
+            }
+        }>('/api/jobs/preflight', {
             method: 'POST',
             body: JSON.stringify(jobData)
         })
     }
 
     async getHooks() {
-        return this.request<{ pre: any[]; post: any[] }>('/api/jobs/hooks')
+        return this.request<{ pre: Array<Record<string, unknown> & { name: string }>; post: Array<Record<string, unknown> & { name: string }> }>('/api/jobs/hooks')
     }
 
     async runDryRun(jobData: Partial<Job>) {
-        return this.request<{ result: any }>('/api/jobs/dryrun', {
+        return this.request<{
+            result: {
+                valid: boolean
+                errors?: string[]
+                message?: string
+                estimates?: {
+                    sufficient_tapes?: boolean
+                    available_tapes?: number
+                    tapes_needed_compressed?: number
+                    total_bytes?: number
+                }
+            }
+        }>('/api/jobs/dryrun', {
             method: 'POST',
             body: JSON.stringify(jobData)
         })
@@ -411,10 +566,10 @@ export class ApiClient {
 
     // Schedules
     async getSchedules() {
-        return this.request<{ schedules: any[] }>('/api/schedules')
+        return this.request<{ schedules: ScheduleRecord[] }>('/api/schedules')
     }
 
-    async createSchedule(scheduleData: any) {
+    async createSchedule(scheduleData: Partial<ScheduleRecord> & Record<string, unknown>) {
         return this.request<{ schedule_id: string }>('/api/schedules', {
             method: 'POST',
             body: JSON.stringify(scheduleData)
@@ -425,7 +580,7 @@ export class ApiClient {
         return this.request<void>(`/api/schedules/${scheduleId}`, { method: 'DELETE' })
     }
 
-    async updateSchedule(scheduleId: string, scheduleData: any) {
+    async updateSchedule(scheduleId: string | number, scheduleData: Partial<ScheduleRecord> & Record<string, unknown>) {
         return this.request<{ message: string }>(`/api/schedules/${scheduleId}`, {
             method: 'PUT',
             body: JSON.stringify(scheduleData)
@@ -434,9 +589,9 @@ export class ApiClient {
 
     // Tapes
     async getTapes() {
-        const res = await this.request<{ tapes: any[] }>('/api/tapes')
+        const res = await this.request<{ tapes: Array<Tape & { slot?: number }> }>('/api/tapes')
         if (res.success && res.data?.tapes) {
-            res.data.tapes = res.data.tapes.map((t: any) => ({
+            res.data.tapes = res.data.tapes.map((t) => ({
                 ...t,
                 // Only map slot→slot_number for tapes physically in a slot.
                 // Drive tapes keep slot_number undefined so they don't appear in the matrix.
@@ -489,7 +644,7 @@ export class ApiClient {
         })
     }
 
-    async moveTape(source: any, destination: any) {
+    async moveTape(source: Record<string, unknown>, destination: Record<string, unknown>) {
         return this.request<{ job_id: number }>('/api/tape/move', {
             method: 'POST',
             body: JSON.stringify({ source, destination })
@@ -518,18 +673,18 @@ export class ApiClient {
     }
 
     async getTapeManifest(barcode: string) {
-        return this.request<{ manifest: any }>(`/api/tapes/${barcode}/manifest`)
+        return this.request<{ manifest: { is_cleaning_media?: boolean; files?: CatalogFileRecord[] } }>(`/api/tapes/${barcode}/manifest`)
     }
 
     async getTapeAlerts(barcode: string, limit = 50) {
-        return this.request<{ alerts: any[] }>(`/api/tapes/${barcode}/alerts?limit=${limit}`)
+        return this.request<{ alerts: TapeAlertRecord[] }>(`/api/tapes/${barcode}/alerts?limit=${limit}`)
     }
 
     async getCalibrationInfo() {
         return this.request<{
             potential_logical_paths: string[],
             physical_drive_count: number,
-            inventory: any[],
+            inventory: Array<Tape & { slot?: number }>,
             current_mapping: Record<string, string>
         }>('/api/library/calibration/info')
     }
@@ -587,19 +742,19 @@ export class ApiClient {
     }
 
     async verifyTape(barcode: string, encryptionPassword?: string) {
-        return this.request<any>('/api/restore/verify-tape', {
+        return this.request<{ verified?: boolean; verified_count?: number; failed_count?: number; message?: string; summary_text?: string }>('/api/restore/verify-tape', {
             method: 'POST',
             body: JSON.stringify({ barcode, encryption_password: encryptionPassword })
         })
     }
 
     async getRestoreJobs(limit = 50) {
-        return this.request<{ jobs: any[] }>(`/api/restore/jobs?limit=${limit}`)
+        return this.request<{ jobs: Job[] }>(`/api/restore/jobs?limit=${limit}`)
     }
 
     // Audit
     async getAuditLog(limit = 100, offset = 0) {
-        return this.request<{ entries: Record<string, unknown>[]; limit: number; offset: number }>(
+        return this.request<{ entries: Array<{ id?: number; created_at?: string; timestamp?: string; username: string; action: string; detail: string; details?: string; message?: string }>; limit?: number; offset?: number }>(
             `/api/audit?limit=${limit}&offset=${offset}`
         )
     }
@@ -609,20 +764,23 @@ export class ApiClient {
     }
 
     async getComplianceStats() {
-        return this.request<any>('/api/audit/compliance-stats')
+        return this.request<Record<string, unknown>>('/api/audit/compliance-stats')
     }
 
     async getComplianceReport() {
-        return this.request<any>('/api/audit/compliance-report')
+        return this.request<Record<string, unknown>>('/api/audit/compliance-report')
     }
 
     // Logs
     async getLogs(params: { level?: string; category?: string; limit?: number; offset?: number; since_id?: string }) {
-        const query = new URLSearchParams(params as any).toString()
-        return this.request<any>(`/api/logs?${query}`)
+        const searchParams = new URLSearchParams()
+        Object.entries(params).forEach(([k, v]) => {
+            if (v !== undefined && v !== null) searchParams.set(k, String(v))
+        })
+        return this.request<{ logs?: unknown[] }>(`/api/logs?${searchParams.toString()}`)
     }
 
-    async logFrontendError(data: { level: string; message: string; category?: string; details?: any }) {
+    async logFrontendError(data: { level: string; message: string; category?: string; details?: unknown }) {
         return this.request<void>('/api/frontend/log', {
             method: 'POST',
             body: JSON.stringify(data)
@@ -637,7 +795,7 @@ export class ApiClient {
     }
 
     async getLogStats() {
-        return this.request<any>('/api/logs/stats')
+        return this.request<Record<string, unknown>>('/api/logs/stats')
     }
 
     // Dashboard / System Status
@@ -661,7 +819,7 @@ export class ApiClient {
 
     async getPredictiveDriveHealth() {
         return this.request<{
-            data: Record<string, {
+            data?: Record<string, {
                 drive_id: string;
                 device_path?: string;
                 score: number;
@@ -674,17 +832,7 @@ export class ApiClient {
     }
 
     async getSystemStats() {
-        return this.request<{
-            cpu_percent: number;
-            ram_percent: number;
-            cache_disk_percent: number;
-            total_capacity_bytes: number;
-            used_capacity_bytes: number;
-            tapes_online: number;
-            total_slots: number;
-            mailslot_enabled: boolean;
-            mailslot_count: number;
-        }>('/api/system/stats')
+        return this.request<SystemInfo>('/api/system/stats')
     }
 
     async getMailSlotConfig() {
@@ -716,7 +864,7 @@ export class ApiClient {
         }>('/api/kms/config')
     }
 
-    async updateKMSConfig(config: any) {
+    async updateKMSConfig(config: { type: 'local' | 'vault'; vault_addr?: string; mount_path?: string; vault_token?: string }) {
         return this.request<{ message: string }>('/api/kms/config', {
             method: 'POST',
             body: JSON.stringify(config)
@@ -740,7 +888,7 @@ export class ApiClient {
         }>('/api/system/streaming')
     }
 
-    async updateStreamingConfig(config: any) {
+    async updateStreamingConfig(config: { enabled: boolean; max_queue_size_gb: number; max_queue_files: number; producer_threads: number }) {
         return this.request<{ message: string }>('/api/system/streaming', {
             method: 'POST',
             body: JSON.stringify(config)
@@ -764,18 +912,18 @@ export class ApiClient {
 
     // Catalog & Files
     async searchFiles(params: { query?: string; job_id?: number; tape_barcode?: string; extension?: string; limit?: number; offset?: number }) {
-        return this.request<{ files: any[]; total: number; count?: number; limit: number; offset: number; has_more?: boolean }>('/api/files/search', {
+        return this.request<{ files: CatalogFileRecord[]; total: number; count?: number; limit: number; offset: number; has_more?: boolean }>('/api/files/search', {
             method: 'POST',
             body: JSON.stringify(params)
         })
     }
 
     async getFilesByTape(barcode: string) {
-        return this.request<{ files: any[]; count: number }>(`/api/files/by-tape/${barcode}`)
+        return this.request<{ files: CatalogFileRecord[]; count: number }>(`/api/files/by-tape/${barcode}`)
     }
 
     async getFilesByJob(jobId: number) {
-        return this.request<{ files: any[]; count: number }>(`/api/files/by-job/${jobId}`)
+        return this.request<{ files: CatalogFileRecord[]; count: number }>(`/api/files/by-job/${jobId}`)
     }
 
     async exportCatalog(tapeBarcode: string) {
@@ -786,13 +934,13 @@ export class ApiClient {
     }
 
     async importCatalog(tapeBarcode: string) {
-        return this.request<{ message: string; catalog_info: any }>('/api/catalog/import', {
+        return this.request<{ message: string; catalog_info: { backup_sets?: number; total_files?: number; [key: string]: unknown } }>('/api/catalog/import', {
             method: 'POST',
             body: JSON.stringify({ tape_barcode: tapeBarcode })
         })
     }
     async importCatalogFile(catalog: Record<string, unknown>, allowUntrusted = false) {
-        return this.request<{ message: string; catalog_info: any }>('/api/catalog/import-file', {
+        return this.request<{ message: string; catalog_info: { backup_sets?: number; total_files?: number; [key: string]: unknown } }>('/api/catalog/import-file', {
             method: 'POST',
             body: JSON.stringify({ catalog, allow_untrusted: allowUntrusted })
         })
@@ -805,7 +953,7 @@ export class ApiClient {
 
     // Disaster Recovery
     async scanTapeForCatalog(tapeBarcode: string) {
-        return this.request<{ catalog: any; catalogs?: any[]; trust_level: string; verification_message: string }>('/api/recovery/scan-tape', {
+        return this.request<{ catalog: Record<string, unknown>; catalogs?: Array<Record<string, unknown>>; trust_level: string; verification_message: string }>('/api/recovery/scan-tape', {
             method: 'POST',
             body: JSON.stringify({ tape_barcode: tapeBarcode })
         })
@@ -825,26 +973,26 @@ export class ApiClient {
     }
 
     async rebuildCatalog(params: { tape_barcodes?: string[]; scan_all?: boolean }) {
-        return this.request<any>('/api/recovery/rebuild', {
+        return this.request<Partial<LibraryRebuildSummary> & { summary?: LibraryRebuildSummary; message?: string }>('/api/recovery/rebuild', {
             method: 'POST',
             body: JSON.stringify(params)
         })
     }
 
     async getRecoveryStatus() {
-        return this.request<{ status: string; catalogs_discovered?: number; trust_results?: Record<string, any> }>('/api/recovery/status')
+        return this.request<{ status: string; catalogs_discovered?: number; trust_results?: Record<string, unknown> }>('/api/recovery/status')
     }
 
     async getExternalCatalogBackups() {
-        return this.request<{ backups: any[] }>('/api/catalog/external-backups')
+        return this.request<{ backups: Array<Record<string, unknown>> }>('/api/catalog/external-backups')
     }
 
     // Sources
     async getSources() {
-        return this.request<{ sources: any[] }>('/api/sources')
+        return this.request<{ sources: SourceItem[] }>('/api/sources')
     }
 
-    async createSource(data: any) {
+    async createSource(data: { name: string; type: string; config: Record<string, unknown> }) {
         return this.request<{ message: string }>('/api/sources', {
             method: 'POST',
             body: JSON.stringify(data)
@@ -855,7 +1003,7 @@ export class ApiClient {
         return this.request<void>(`/api/sources/${sourceId}`, { method: 'DELETE' })
     }
 
-    async testSourceConnection(data: any) {
+    async testSourceConnection(data: { name: string; type: string; config: Record<string, unknown> }) {
         return this.request<{ message: string }>('/api/sources/test', {
             method: 'POST',
             body: JSON.stringify(data)
@@ -874,7 +1022,7 @@ export class ApiClient {
             result: {
                 sufficient: boolean;
                 total_available: number;
-                tapes: any[];
+                tapes: Array<Record<string, unknown>>;
                 shortage: number;
             }
         }>('/api/tapes/capacity-check', {
@@ -889,11 +1037,11 @@ export class ApiClient {
     }
 
     async getDiagnosticsHealth() {
-        return this.request<any>('/api/diagnostics/health')
+        return this.request<{ overall?: string; timestamp?: string; checks?: Array<{ name: string; status: string; message?: string }> }>('/api/diagnostics/health')
     }
 
     async getDiagnosticsReports(limit = 20) {
-        return this.request<{ reports: any[] }>(`/api/diagnostics/reports?limit=${limit}`)
+        return this.request<{ reports: DiagnosticReportRecord[] }>(`/api/diagnostics/reports?limit=${limit}`)
     }
 
     async deleteDiagnosticsReport(reportId: number) {
@@ -961,17 +1109,17 @@ export class ApiClient {
 
     // Audit History
     async getAuditVerificationHistory(limit = 50) {
-        return this.request<{ history: any[] }>(`/api/audit/verification-history?limit=${limit}`)
+        return this.request<{ history: Array<{ id?: number; timestamp?: string; verified_at?: string; valid: boolean; total_entries: number; verified_count?: number; error_message?: string }> }>(`/api/audit/verification-history?limit=${limit}`)
     }
 
     // KMS Status
     async getKMSStatus() {
-        return this.request<any>('/api/kms/status')
+        return this.request<Record<string, unknown>>('/api/kms/status')
     }
 
     // Webhooks
     async getWebhooks() {
-        return this.request<{ webhooks: any[] }>('/api/webhooks')
+        return this.request<{ webhooks: WebhookRecord[] }>('/api/webhooks')
     }
 
     async createWebhook(data: { url: string; name?: string; event_types?: string[]; secret?: string }) {

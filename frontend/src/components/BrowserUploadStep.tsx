@@ -34,7 +34,6 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
         setFiles(prev => [...prev, ...newFiles]);
     }, []);
 
-    // @ts-ignore
     const { getRootProps, getInputProps, isDragActive } = useDropzone({ onDrop });
 
     const uploadFile = async (fileObj: UploadFile) => {
@@ -136,9 +135,10 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
             setFiles(prev => prev.map(f => f.id === fileObj.id ? { ...f, status: 'completed', sessionId, stagingPath, progress: 100 } : f));
             return stagingPath;
 
-        } catch (e: any) {
+        } catch (e: unknown) {
             console.error(e);
-            setFiles(prev => prev.map(f => f.id === fileObj.id ? { ...f, status: 'error', error: e.message } : f));
+            const message = e instanceof Error ? e.message : String(e);
+            setFiles(prev => prev.map(f => f.id === fileObj.id ? { ...f, status: 'error', error: message } : f));
             return null;
         }
     };

@@ -21,9 +21,10 @@ const LibrarySelector: React.FC = () => {
         const fetchLibraries = async () => {
             try {
                 const res = await api.listLibraries()
-                const libs: Library[] = Array.isArray(res.data)
-                    ? res.data
-                    : ((res.data as any)?.data || (res.data as any)?.libraries || [])
+                const rawData = res.data as unknown as Library[] | { data?: Library[]; libraries?: Library[] } | undefined
+                const libs: Library[] = Array.isArray(rawData)
+                    ? rawData
+                    : (rawData?.data || rawData?.libraries || [])
                 if (res.success && libs.length > 0) {
                     setLibraries(libs)
                     const defaultLib = libs.find((l: Library) => l.is_default) || libs[0]

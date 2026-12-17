@@ -6,22 +6,22 @@ import RecoveryChecklist from '../components/recovery/RecoveryChecklist'
 import CatalogRebuildWizard from '../components/recovery/CatalogRebuildWizard'
 import EmergencyDumpModal from '../components/recovery/EmergencyDumpModal'
 import ExternalCatalogImportModal from '../components/recovery/ExternalCatalogImportModal'
-import { api } from '../lib/api'
+import { api, Job, Tape } from '../lib/api'
 
-vi.mock('../lib/demoMode', () => ({
+vi.mock('../lib/demoModeData', () => ({
   useDemoMode: () => ({ isDemoMode: false }),
 }))
 
 const TAPES = [
   { barcode: 'HDA044L6', alias: 'MainSet', status: 'available' as const, location_type: 'slot' as const },
   { barcode: 'CLN119CU', alias: 'Cleaner', status: 'available' as const, location_type: 'slot' as const, is_cleaning_tape: true },
-  { barcode: '', status: 'offline' as const, location_type: 'drive' as const, is_placeholder: true } as any,
+  { barcode: '', status: 'offline' as const, location_type: 'drive' as const, is_placeholder: true } as unknown as Tape,
 ]
 
 describe('Disaster Recovery safe workflows and honest readiness checks', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
-    vi.spyOn(api, 'getTapes').mockResolvedValue({ success: true, data: { tapes: TAPES as any } })
+    vi.spyOn(api, 'getTapes').mockResolvedValue({ success: true, data: { tapes: TAPES } })
     vi.spyOn(api, 'getDiagnosticsHealth').mockResolvedValue({
       success: true,
       data: {
@@ -47,7 +47,7 @@ describe('Disaster Recovery safe workflows and honest readiness checks', () => {
   })
 
   it('RecoveryChecklist reports critical 30-day drive alerts honestly and does not auto-run hardware scan', async () => {
-    const scanSpy = vi.spyOn(api, 'scanLibrary').mockResolvedValue({ success: true, data: { message: 'OK' } as any })
+    const scanSpy = vi.spyOn(api, 'scanLibrary').mockResolvedValue({ success: true, data: { tapes: [] } })
     render(<RecoveryChecklist />)
 
     await waitFor(() => {
@@ -90,7 +90,7 @@ describe('Disaster Recovery safe workflows and honest readiness checks', () => {
       data: { files_imported: 12 },
     })
 
-    render(<CatalogRebuildWizard isOpen={true} onClose={vi.fn()} tapes={TAPES as any} />)
+    render(<CatalogRebuildWizard isOpen={true} onClose={vi.fn()} tapes={TAPES} />)
     fireEvent.change(screen.getByLabelText(/Data Tape Barcode/i), { target: { value: 'HDA044L6' } })
     fireEvent.click(screen.getByRole('button', { name: 'Start Scan' }))
 
@@ -109,12 +109,12 @@ describe('Disaster Recovery safe workflows and honest readiness checks', () => {
     vi.spyOn(api, 'getJob').mockResolvedValue({
       success: true,
       data: {
-        job: { id: 777, status: 'completed', progress: 100 } as any,
+        job: { id: 777, name: 'Dump', status: 'completed', progress: 100, created_at: '2026-12-16T12:00:00Z' } satisfies Job,
         logs: ['Dump complete'],
       },
     })
 
-    render(<EmergencyDumpModal isOpen={true} onClose={vi.fn()} tapes={TAPES as any} />)
+    render(<EmergencyDumpModal isOpen={true} onClose={vi.fn()} tapes={TAPES} />)
     expect(screen.queryByRole('option', { name: /CLN119CU/ })).not.toBeInTheDocument()
 
     fireEvent.change(screen.getByLabelText(/Select Source Tape/i), { target: { value: 'HDA044L6' } })
@@ -131,7 +131,7 @@ describe('Disaster Recovery safe workflows and honest readiness checks', () => {
       data: { message: 'Imported JSON catalog', catalog_info: { backup_sets: 1, total_files: 3 } },
     })
 
-    render(<ExternalCatalogImportModal isOpen={true} onClose={vi.fn()} tapes={TAPES as any} />)
+    render(<ExternalCatalogImportModal isOpen={true} onClose={vi.fn()} tapes={TAPES} />)
     expect(screen.getByLabelText(/Recovery Data Tape/i)).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: /Catalog JSON File/i }))

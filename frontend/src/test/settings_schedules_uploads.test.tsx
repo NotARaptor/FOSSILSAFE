@@ -9,15 +9,18 @@ import BackupSetsPage from '../pages/BackupSetsPage'
 import SetupWizard from '../pages/SetupWizard'
 import { ToastProvider } from '../contexts/ToastContext'
 import { AuthProvider } from '../contexts/AuthContext'
-import { api } from '../lib/api'
+import { api, BackupSet, NotificationSettings, Snapshot, SystemInfo } from '../lib/api'
 
-vi.mock('../lib/demoMode', () => ({
+vi.mock('../lib/demoModeData', () => ({
   useDemoMode: () => ({ isDemoMode: false, toggleDemoMode: vi.fn() }),
 }))
 
-vi.mock('../contexts/AuthContext', () => ({
+vi.mock('../contexts/authStore', () => ({
   useAuth: () => ({ user: { id: 1, username: 'admin', role: 'admin' }, logout: vi.fn() }),
-  AuthProvider: ({ children }: any) => children,
+}))
+
+vi.mock('../contexts/AuthContext', () => ({
+  AuthProvider: ({ children }: { children: React.ReactNode }) => children,
 }))
 
 function wrap(ui: React.ReactNode, initialEntries: string[] = ['/']) {
@@ -39,14 +42,16 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
     vi.spyOn(api, 'getNotificationSettings').mockResolvedValue({
       success: true,
       data: {
-        settings: { smtp: { enabled: true, host: 'mail.example.com', port: 587 } } as any,
+        settings: { smtp: { enabled: true, host: 'mail.example.com', port: 587 } } as unknown as NotificationSettings,
       },
     })
     vi.spyOn(api, 'getAuditLog').mockResolvedValue({
       success: true,
       data: {
-        entries: [{ timestamp: '2026-12-16T09:15:00Z', username: 'admin', action: 'login', detail: 'OK' }],
-      } as any,
+        entries: [{ id: 1, timestamp: '2026-12-16T09:15:00Z', username: 'admin', action: 'login', detail: 'OK' }],
+        limit: 50,
+        offset: 0,
+      },
     })
     vi.spyOn(api, 'getComplianceStats').mockResolvedValue({ success: true, data: {} })
     vi.spyOn(api, 'getAuditVerificationHistory').mockResolvedValue({ success: true, data: { history: [] } })
@@ -62,10 +67,10 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
 
     // Switch to Maintenance -> Log Retention default must NOT be '0' (Purge All)
     vi.spyOn(api, 'getTapes').mockResolvedValue({ success: true, data: { tapes: [] } })
-    vi.spyOn(api, 'getKMSConfig').mockResolvedValue({ success: true, data: { type: 'local' } as any })
+    vi.spyOn(api, 'getKMSConfig').mockResolvedValue({ success: true, data: { type: 'local', vault_addr: '', mount_path: 'secret', vault_token_configured: false } })
     vi.spyOn(api, 'getStreamingConfig').mockResolvedValue({ success: true, data: { enabled: false, max_queue_size_gb: 10, max_queue_files: 1000, producer_threads: 2, staging_dir: '/var/lib/fossilsafe/staging' } })
     vi.spyOn(api, 'getMailSlotConfig').mockResolvedValue({ success: true, data: { enabled: true, auto_detect: true } })
-    vi.spyOn(api, 'getSystemStats').mockResolvedValue({ success: true, data: { mailslot_enabled: false, mailslot_count: 0 } as any })
+    vi.spyOn(api, 'getSystemStats').mockResolvedValue({ success: true, data: { mailslot_enabled: false, mailslot_count: 0 } as SystemInfo })
 
     fireEvent.click(screen.getByRole('button', { name: 'Maintenance' }))
     await waitFor(() => expect(screen.getByLabelText(/Log Retention Policy/i)).toBeInTheDocument())
@@ -92,7 +97,10 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
     fireEvent.change(screen.getByLabelText(/Source \(SMB Supported\)/i), { target: { value: '1' } })
     fireEvent.change(screen.getByLabelText(/Job Type/i), { target: { value: 'archive' } })
 
-    // Archive confirmation required
+    // Archive confirmation required with honest fail-closed retention notice
+    expect(screen.getByText(/Archive Policy & Fail-Closed Retention/i)).toBeInTheDocument()
+    expect(screen.getByText(/currently retain SMB source files with explicit job and audit warnings/i)).toBeInTheDocument()
+    expect(screen.queryByText(/permanently remove source files/i)).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Create Schedule' })).toBeDisabled()
     fireEvent.click(screen.getByRole('checkbox'))
     fireEvent.click(screen.getByRole('button', { name: 'Create Schedule' }))
@@ -105,7 +113,7 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
     })))
 
     // EditScheduleModal preserves custom cron (*/15 4 1 * *)
-    const updateSpy = vi.spyOn(api, 'updateSchedule').mockResolvedValue({ success: true, data: {} as any })
+    const updateSpy = vi.spyOn(api, 'updateSchedule').mockResolvedValue({ success: true, data: { message: 'updated' } })
     wrap(
       <EditScheduleModal
         isOpen={true}
@@ -153,13 +161,13 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
   it('BackupSetsPage Snapshot Info button opens snapshot detail dialog with formatted size', async () => {
     vi.spyOn(api, 'getBackupSets').mockResolvedValue({
       success: true,
-      data: { backup_sets: [{ id: 'set-alpha', sources: ['/srv/data'], created_at: '2026-12-16T08:00:00Z' } as any] },
+      data: { backup_sets: [{ id: 'set-alpha', sources: ['/srv/data'], created_at: '2026-12-16T08:00:00Z' } satisfies BackupSet] },
     })
     vi.spyOn(api, 'getBackupSetDetails').mockResolvedValue({
       success: true,
       data: {
-        backup_set: { id: 'set-alpha', sources: ['/srv/data'] } as any,
-        snapshots: [{ id: 12, created_at: '2026-12-16T08:00:00Z', total_bytes: 2048, total_files: 4, tape_map: { HDA044L6: 4 } } as any],
+        backup_set: { id: 'set-alpha', sources: ['/srv/data'], created_at: '2026-12-16T08:00:00Z' } satisfies BackupSet,
+        snapshots: [{ id: 12, backup_set_id: 'set-alpha', job_id: 1, manifest_path: '', created_at: '2026-12-16T08:00:00Z', total_bytes: 2048, total_files: 4, tape_map: { HDA044L6: 4 } } satisfies Snapshot],
       },
     })
     vi.spyOn(api, 'getBackupSetGraph').mockResolvedValue({
@@ -203,7 +211,7 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
         ],
       },
     })
-    const updateSpy = vi.spyOn(api, 'updateSchedule').mockResolvedValue({ success: true, data: {} as any })
+    const updateSpy = vi.spyOn(api, 'updateSchedule').mockResolvedValue({ success: true, data: { message: 'updated' } })
 
     wrap(
       <EditScheduleModal
@@ -239,7 +247,7 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
     })))
 
     // SetupWizard secure mode does not persist apiKey in localStorage
-    vi.spyOn(api, 'getSetupStatus').mockResolvedValue({ success: true, data: { setup_mode: 'secure' } } as any)
+    vi.spyOn(api, 'getSetupStatus').mockResolvedValue({ success: true, data: { setup_required: true, setup_mode: 'secure' } })
     if (typeof localStorage !== 'undefined' && typeof localStorage.clear === 'function') {
       localStorage.clear()
     }

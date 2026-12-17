@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from "react"
 import { useSearchParams } from "react-router-dom"
 import { cn } from "@/lib/utils"
-import { useDemoMode } from "@/lib/demoMode"
+import { useDemoMode } from "@/lib/demoModeData"
 import { api, Job, Tape } from "@/lib/api"
 import {
     formatJobTypeLabel,
@@ -11,7 +11,7 @@ import {
     isHistoryJobStatus,
 } from "@/lib/format"
 import { isPlaceholderTape } from "@/lib/media"
-import { useToast } from "@/contexts/ToastContext"
+import { useToast } from "@/contexts/toastStore"
 import CreateJobWizard from "@/components/CreateJobWizard"
 import { ContextPanel } from "@/components/ContextPanel"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
@@ -62,7 +62,13 @@ export default function JobsPage() {
     const [currentPage, setCurrentPage] = useState(1);
     const jobsPerPage = 25;
     const jobsRef = useRef<ExtendedJob[]>([]);
-    jobsRef.current = jobs;
+    const jobLogsRef = useRef<Record<number, Array<string | { timestamp?: string; level?: string; message?: string }>>>({});
+    useEffect(() => {
+        jobsRef.current = jobs;
+    }, [jobs]);
+    useEffect(() => {
+        jobLogsRef.current = jobLogs;
+    }, [jobLogs]);
 
     const [confirmModal, setConfirmModal] = useState<{
         isOpen: boolean;
@@ -82,18 +88,20 @@ export default function JobsPage() {
 
     useEffect(() => {
         const paramTab = (searchParams.get('tab') || '').toLowerCase();
-        if (paramTab === 'all' || paramTab === 'history' || paramTab === 'active') {
-            setStatusFilter(paramTab);
-            setCurrentPage(1);
-        }
-        if (searchParams.get('action') === 'create') {
-            setShowCreateWizard(true);
-        }
+        queueMicrotask(() => {
+            if (paramTab === 'all' || paramTab === 'history' || paramTab === 'active') {
+                setStatusFilter(paramTab);
+                setCurrentPage(1);
+            }
+            if (searchParams.get('action') === 'create') {
+                setShowCreateWizard(true);
+            }
+        });
     }, [searchParams]);
 
     useEffect(() => {
         if (!selectedTapeBarcode) {
-            setSelectedTape(null);
+            queueMicrotask(() => setSelectedTape(null));
             return;
         }
 
@@ -173,7 +181,7 @@ export default function JobsPage() {
                 jobsRef.current.find((ej) => ej.id === j.id)?.expanded || (jobsRef.current.length === 0 && j === fetchedJobs[0])
             );
             for (const j of expandedJobs) {
-                if (isActiveJobStatus(j.status) || !jobLogs[j.id]) {
+                if (isActiveJobStatus(j.status) || !jobLogsRef.current[j.id]) {
                     void api.getJob(j.id).then((logRes) => {
                         if (logRes.success && logRes.data?.logs) {
                             setJobLogs((prev) => ({ ...prev, [j.id]: logRes.data!.logs }));
@@ -188,17 +196,29 @@ export default function JobsPage() {
     }, [isDemoMode, currentPage, jobsPerPage, statusFilter]);
 
     useEffect(() => {
-        void loadJobs();
-        if (isDemoMode) return;
+        let cancelled = false;
+        queueMicrotask(() => {
+            if (!cancelled) {
+                void loadJobs();
+            }
+        });
+        if (isDemoMode) {
+            return () => {
+                cancelled = true;
+            };
+        }
         const interval = setInterval(() => {
             void loadJobs(true);
         }, 5000);
-        return () => clearInterval(interval);
+        return () => {
+            cancelled = true;
+            clearInterval(interval);
+        };
     }, [loadJobs, isDemoMode]);
 
     useEffect(() => {
         if (isDemoMode) {
-            setTapes(mockTapes);
+            queueMicrotask(() => setTapes(mockTapes));
             return;
         }
         const fetchTapes = async () => {
@@ -507,7 +527,7 @@ export default function JobsPage() {
                                                                             type="button"
                                                                             onClick={(e) => {
                                                                                 e.stopPropagation();
-                                                                                const lines = logsForJob.map((log: any) =>
+                                                                                const lines = logsForJob.map((log) =>
                                                                                     typeof log === 'string'
                                                                                         ? log
                                                                                         : `${formatLocalTimestamp(log.timestamp)} [${log.level || 'info'}] ${log.message}`
@@ -531,7 +551,7 @@ export default function JobsPage() {
                                                                     </div>
                                                                     <div className="flex-1 bg-black rounded border border-[#27272a] p-4 font-mono text-[11px] text-[#e4e4e7]/90 overflow-y-auto max-h-[220px] custom-scrollbar">
                                                                         {logsForJob.length > 0 ? (
-                                                                            logsForJob.map((log: any, idx: number) => {
+                                                                            logsForJob.map((log, idx: number) => {
                                                                                 const msg = typeof log === 'string' ? log : log.message;
                                                                                 const logTime = typeof log === 'string'
                                                                                     ? `[${idx + 1}]`

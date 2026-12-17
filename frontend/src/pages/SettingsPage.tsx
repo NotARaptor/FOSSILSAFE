@@ -1,11 +1,12 @@
-import React, { useState, useEffect } from "react"
+import React, { useState, useEffect, useCallback } from "react"
 import { useSearchParams } from "react-router-dom"
 import { cn } from "@/lib/utils"
-import { useDemoMode } from "@/lib/demoMode"
-import { api } from "@/lib/api"
+import { useDemoMode } from "@/lib/demoModeData"
+import { api, SystemInfo, Tape, User, SourceItem } from "@/lib/api"
+import { getErrorMessage } from "@/lib/errors"
 import { formatLocalTimestamp } from "@/lib/format"
-import { useAuth } from "@/contexts/AuthContext"
-import { useToast } from "@/contexts/ToastContext"
+import { useAuth } from "@/contexts/authStore"
+import { useToast } from "@/contexts/toastStore"
 import AddUserModal from "@/components/AddUserModal"
 import CatalogExportModal from "@/components/maintenance/CatalogExportModal"
 import AddSourceModal from "@/components/AddSourceModal"
@@ -24,8 +25,14 @@ const DEFAULT_NOTIFICATION_CONFIG = {
     snmp: { enabled: false, target_host: '', port: 162, community: 'public' },
 };
 
-function mergeNotificationSettings(raw: any) {
-    const src = raw && typeof raw === 'object' ? raw : {};
+interface NotificationConfigState {
+    smtp: { enabled: boolean; host: string; port: number; user: string; password: string; encryption: string }
+    webhook: { enabled: boolean; webhook_url: string; webhook_type: string }
+    snmp: { enabled: boolean; target_host: string; port: number; community: string }
+}
+
+function mergeNotificationSettings(raw: unknown): NotificationConfigState {
+    const src = (raw && typeof raw === 'object' ? raw : {}) as Partial<NotificationConfigState>;
     return {
         smtp: { ...DEFAULT_NOTIFICATION_CONFIG.smtp, ...(src.smtp || {}) },
         webhook: { ...DEFAULT_NOTIFICATION_CONFIG.webhook, ...(src.webhook || {}) },
@@ -81,18 +88,47 @@ class SettingsTabErrorBoundary extends React.Component<
 
 
 
+interface AuditLogEntry {
+    id?: number
+    created_at?: string
+    timestamp?: string
+    username: string
+    action: string
+    detail: string
+    details?: string
+    message?: string
+}
+
+type SourceRecord = SourceItem
+
+interface AuditVerificationEntry {
+    id?: number
+    timestamp?: string
+    verified_at?: string
+    valid: boolean
+    total_entries: number
+    verified_count?: number
+    error_message?: string
+}
+
+interface DiagnosticsHealthSnapshot {
+    overall?: string
+    timestamp?: string
+    checks?: unknown
+}
+
 export default function SettingsPage() {
     const [searchParams, setSearchParams] = useSearchParams();
     const tabParam = searchParams.get('tab');
 
     // Validate if the tab from URL exists in TABS, otherwise default to first tab
-    const initialTab = TABS.includes(tabParam as any) ? tabParam! : 'General';
+    const initialTab = tabParam && TABS.includes(tabParam) ? tabParam : 'General';
     const [activeTab, setActiveTab] = useState(initialTab);
 
     // Sync activeTab state when searchParams.tab changes (e.g. forward/back buttons)
     useEffect(() => {
-        if (tabParam && TABS.includes(tabParam as any) && tabParam !== activeTab) {
-            setActiveTab(tabParam);
+        if (tabParam && TABS.includes(tabParam)) {
+            queueMicrotask(() => setActiveTab(tabParam));
         }
     }, [tabParam]);
 
@@ -112,14 +148,14 @@ export default function SettingsPage() {
     const { showToast } = useToast();
 
     // System info state
-    const [systemInfo, setSystemInfo] = useState<any>(null);
-    const [users, setUsers] = useState<any[]>([]);
-    const [auditLogs, setAuditLogs] = useState<any[]>([]);
+    const [systemInfo, setSystemInfo] = useState<Partial<SystemInfo> | null>(null);
+    const [users, setUsers] = useState<Array<Partial<User> & { id: number; username: string; role: 'admin' | 'operator' | 'viewer'; is_active: boolean; has_2fa: boolean }>>([]);
+    const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
     const [auditLoading, setAuditLoading] = useState(false);
-    const [tapes, setTapes] = useState<any[]>([]);
+    const [tapes, setTapes] = useState<Tape[]>([]);
 
     // Sources state
-    const [sources, setSources] = useState<any[]>([]);
+    const [sources, setSources] = useState<SourceRecord[]>([]);
     const [sourcesLoading, setSourcesLoading] = useState(false);
 
     // SSO state
@@ -132,7 +168,7 @@ export default function SettingsPage() {
     const [ssoSuccess, setSsoSuccess] = useState('');
 
     // Notifications state
-    const [notificationConfig, setNotificationConfig] = useState<any>(() => mergeNotificationSettings(null));
+    const [notificationConfig, setNotificationConfig] = useState<NotificationConfigState>(() => mergeNotificationSettings(null));
     const [notifLoading, setNotifLoading] = useState(false);
     const [notifSuccess, setNotifSuccess] = useState('');
     const [notifError, setNotifError] = useState('');
@@ -167,14 +203,14 @@ export default function SettingsPage() {
     const [logRetentionSelection, setLogRetentionSelection] = useState<string>('');
 
     // Diagnostics state
-    const [diagnosticsHealth, setDiagnosticsHealth] = useState<any>(null);
+    const [diagnosticsHealth, setDiagnosticsHealth] = useState<DiagnosticsHealthSnapshot | null>(null);
     const [diagLoading, setDiagLoading] = useState(false);
     const [bundleLoading, setBundleLoading] = useState(false);
     const [bundleResult, setBundleResult] = useState<{ message: string; bundle_path: string } | null>(null);
     const [verifyingAudit, setVerifyingAudit] = useState(false);
     const [generatingReport, setGeneratingReport] = useState(false);
     const [verificationResult, setVerificationResult] = useState<{ valid: boolean; total_entries: number; verified_count?: number; first_invalid_id?: number; error?: string } | null>(null);
-    const [auditVerificationHistory, setAuditVerificationHistory] = useState<any[]>([]);
+    const [auditVerificationHistory, setAuditVerificationHistory] = useState<AuditVerificationEntry[]>([]);
 
     // Confirmation Modal state
     const [confirmModal, setConfirmModal] = useState<{
@@ -193,43 +229,7 @@ export default function SettingsPage() {
     });
     const [syncLoading, setSyncLoading] = useState(false);
 
-    useEffect(() => {
-    }, []);
-
-    useEffect(() => {
-        if (activeTab === 'General') {
-            fetchSystemInfo();
-            fetchMailSlotConfig();
-        } else if (activeTab === 'Users') {
-            fetchUsers();
-        } else if (activeTab === 'Audit Log') {
-            fetchAuditLogs();
-            fetchAuditVerificationHistory();
-        } else if (activeTab === 'Maintenance') {
-            fetchTapes();
-            fetchKMSConfig();
-            fetchStreamingConfig();
-            fetchMailSlotConfig();
-            api.getSystemStats().then((res) => {
-                if (res.success && res.data) {
-                    setMailSlotHardware({
-                        enabled: Boolean(res.data.mailslot_enabled),
-                        count: Number(res.data.mailslot_count ?? 0),
-                    });
-                }
-            }).catch(() => {});
-        } else if (activeTab === 'SSO/OIDC') {
-            fetchSSOConfig();
-        } else if (activeTab === 'Sources') {
-            fetchSources();
-        } else if (activeTab === 'Notifications') {
-            fetchNotificationSettings();
-        } else if (activeTab === 'Diagnostics') {
-            fetchDiagnosticsHealth();
-        }
-    }, [activeTab]);
-
-    const fetchMailSlotConfig = async () => {
+    const fetchMailSlotConfig = useCallback(async () => {
         if (isDemoMode) return;
         setMailSlotLoading(true);
         try {
@@ -242,9 +242,233 @@ export default function SettingsPage() {
         } finally {
             setMailSlotLoading(false);
         }
-    };
+    }, [isDemoMode]);
 
-    const handleUpdateMailSlotConfig = async (updates: any) => {
+    const fetchDiagnosticsHealth = useCallback(async () => {
+        setDiagLoading(true);
+        try {
+            const res = await api.getDiagnosticsHealth();
+            if (res.success && res.data) {
+                setDiagnosticsHealth(res.data);
+            }
+        } catch (e) {
+            console.error(e);
+        } finally {
+            setDiagLoading(false);
+        }
+    }, []);
+
+    const fetchKMSConfig = useCallback(async () => {
+        if (isDemoMode) {
+            setKmsConfig({ type: 'local', vault_addr: '', mount_path: 'secret', vault_token: '', vault_token_configured: false });
+            return;
+        }
+        try {
+            const res = await api.getKMSConfig();
+            if (res.success && res.data) {
+                setKmsConfig({ ...res.data, vault_token: '' });
+            }
+        } catch (e) { console.error(e); }
+    }, [isDemoMode]);
+
+    const fetchStreamingConfig = useCallback(async () => {
+        if (isDemoMode) {
+            setStreamingConfig({ enabled: false, max_queue_size_gb: 10, max_queue_files: 1000, producer_threads: 2 });
+            return;
+        }
+        try {
+            const res = await api.getStreamingConfig();
+            if (res.success && res.data) {
+                setStreamingConfig(res.data);
+            }
+        } catch (e) { console.error(e); }
+    }, [isDemoMode]);
+
+    const fetchSources = useCallback(async () => {
+        if (isDemoMode) {
+            setSources([
+                { id: 1, name: 'Production NAS', type: 'smb', config: { path: '//nas/production' }, created_at: new Date().toISOString() },
+                { id: 2, name: 'Cloud Archive', type: 's3', config: { endpoint: 's3.us-east-1.amazonaws.com', bucket: 'fossil-archive' }, created_at: new Date().toISOString() }
+            ]);
+            return;
+        }
+        setSourcesLoading(true);
+        try {
+            const res = await api.getSources();
+            if (res.success && res.data) {
+                setSources(res.data.sources as SourceRecord[]);
+            }
+        } catch (err) {
+            console.error(err);
+        } finally {
+            setSourcesLoading(false);
+        }
+    }, [isDemoMode]);
+
+    const fetchSSOConfig = useCallback(async () => {
+        if (isDemoMode) {
+            setSsoIssuer('https://auth.demo.com');
+            setSsoClientId('demo-client');
+            setSsoClientSecret('********');
+            setSsoEnabled(false);
+            return;
+        }
+
+        try {
+            const res = await api.getSSOConfig();
+            if (res.success && res.data) {
+                setSsoIssuer(res.data.issuer || '');
+                setSsoClientId(res.data.client_id || '');
+                setSsoClientSecret(res.data.client_secret || '');
+                setSsoEnabled(res.data.enabled || false);
+            }
+        } catch (err) {
+            console.error(err);
+        }
+    }, [isDemoMode]);
+
+    const fetchTapes = useCallback(async () => {
+        if (isDemoMode) {
+            setTapes([]);
+            return;
+        }
+        const res = await api.getTapes();
+        if (res.success && res.data) {
+            setTapes(res.data.tapes);
+        }
+    }, [isDemoMode]);
+
+    const fetchSystemInfo = useCallback(async () => {
+        if (isDemoMode) {
+            setSystemInfo({ version: 'v3.4.1-stable', hostname: 'DEMO-NODE', uptime: 3600, load_avg: [0.1, 0.2, 0.3], hardware_available: true });
+            return;
+        }
+        const res = await api.getSystemInfo();
+        if (res.success && res.data) {
+            setSystemInfo(res.data);
+        }
+    }, [isDemoMode]);
+
+    const fetchUsers = useCallback(async () => {
+        if (isDemoMode) {
+            setUsers([
+                { id: 1, username: 'admin', role: 'admin', is_active: true, has_2fa: true },
+                { id: 2, username: 'operator1', role: 'operator', is_active: true, has_2fa: false }
+            ]);
+            return;
+        }
+        const res = await api.getUsers();
+        if (res.success && res.data) {
+            setUsers(res.data.users);
+        }
+    }, [isDemoMode]);
+
+    const fetchNotificationSettings = useCallback(async () => {
+        if (isDemoMode) {
+            setNotificationConfig(mergeNotificationSettings({
+                smtp: { enabled: true, host: 'smtp.demo.com', port: 587, user: 'backup@demo.com', password: 'password', encryption: 'ssl' },
+                webhook: { enabled: false, webhook_url: 'https://discord.com/api/webhooks/...', webhook_type: 'discord' },
+                snmp: { enabled: false, target_host: '10.0.0.5', port: 162, community: 'fs-public' }
+            }));
+            return;
+        }
+
+        setNotifLoading(true);
+        try {
+            const res = await api.getNotificationSettings();
+            if (res.success && res.data?.settings) {
+                setNotificationConfig(mergeNotificationSettings(res.data.settings));
+            }
+        } catch (err) {
+            console.error(err);
+        } finally {
+            setNotifLoading(false);
+        }
+    }, [isDemoMode]);
+
+    const fetchAuditLogs = useCallback(async () => {
+        if (isDemoMode) {
+            setAuditLogs([
+                { created_at: new Date().toISOString(), username: 'admin', action: 'LOGIN', detail: 'Successful authentication' },
+                { created_at: new Date(Date.now() - 100000).toISOString(), username: 'system', action: 'JOB_START', detail: 'Job #1002 started' }
+            ]);
+            return;
+        }
+        setAuditLoading(true);
+        const res = await api.getAuditLog(50);
+        if (res.success && res.data) {
+            setAuditLogs(res.data.entries);
+        }
+        setAuditLoading(false);
+    }, [isDemoMode]);
+
+    const fetchAuditVerificationHistory = useCallback(async () => {
+        if (isDemoMode) {
+            setAuditVerificationHistory([
+                { timestamp: new Date().toISOString(), valid: true, total_entries: 150, verified_count: 150 }
+            ]);
+            return;
+        }
+        try {
+            const res = await api.getAuditVerificationHistory(10);
+            if (res.success && res.data) {
+                setAuditVerificationHistory(res.data.history as AuditVerificationEntry[]);
+            }
+        } catch (e) {
+            console.error(e);
+        }
+    }, [isDemoMode]);
+
+    useEffect(() => {
+        queueMicrotask(() => {
+            if (activeTab === 'General') {
+                void fetchSystemInfo();
+                void fetchMailSlotConfig();
+            } else if (activeTab === 'Users') {
+                void fetchUsers();
+            } else if (activeTab === 'Audit Log') {
+                void fetchAuditLogs();
+                void fetchAuditVerificationHistory();
+            } else if (activeTab === 'Maintenance') {
+                void fetchTapes();
+                void fetchKMSConfig();
+                void fetchStreamingConfig();
+                void fetchMailSlotConfig();
+                api.getSystemStats().then((res) => {
+                    if (res.success && res.data) {
+                        setMailSlotHardware({
+                            enabled: Boolean(res.data.mailslot_enabled),
+                            count: Number(res.data.mailslot_count ?? 0),
+                        });
+                    }
+                }).catch(() => {});
+            } else if (activeTab === 'SSO/OIDC') {
+                void fetchSSOConfig();
+            } else if (activeTab === 'Sources') {
+                void fetchSources();
+            } else if (activeTab === 'Notifications') {
+                void fetchNotificationSettings();
+            } else if (activeTab === 'Diagnostics') {
+                void fetchDiagnosticsHealth();
+            }
+        });
+    }, [
+        activeTab,
+        fetchSystemInfo,
+        fetchMailSlotConfig,
+        fetchUsers,
+        fetchAuditLogs,
+        fetchAuditVerificationHistory,
+        fetchTapes,
+        fetchKMSConfig,
+        fetchStreamingConfig,
+        fetchSSOConfig,
+        fetchSources,
+        fetchNotificationSettings,
+        fetchDiagnosticsHealth,
+    ]);
+
+    const handleUpdateMailSlotConfig = async (updates: Partial<{ enabled: boolean; auto_detect: boolean; manual_index?: number }>) => {
         const newConfig = { ...mailSlotConfig, ...updates };
         setMailSlotConfig(newConfig);
         try {
@@ -269,33 +493,6 @@ export default function SettingsPage() {
         }
     };
 
-    const fetchDiagnosticsHealth = async () => {
-        setDiagLoading(true);
-        try {
-            const res = await api.getDiagnosticsHealth();
-            if (res.success) {
-                setDiagnosticsHealth(res.data);
-            }
-        } catch (e) {
-            console.error(e);
-        } finally {
-            setDiagLoading(false);
-        }
-    };
-
-    const handleRunDiagnostics = async () => {
-        try {
-            const res = await api.runDiagnostics();
-            if (res.success) {
-                showToast(`Diagnostics job #${res.data?.job_id} started. Track progress in Jobs.`, 'success');
-            } else {
-                showToast(`Failed to start diagnostics: ${res.error || 'Unknown error'}`, 'error');
-            }
-        } catch (e) {
-            showToast(`Failed to run diagnostics: ${e instanceof Error ? e.message : String(e)}`, 'error');
-        }
-    };
-
     const handleGenerateBundle = async () => {
         setBundleLoading(true);
         setBundleResult(null);
@@ -314,39 +511,13 @@ export default function SettingsPage() {
         }
     };
 
-    const fetchKMSConfig = async () => {
-        if (isDemoMode) {
-            setKmsConfig({ type: 'local', vault_addr: '', mount_path: 'secret', vault_token: '', vault_token_configured: false });
-            return;
-        }
-        try {
-            const res = await api.getKMSConfig();
-            if (res.success && res.data) {
-                setKmsConfig({ ...res.data, vault_token: '' });
-            }
-        } catch (e) { console.error(e); }
-    };
-
-    const fetchStreamingConfig = async () => {
-        if (isDemoMode) {
-            setStreamingConfig({ enabled: false, max_queue_size_gb: 10, max_queue_files: 1000, producer_threads: 2 });
-            return;
-        }
-        try {
-            const res = await api.getStreamingConfig();
-            if (res.success && res.data) {
-                setStreamingConfig(res.data);
-            }
-        } catch (e) { console.error(e); }
-    };
-
     const handleKMSSave = async () => {
         setKmsLoading(true);
         try {
             const res = await api.updateKMSConfig(kmsConfig);
             if (res.success) {
                 showToast('KMS Configuration Saved', 'success');
-                fetchKMSConfig();
+                void fetchKMSConfig();
             } else {
                 showToast('Failed to save KMS config: ' + (res.error || 'Unknown error'), 'error');
             }
@@ -371,28 +542,7 @@ export default function SettingsPage() {
         setStreamingLoading(false);
     };
 
-    const fetchSources = async () => {
-        if (isDemoMode) {
-            setSources([
-                { id: 1, name: 'Production NAS', type: 'smb', config: { path: '//nas/production' }, created_at: new Date().toISOString() },
-                { id: 2, name: 'Cloud Archive', type: 's3', config: { endpoint: 's3.us-east-1.amazonaws.com', bucket: 'fossil-archive' }, created_at: new Date().toISOString() }
-            ]);
-            return;
-        }
-        setSourcesLoading(true);
-        try {
-            const res = await api.getSources();
-            if (res.success && res.data) {
-                setSources(res.data.sources);
-            }
-        } catch (err) {
-            console.error(err);
-        } finally {
-            setSourcesLoading(false);
-        }
-    };
-
-    const handleDeleteSource = (source: any) => {
+    const handleDeleteSource = (source: SourceRecord) => {
         const srcName = source?.name || `Source #${source?.id ?? ''}`;
         setConfirmModal({
             isOpen: true,
@@ -409,34 +559,12 @@ export default function SettingsPage() {
                 const res = await api.deleteSource(source.id);
                 if (res.success) {
                     showToast(`Deleted source "${srcName}"`, 'success');
-                    fetchSources();
+                    void fetchSources();
                 } else {
                     showToast('Failed to delete source: ' + (res.error || 'Unknown error'), 'error');
                 }
             }
         });
-    };
-
-    const fetchSSOConfig = async () => {
-        if (isDemoMode) {
-            setSsoIssuer('https://auth.demo.com');
-            setSsoClientId('demo-client');
-            setSsoClientSecret('********');
-            setSsoEnabled(false);
-            return;
-        }
-
-        try {
-            const res = await api.getSSOConfig();
-            if (res.success && res.data) {
-                setSsoIssuer(res.data.issuer || '');
-                setSsoClientId(res.data.client_id || '');
-                setSsoClientSecret(res.data.client_secret || '');
-                setSsoEnabled(res.data.enabled || false);
-            }
-        } catch (err) {
-            console.error(err);
-        }
     };
 
     const handleSSOSave = async () => {
@@ -463,46 +591,22 @@ export default function SettingsPage() {
                 setSsoError(res.error || 'Failed to save configuration');
             }
         } catch (err) {
-            setSsoError('Network error');
+            setSsoError(getErrorMessage(err, 'Network error'));
         } finally {
             setSsoLoading(false);
         }
     };
 
-    const fetchTapes = async () => {
-        if (isDemoMode) {
-            setTapes([]);
-            return;
-        }
-        const res = await api.getTapes();
-        if (res.success && res.data) {
-            setTapes(res.data.tapes);
-        }
-    };
-
-
-    const fetchSystemInfo = async () => {
-        if (isDemoMode) {
-            setSystemInfo({ version: 'v3.4.1-stable', hostname: 'DEMO-NODE', uptime: 3600, load_avg: [0.1, 0.2, 0.3], hardware_available: true });
-            return;
-        }
-        const res = await api.getSystemInfo();
-        if (res.success && res.data) {
-            setSystemInfo(res.data);
-        }
-    };
-
-    const fetchUsers = async () => {
-        if (isDemoMode) {
-            setUsers([
-                { id: 1, username: 'admin', role: 'admin', is_active: true, has_2fa: true },
-                { id: 2, username: 'operator1', role: 'operator', is_active: true, has_2fa: false }
-            ]);
-            return;
-        }
-        const res = await api.getUsers();
-        if (res.success && res.data) {
-            setUsers(res.data.users);
+    const handleRunDiagnostics = async () => {
+        try {
+            const res = await api.runDiagnostics();
+            if (res.success) {
+                showToast(`Diagnostics job #${res.data?.job_id} started. Track progress in Jobs.`, 'success');
+            } else {
+                showToast(`Failed to start diagnostics: ${res.error || 'Unknown error'}`, 'error');
+            }
+        } catch (e) {
+            showToast(`Failed to run diagnostics: ${e instanceof Error ? e.message : String(e)}`, 'error');
         }
     };
 
@@ -563,29 +667,6 @@ export default function SettingsPage() {
                 }
             }
         });
-    };
-
-    const fetchNotificationSettings = async () => {
-        if (isDemoMode) {
-            setNotificationConfig(mergeNotificationSettings({
-                smtp: { enabled: true, host: 'smtp.demo.com', port: 587, user: 'backup@demo.com', password: 'password', encryption: 'ssl' },
-                webhook: { enabled: false, webhook_url: 'https://discord.com/api/webhooks/...', webhook_type: 'discord' },
-                snmp: { enabled: false, target_host: '10.0.0.5', port: 162, community: 'fs-public' }
-            }));
-            return;
-        }
-
-        setNotifLoading(true);
-        try {
-            const res = await api.getNotificationSettings();
-            if (res.success && res.data?.settings) {
-                setNotificationConfig(mergeNotificationSettings(res.data.settings));
-            }
-        } catch (err) {
-            console.error(err);
-        } finally {
-            setNotifLoading(false);
-        }
     };
 
     const handleNotifSave = async () => {
@@ -659,8 +740,8 @@ export default function SettingsPage() {
                     showToast('Failed to generate compliance report: ' + (res.error || 'Unknown error'), 'error');
                 }
             }
-        } catch (e: any) {
-            showToast('Error generating report: ' + (e.message || 'Unknown error'), 'error');
+        } catch (e: unknown) {
+            showToast('Error generating report: ' + getErrorMessage(e, 'Unknown error'), 'error');
         } finally {
             setGeneratingReport(false);
         }
@@ -681,43 +762,10 @@ export default function SettingsPage() {
                     showToast('Verification failed: ' + (res.error || 'Unknown error'), 'error');
                 }
             }
-        } catch (e: any) {
-            showToast('Verification error: ' + (e.message || 'Unknown error'), 'error');
+        } catch (e: unknown) {
+            showToast('Verification error: ' + getErrorMessage(e, 'Unknown error'), 'error');
         } finally {
             setVerifyingAudit(false);
-        }
-    };
-
-    const fetchAuditLogs = async () => {
-        if (isDemoMode) {
-            setAuditLogs([
-                { created_at: new Date().toISOString(), username: 'admin', action: 'LOGIN', detail: 'Successful authentication' },
-                { created_at: new Date(Date.now() - 100000).toISOString(), username: 'system', action: 'JOB_START', detail: 'Job #1002 started' }
-            ]);
-            return;
-        }
-        setAuditLoading(true);
-        const res = await api.getAuditLog(50);
-        if (res.success && res.data) {
-            setAuditLogs(res.data.entries);
-        }
-        setAuditLoading(false);
-    };
-
-    const fetchAuditVerificationHistory = async () => {
-        if (isDemoMode) {
-            setAuditVerificationHistory([
-                { timestamp: new Date().toISOString(), valid: true, total_entries: 150, verified_count: 150 }
-            ]);
-            return;
-        }
-        try {
-            const res = await api.getAuditVerificationHistory(10);
-            if (res.success && res.data) {
-                setAuditVerificationHistory(res.data.history);
-            }
-        } catch (e) {
-            console.error(e);
         }
     };
 
@@ -756,8 +804,8 @@ export default function SettingsPage() {
                     showToast(`Sync failed: ${res.error || 'Unknown error'}`, 'error');
                 }
             }
-        } catch (e: any) {
-            showToast('Sync error: ' + (e?.message || 'Unknown error'), 'error');
+        } catch (e: unknown) {
+            showToast('Sync error: ' + getErrorMessage(e, 'Unknown error'), 'error');
         } finally {
             setSyncLoading(false);
         }
@@ -1481,7 +1529,7 @@ export default function SettingsPage() {
                                             <tbody className="divide-y divide-[#27272a]">
                                                 {auditVerificationHistory.map((h, i) => (
                                                     <tr key={i} className="hover:bg-white/[0.01]">
-                                                        <td className="px-4 py-3 text-[#a1a1aa]">{new Date(h.timestamp).toLocaleString()}</td>
+                                                        <td className="px-4 py-3 text-[#a1a1aa]">{h.timestamp || h.verified_at ? new Date(String(h.timestamp || h.verified_at)).toLocaleString() : '—'}</td>
                                                         <td className="px-4 py-3">
                                                             {h.valid ? (
                                                                 <span className="text-primary font-bold">VALID</span>
@@ -1719,7 +1767,7 @@ export default function SettingsPage() {
                                                             }}
                                                             onBlur={(e) => {
                                                                 const val = parseInt(e.target.value);
-                                                                handleUpdateMailSlotConfig({ manual_index: isNaN(val) ? null : val });
+                                                                void handleUpdateMailSlotConfig({ manual_index: isNaN(val) ? undefined : val });
                                                             }}
                                                             className="w-20 bg-black/40 border border-[#27272a] rounded text-[10px] text-white px-3 py-1 outline-none font-mono focus:border-primary/50"
                                                         />
@@ -2018,7 +2066,7 @@ export default function SettingsPage() {
                 title={confirmModal.title}
                 message={confirmModal.message}
                 variant={confirmModal.variant}
-                confirmText={(confirmModal as any).confirmText}
+                confirmText={confirmModal.confirmText}
             />
         </div>
     );

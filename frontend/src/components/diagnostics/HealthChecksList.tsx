@@ -8,20 +8,32 @@ export interface NormalizedHealthCheck {
     message: string
 }
 
-export function normalizeHealthChecks(checks: unknown): NormalizedHealthCheck[] {
+interface RawHealthCheck {
+    name?: unknown
+    status?: unknown
+    message?: unknown
+}
+
+function normalizeHealthChecks(checks: unknown): NormalizedHealthCheck[] {
     if (Array.isArray(checks)) {
-        return checks.map((c: any, idx) => ({
-            name: String(c?.name || `Check ${idx + 1}`),
-            status: mapStatus(c?.status),
-            message: String(c?.message || c?.status || 'Unknown'),
-        }))
+        return checks.map((c, idx) => {
+            const item = (c && typeof c === 'object' ? c : {}) as RawHealthCheck
+            return {
+                name: String(item.name || `Check ${idx + 1}`),
+                status: mapStatus(item.status),
+                message: String(item.message || item.status || 'Unknown'),
+            }
+        })
     }
     if (checks && typeof checks === 'object') {
-        return Object.entries(checks as Record<string, any>).map(([key, c]) => ({
-            name: String(c?.name || key.replace(/_/g, ' ')),
-            status: mapStatus(c?.status),
-            message: String(c?.message || c?.status || 'Unknown'),
-        }))
+        return Object.entries(checks as Record<string, unknown>).map(([key, c]) => {
+            const item = (c && typeof c === 'object' ? c : {}) as RawHealthCheck
+            return {
+                name: String(item.name || key.replace(/_/g, ' ')),
+                status: mapStatus(item.status),
+                message: String(item.message || item.status || 'Unknown'),
+            }
+        })
     }
     return []
 }

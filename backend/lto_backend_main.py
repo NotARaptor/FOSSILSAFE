@@ -4826,7 +4826,7 @@ def initialize_app(config=None):
 
         class _ApiKeyAwareCSRF(CSRFProtect):
             """Allow header-based API key or Bearer token clients to bypass CSRF checks while enforcing cookies everywhere."""
-            def protect(self):
+            def protect(self, *args, **kwargs):
                 if _is_authorized_request(request):
                     return
                 auth_hdr = request.headers.get('Authorization', '')
@@ -4836,7 +4836,7 @@ def initialize_app(config=None):
                     mgr = get_auth_manager()
                     if mgr and mgr.validate_session(token):
                         return
-                return super().protect()
+                return super().protect(*args, **kwargs)
 
         csrf = _ApiKeyAwareCSRF(app)
         
@@ -5334,13 +5334,30 @@ def initialize_controllers():
 _shutdown_in_progress = False
 
 
+def _close_active_socketio_clients() -> None:
+    """Close active Socket.IO/Engine.IO sessions so WSGI workers exit promptly."""
+    with _auth_lock:
+        _authorized_socketio_sids.clear()
+    try:
+        eio_server = getattr(getattr(socketio, "server", None), "eio", None)
+        if eio_server is not None and callable(getattr(eio_server, "disconnect", None)):
+            eio_server.disconnect()
+    except Exception:
+        pass
+
+
 def run_shutdown_cleanup():
-    """Execute thread-safe shutdown cleanup for scheduler, autopilot, and mounted tapes."""
+    """Execute thread-safe shutdown cleanup without unintended physical tape operations."""
     global _shutdown_in_progress
     if _shutdown_in_progress:
         return
     _shutdown_in_progress = True
+    allow_unload = os.environ.get("FOSSILSAFE_UNLOAD_ON_SHUTDOWN", "0") == "1"
     skip_unload = os.environ.get("FOSSILSAFE_SKIP_SHUTDOWN_UNLOAD", "0") == "1"
+    try:
+        _close_active_socketio_clients()
+    except Exception:
+        pass
     try:
         if scheduler and scheduler.is_running():
             scheduler.stop()
@@ -5352,13 +5369,13 @@ def run_shutdown_cleanup():
     except Exception:
         pass
     try:
-        if tape_controller and not skip_unload:
-            log_warning("Shutdown: attempting safe tape unload", 'tape')
+        if tape_controller and allow_unload and not skip_unload:
+            log_warning("Shutdown: attempting safe tape unload (FOSSILSAFE_UNLOAD_ON_SHUTDOWN=1)", 'tape')
             results = tape_controller.safe_shutdown_cleanup()
             if results.get("errors"):
                 log_warning(f"Shutdown cleanup issues: {results['errors']}", 'tape')
-        elif tape_controller and skip_unload:
-            log_warning("Shutdown: skipping tape unload (FOSSILSAFE_SKIP_SHUTDOWN_UNLOAD=1)", 'tape')
+        elif tape_controller:
+            log_warning("Shutdown: preserving tape media state (automatic shutdown unload disabled)", 'tape')
     except Exception:
         pass
 
@@ -5368,14 +5385,14 @@ def _register_shutdown_handlers():
     prev_sigint = signal.getsignal(signal.SIGINT)
 
     def _handle_sigterm(signum, frame):
-        run_shutdown_cleanup()
         if callable(prev_sigterm) and prev_sigterm is not _handle_sigterm:
             prev_sigterm(signum, frame)
+        run_shutdown_cleanup()
 
     def _handle_sigint(signum, frame):
-        run_shutdown_cleanup()
         if callable(prev_sigint) and prev_sigint is not _handle_sigint:
             prev_sigint(signum, frame)
+        run_shutdown_cleanup()
 
     atexit.register(run_shutdown_cleanup)
     signal.signal(signal.SIGTERM, _handle_sigterm)

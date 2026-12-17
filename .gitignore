@@ -11,6 +11,7 @@ __pycache__/
 .Python
 *.egg-info/
 dist/
+/dist-releases/
 build/
 *.egg
 .pytest_cache/

@@ -1,17 +1,37 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useCallback } from "react"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
-import { useDemoMode } from "@/lib/demoMode"
+import { useDemoMode } from "@/lib/demoModeData"
 import { getDisplayTimeZone } from "@/lib/format"
 import { buildCronFromForm, getSourceType, isScheduleSupportedSource, parseCronToForm, ScheduleFrequency } from "@/lib/schedule"
 import { AppIcon } from "@/components/ui/AppIcon"
 import { Modal } from "@/components/ui/Modal"
 
+interface EditableSchedule {
+    id: string | number
+    name?: string
+    job_type?: string
+    source_id?: string | number
+    compression?: string
+    cron?: string
+    archival_policy?: string
+    confirm_archive_delete?: boolean
+    backup_mode?: string
+}
+
+interface ScheduleSourceOption {
+    id: number | string
+    name: string
+    source_type?: string
+    type?: string
+    config?: Record<string, unknown>
+}
+
 interface EditScheduleModalProps {
     isOpen: boolean
     onClose: () => void
     onSuccess: () => void
-    schedule: any
+    schedule: EditableSchedule | null
 }
 
 export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule }: EditScheduleModalProps) {
@@ -19,7 +39,7 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
     const [name, setName] = useState('')
     const [jobType, setJobType] = useState<'backup' | 'archive'>('backup')
     const [confirmArchiveDelete, setConfirmArchiveDelete] = useState(false)
-    const [sources, setSources] = useState<any[]>([])
+    const [sources, setSources] = useState<ScheduleSourceOption[]>([])
     const [selectedSourceId, setSelectedSourceId] = useState<string>('')
     const [compression, setCompression] = useState('none')
     const [frequency, setFrequency] = useState<ScheduleFrequency>('daily')
@@ -28,6 +48,24 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
     const [customCron, setCustomCron] = useState('0 2 * * *')
     const [isSubmitting, setIsSubmitting] = useState(false)
     const [error, setError] = useState('')
+
+    const fetchSources = useCallback(async () => {
+        if (isDemoMode) {
+            setSources([
+                { id: 1, name: 'Production Share', source_type: 'smb', type: 'smb', config: { path: '//nas-01/production' } },
+                { id: 2, name: 'Media Assets', source_type: 's3', type: 's3', config: { bucket: 'corporate-media-assets' } },
+            ])
+            return
+        }
+        try {
+            const res = await api.getSources()
+            if (res.success && res.data) {
+                setSources(res.data.sources || [])
+            }
+        } catch (err) {
+            console.error("Failed to fetch sources", err)
+        }
+    }, [isDemoMode])
 
     useEffect(() => {
         if (isOpen) {
@@ -47,25 +85,7 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
                 setError('')
             }
         }
-    }, [isOpen, schedule])
-
-    const fetchSources = async () => {
-        if (isDemoMode) {
-            setSources([
-                { id: 1, name: 'Production Share', source_type: 'smb', type: 'smb', config: { path: '//nas-01/production' } },
-                { id: 2, name: 'Media Assets', source_type: 's3', type: 's3', config: { bucket: 'corporate-media-assets' } },
-            ])
-            return
-        }
-        try {
-            const res = await api.getSources()
-            if (res.success && res.data) {
-                setSources(res.data.sources || [])
-            }
-        } catch (err) {
-            console.error("Failed to fetch sources", err)
-        }
-    }
+    }, [isOpen, schedule, fetchSources])
 
     const selectedSource = sources.find((s) => String(s.id) === String(selectedSourceId))
     const selectedSourceSupported = selectedSource ? isScheduleSupportedSource(selectedSource) : true
@@ -103,7 +123,7 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
             if (isDemoMode) {
                 onSuccess()
                 onClose()
-            } else {
+            } else if (schedule) {
                 const res = await api.updateSchedule(schedule.id, scheduleData)
                 if (res.success) {
                     onSuccess()
@@ -171,7 +191,7 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
                                 className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-sm text-white focus:border-primary/50 outline-none"
                             >
                                 <option value="backup">Backup (Keep Source)</option>
-                                <option value="archive">Archive (Delete Source After Verify)</option>
+                                <option value="archive">Archive (Verified — Source Currently Retained)</option>
                             </select>
                         </div>
                         <div className="space-y-1.5">
@@ -205,10 +225,10 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
                     {jobType === 'archive' && (
                         <div className="p-3 rounded bg-amber-500/10 border border-amber-500/30 space-y-2">
                             <div className="text-xs font-bold text-amber-300 uppercase tracking-wider">
-                                Destructive Source Pruning
+                                Archive Policy & Fail-Closed Retention
                             </div>
                             <p className="text-[11px] text-amber-200/90 leading-relaxed">
-                                Scheduled Archive jobs permanently remove source files from the SMB share once tape write and checksum verification succeed.
+                                Scheduled Archive jobs write data to tape with checksum verification, currently retain SMB source files with explicit job and audit warnings because atomic replacement protection cannot be guaranteed, and require renewed policy confirmation if the target source changes.
                             </p>
                             <label className="flex items-start gap-2 cursor-pointer text-xs text-white">
                                 <input
@@ -217,7 +237,7 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
                                     onChange={(e) => setConfirmArchiveDelete(e.target.checked)}
                                     className="mt-0.5"
                                 />
-                                <span>I confirm source files may be deleted automatically after verified archival.</span>
+                                <span>I confirm the Archive policy for this schedule (source files are currently retained with warnings until manual cleanup).</span>
                             </label>
                         </div>
                     )}

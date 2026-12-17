@@ -14,6 +14,8 @@ This directory contains appliance requirements, implementation notes, and operat
 ## Additional Documentation
 
 See also the root-level files:
-- `README.md` — Project overview and feature list
+- `README.md` — Project overview, installation, and developer guide
 - `ARCHITECTURE.md` — System architecture and component overview
+- `CONTRIBUTING.md` — Development verification and contribution guide
+- `THIRD_PARTY_NOTICES.md` — Open-source component attribution and license notices
 

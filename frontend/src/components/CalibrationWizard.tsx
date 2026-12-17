@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react"
 import { cn } from "@/lib/utils"
-import { api } from "@/lib/api"
+import { api, type Tape } from "@/lib/api"
+import { getErrorMessage } from "@/lib/errors"
 import { AlertTriangle, CheckCircle2, Info, Loader2, Play, Save, Settings } from "lucide-react"
 import { AppIcon } from "@/components/ui/AppIcon"
 import { Modal } from "@/components/ui/Modal"
@@ -19,7 +20,7 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
 
     const [potentialPaths, setPotentialPaths] = useState<string[]>([])
     const [physicalDriveCount, setPhysicalDriveCount] = useState(0)
-    const [inventory, setInventory] = useState<any[]>([])
+    const [inventory, setInventory] = useState<Array<Tape & { slot?: number }>>([])
     const [selectedBarcode, setSelectedBarcode] = useState('')
 
     const [mapping, setMapping] = useState<Record<string, string>>({})
@@ -49,8 +50,8 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                     setSelectedBarcode(firstTape.barcode)
                 }
             }
-        } catch (err: any) {
-            setError(err.message || 'Failed to fetch calibration info')
+        } catch (err: unknown) {
+            setError(getErrorMessage(err, 'Failed to fetch calibration info'))
         } finally {
             setIsLoading(false)
         }
@@ -78,8 +79,8 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                     setStep('review')
                 }
             }
-        } catch (err: any) {
-            setError(err.message || `Failed to identify drive ${currentIdentifyingIndex}`)
+        } catch (err: unknown) {
+            setError(getErrorMessage(err, `Failed to identify drive ${currentIdentifyingIndex}`))
         } finally {
             setIsProcessing(false)
         }
@@ -95,8 +96,8 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
             } else {
                 throw new Error(res.error || 'Failed to save calibration')
             }
-        } catch (err: any) {
-            setError(err.message || 'Failed to save mapping')
+        } catch (err: unknown) {
+            setError(getErrorMessage(err, 'Failed to save mapping'))
         } finally {
             setIsLoading(false)
         }

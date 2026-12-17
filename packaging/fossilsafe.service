@@ -16,7 +16,8 @@ Environment=FOSSILSAFE_CONFIG_PATH={{CONFIG_PATH}}
 Environment=FOSSILSAFE_DATA_DIR={{DATA_DIR}}
 Environment=FOSSILSAFE_BACKEND_BIND={{BACKEND_BIND}}
 Environment=FOSSILSAFE_BACKEND_PORT={{BACKEND_PORT}}
-Environment=FOSSILSAFE_SKIP_SHUTDOWN_UNLOAD=0
+Environment=FOSSILSAFE_SKIP_SHUTDOWN_UNLOAD=1
+Environment=FOSSILSAFE_UNLOAD_ON_SHUTDOWN=0
 Environment=PYTHONUNBUFFERED=1
 # Ensure mount/log/data directories exist before systemd mount namespace setup (+ runs as root)
 ExecStartPre=+/bin/mkdir -p {{DATA_DIR}} /var/log/fossilsafe /mnt/fossilsafe/nfs /mnt/fossilsafe/smb /mnt/fossilsafe/external /mnt/ltfs
@@ -24,7 +25,7 @@ ExecStartPre=+/bin/chown {{SERVICE_USER}}:{{SERVICE_GROUP}} {{DATA_DIR}} /var/lo
 ExecStart={{VENV_DIR}}/bin/gunicorn -c {{INSTALL_DIR}}/gunicorn.conf.py backend.wsgi_safe:app
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=300
+TimeoutStopSec=45
 KillSignal=SIGTERM
 KillMode=process
 

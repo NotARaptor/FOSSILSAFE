@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { api } from '../lib/api';
-import { useDemoMode } from '../lib/demoMode';
-import { useSocket } from '../contexts/SocketProvider';
+import { api, Tape } from '../lib/api';
+import { useDemoMode } from '../lib/demoModeData';
+import { useSocket } from '../contexts/socketStore';
 import { Checkbox } from '../components/ui/Checkbox';
 import { cn } from '../lib/utils';
 import { formatStorageBytes, formatLocalTimestamp } from '../lib/format';
@@ -17,11 +17,65 @@ const MOCK_FILES = [
     { name: 'logs_2022_Q4.zip', size: '45.0 GB', date: 'Jan 02, 2023', tapeId: 'LTO-8-0042', icon: 'folder_zip', selected: true },
 ];
 
+interface RestoreCatalogRow {
+    id: number | string
+    name: string
+    filePath?: string
+    rawBytes?: number
+    size: string
+    date: string
+    archivedAt?: string
+    rawTimestamp?: number
+    jobId?: number | null
+    snapshotId?: number | null
+    tapeId: string
+    isEncrypted?: boolean
+    checksum?: string
+    isDuplicate?: boolean
+    icon: string
+    selected?: boolean
+}
+
+interface MountOption {
+    id: string
+    name: string
+    path: string
+    type: string
+}
+
+interface ApiSearchFileItem {
+    id?: number | string
+    file_path?: string
+    filename?: string
+    file_name?: string
+    name?: string
+    file_size?: number
+    size?: number
+    created_at?: string
+    archived_at?: string
+    job_id?: number | null
+    backup_job_id?: number | null
+    snapshot_id?: number | null
+    tape_barcode?: string
+    barcode?: string
+    is_encrypted?: boolean
+    checksum?: string
+}
+
+interface VerificationSummary {
+    verified?: boolean
+    verified_count?: number
+    failed_count?: number
+    message?: string
+    summary_text?: string
+    [key: string]: unknown
+}
+
 export default function RestorePage() {
     const { isDemoMode } = useDemoMode();
     const { socket } = useSocket();
 
-    const [files, setFiles] = useState<any[]>(isDemoMode ? MOCK_FILES : []);
+    const [files, setFiles] = useState<RestoreCatalogRow[]>(isDemoMode ? MOCK_FILES.map((f, idx) => ({ ...f, id: idx + 1 })) : []);
     const [loading, setLoading] = useState(!isDemoMode);
     const [searchQuery, setSearchQuery] = useState('');
     const [totalFiles, setTotalFiles] = useState<number>(isDemoMode ? MOCK_FILES.length : 0);
@@ -33,15 +87,16 @@ export default function RestorePage() {
     const [selectedTape, setSelectedTape] = useState<string>('all');
     const [selectedExtension, setSelectedExtension] = useState<string>('all');
     const [recentWindow, setRecentWindow] = useState<'all' | '30d' | '7d'>('all');
+    const [filterReferenceMs, setFilterReferenceMs] = useState<number>(() => Date.now());
     const [restoreFeedback, setRestoreFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
     const [availableTapes, setAvailableTapes] = useState<string[]>([]);
     const [availableExtensions] = useState<string[]>(['.bin', '.txt', '.sql', '.tar', '.gz']);
 
     // Restore Options
     const [restoring, setRestoring] = useState(false);
-    const [selectedDestination, setSelectedDestination] = useState<any>(null);
+    const [selectedDestination, setSelectedDestination] = useState<MountOption | null>(null);
     const [customDestination, setCustomDestination] = useState('/var/lib/fossilsafe/restore');
-    const [mounts, setMounts] = useState<any[]>([]);
+    const [mounts, setMounts] = useState<MountOption[]>([]);
     const [decryptionPassword, setDecryptionPassword] = useState('');
     const [simulationMode, setSimulationMode] = useState(false);
     const [overwriteExisting, setOverwriteExisting] = useState(false);
@@ -50,7 +105,7 @@ export default function RestorePage() {
     const [showModal, setShowModal] = useState(false);
     const [tapeLoadRequest, setTapeLoadRequest] = useState<{ barcode: string; drive: string; restoreId?: number } | null>(null);
 
-    const [verificationResult, setVerificationResult] = useState<any>(null);
+    const [verificationResult, setVerificationResult] = useState<VerificationSummary | null>(null);
 
     useEffect(() => {
         const fetchData = async () => {
@@ -66,7 +121,7 @@ export default function RestorePage() {
 
             // Stats
             api.getSystemStats().then(res => {
-                if (res.success && res.data) setTotalSlots(res.data.total_slots);
+                if (res.success && res.data) setTotalSlots(res.data.total_slots ?? 0);
             });
 
             // Tapes for filter
@@ -74,8 +129,8 @@ export default function RestorePage() {
                 if (res.success && res.data) {
                     setAvailableTapes(
                         res.data.tapes
-                            .filter((t: any) => !isPlaceholderTape(t) && !isCleaningTape(t))
-                            .map((t: any) => t.barcode)
+                            .filter((t: Tape) => !isPlaceholderTape(t) && !isCleaningTape(t))
+                            .map((t: Tape) => t.barcode)
                     );
                 }
             });
@@ -85,7 +140,7 @@ export default function RestorePage() {
                 if (res.success && res.data) {
                     setMounts(res.data.mounts);
                     // Default to local if available
-                    const local = res.data.mounts.find((m: any) => m.type === 'local');
+                    const local = res.data.mounts.find((m: MountOption) => m.type === 'local');
                     if (local) setSelectedDestination(local);
                 }
             });
@@ -109,17 +164,18 @@ export default function RestorePage() {
         return () => { socket.off('restore_tape_needed'); };
     }, [socket, totalSlots]);
 
-    const [selectedFiles, setSelectedFiles] = useState<any[]>([]);
+    const [selectedFiles, setSelectedFiles] = useState<RestoreCatalogRow[]>([]);
 
     const fetchFiles = useCallback(async (query: string, tape: string, ext: string, offset: number) => {
+        setFilterReferenceMs(Date.now());
         if (isDemoMode) {
             let filtered = MOCK_FILES.filter(f => f.name.toLowerCase().includes(query.toLowerCase()));
             if (tape !== 'all') filtered = filtered.filter(f => f.tapeId === tape);
             
             setTotalFiles(filtered.length);
-            setFiles(filtered.map(f => ({
+            setFiles(filtered.map((f, idx) => ({
                 ...f,
-                id: Math.random() * 1000, // or some stable ID if MOCK_FILES had them
+                id: idx + 1,
                 isDuplicate: filtered.filter(f2 => f2.name === f.name).length > 1,
             })));
             setLoading(false);
@@ -127,38 +183,38 @@ export default function RestorePage() {
         }
 
         setLoading(true);
-        const searchParams: any = { query, limit: pageSize, offset };
+        const searchParams: { query: string; limit: number; offset: number; tape_barcode?: string; extension?: string } = { query, limit: pageSize, offset };
         if (tape !== 'all') searchParams.tape_barcode = tape;
         if (ext !== 'all') searchParams.extension = ext;
 
         try {
             const res = await api.searchFiles(searchParams);
             if (res.success && res.data) {
-                const fetchedFiles = res.data.files;
+                const fetchedFiles = res.data.files as ApiSearchFileItem[];
                 setTotalFiles(res.data.total ?? res.data.count ?? fetchedFiles.length);
                 
                 // Track seen file paths/checksums to label multiple versions clearly
                 const pathCounts = new Map<string, number>();
-                fetchedFiles.forEach((f: any) => {
+                fetchedFiles.forEach((f) => {
                     const fp = f.file_path || f.filename || f.file_name || '';
                     pathCounts.set(fp, (pathCounts.get(fp) || 0) + 1);
                 });
 
-                setFiles(fetchedFiles.map((f: any) => {
+                setFiles(fetchedFiles.map((f, idx) => {
                     const fp = f.file_path || f.filename || f.file_name || f.name || '';
                     const isDuplicate = (pathCounts.get(fp) || 0) > 1;
                     const rawSize = Number(f.file_size ?? f.size ?? 0) || 0;
                     const rawTs = f.created_at || f.archived_at;
-                    const archivedDate = new Date(rawTs || Date.now());
+                    const archivedDate = rawTs ? new Date(rawTs) : null;
                     return {
-                        id: f.id,
-                        name: f.filename || f.file_name || f.name || f.file_path,
+                        id: f.id ?? idx + 1,
+                        name: f.filename || f.file_name || f.name || f.file_path || 'Unknown',
                         filePath: fp,
                         rawBytes: rawSize,
                         size: formatStorageBytes(rawSize),
-                        date: rawTs ? formatLocalTimestamp(rawTs, 'date') : archivedDate.toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' }),
+                        date: rawTs ? formatLocalTimestamp(rawTs, 'date') : 'Unknown',
                         archivedAt: rawTs ? formatLocalTimestamp(rawTs, 'datetime') : '—',
-                        rawTimestamp: archivedDate.getTime(),
+                        rawTimestamp: archivedDate ? archivedDate.getTime() : undefined,
                         jobId: f.job_id ?? f.backup_job_id ?? null,
                         snapshotId: f.snapshot_id ?? null,
                         tapeId: f.tape_barcode || f.barcode || 'UNK',
@@ -176,7 +232,7 @@ export default function RestorePage() {
     }, [isDemoMode, pageSize]);
 
     useEffect(() => {
-        setPageOffset(0);
+        queueMicrotask(() => setPageOffset(0));
     }, [searchQuery, selectedTape, selectedExtension]);
 
     useEffect(() => {
@@ -193,7 +249,7 @@ export default function RestorePage() {
     }, 0);
     const totalSize = formatStorageBytes(totalSizeBytes);
 
-    const toggleFile = (file: any) => {
+    const toggleFile = (file: RestoreCatalogRow) => {
         if (wizardStep === 'confirm') {
             setWizardStep('selection');
             setRestoreFeedback({ type: 'error', message: 'Selection changed; please review your restore summary again.' });
@@ -291,7 +347,7 @@ export default function RestorePage() {
                         ) : (() => {
                             const cutoffMs = recentWindow === 'all'
                                 ? 0
-                                : Date.now() - (recentWindow === '7d' ? 7 : 30) * 86400000;
+                                : filterReferenceMs - (recentWindow === '7d' ? 7 : 30) * 86400000;
                             const visibleFiles = cutoffMs > 0
                                 ? files.filter(f => !f.rawTimestamp || f.rawTimestamp >= cutoffMs)
                                 : files;
@@ -481,7 +537,7 @@ export default function RestorePage() {
 
                         {wizardStep === 'options' && (
                             <div className="flex flex-col gap-4">
-                                {selectedFiles.some((f: any) => f.isEncrypted) && (
+                                {selectedFiles.some((f) => f.isEncrypted) && (
                                     <div className="space-y-3 p-4 bg-orange-500/5 border border-orange-500/20 rounded-lg">
                                         <div className="flex items-center gap-2">
                                             <AppIcon name="vpn_key" className="text-orange-400 text-sm" />
@@ -618,7 +674,7 @@ export default function RestorePage() {
                                         setRestoring(true);
                                         setRestoreFeedback(null);
                                         const res = await api.initiateRestore({
-                                            files: selectedFiles.map(f => ({ id: f.id, file_path: f.filePath || f.name })),
+                                            files: selectedFiles.map(f => ({ id: Number(f.id), file_path: f.filePath || f.name })),
                                             destination: selectedDestination ? selectedDestination.path : customDestination,
                                             encryption_password: decryptionPassword,
                                             simulation_mode: simulationMode,

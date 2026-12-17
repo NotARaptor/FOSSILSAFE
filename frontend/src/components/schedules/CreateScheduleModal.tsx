@@ -1,7 +1,7 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useCallback } from "react"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
-import { useDemoMode } from "@/lib/demoMode"
+import { useDemoMode } from "@/lib/demoModeData"
 import { getDisplayTimeZone } from "@/lib/format"
 import { buildCronFromForm, getSourceType, isScheduleSupportedSource, ScheduleFrequency } from "@/lib/schedule"
 import { AppIcon } from "@/components/ui/AppIcon"
@@ -13,12 +13,20 @@ interface CreateScheduleModalProps {
     onSuccess: () => void
 }
 
+interface ScheduleSourceOption {
+    id: number | string
+    name: string
+    source_type?: string
+    type?: string
+    config?: Record<string, unknown>
+}
+
 export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: CreateScheduleModalProps) {
     const { isDemoMode } = useDemoMode()
     const [name, setName] = useState('')
     const [jobType, setJobType] = useState<'backup' | 'archive'>('backup')
     const [confirmArchiveDelete, setConfirmArchiveDelete] = useState(false)
-    const [sources, setSources] = useState<any[]>([])
+    const [sources, setSources] = useState<ScheduleSourceOption[]>([])
     const [selectedSourceId, setSelectedSourceId] = useState<string>('')
     const [compression, setCompression] = useState('none')
     const [frequency, setFrequency] = useState<ScheduleFrequency>('daily')
@@ -28,13 +36,7 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
     const [isSubmitting, setIsSubmitting] = useState(false)
     const [error, setError] = useState('')
 
-    useEffect(() => {
-        if (isOpen) {
-            void fetchSources()
-        }
-    }, [isOpen])
-
-    const fetchSources = async () => {
+    const fetchSources = useCallback(async () => {
         if (isDemoMode) {
             setSources([
                 { id: 1, name: 'Production Share', source_type: 'smb', type: 'smb', config: { path: '//nas-01/production' } },
@@ -50,7 +52,13 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
         } catch (err) {
             console.error("Failed to fetch sources", err)
         }
-    }
+    }, [isDemoMode])
+
+    useEffect(() => {
+        if (isOpen) {
+            void fetchSources()
+        }
+    }, [isOpen, fetchSources])
 
     const reset = () => {
         setName('')
@@ -175,7 +183,7 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
                                 className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-sm text-white focus:border-primary/50 outline-none"
                             >
                                 <option value="backup">Backup (Keep Source)</option>
-                                <option value="archive">Archive (Delete Source After Verify)</option>
+                                <option value="archive">Archive (Verified — Source Currently Retained)</option>
                             </select>
                         </div>
                         <div className="space-y-1.5">
@@ -203,10 +211,10 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
                     {jobType === 'archive' && (
                         <div className="p-3 rounded bg-amber-500/10 border border-amber-500/30 space-y-2">
                             <div className="text-xs font-bold text-amber-300 uppercase tracking-wider">
-                                Destructive Source Pruning
+                                Archive Policy & Fail-Closed Retention
                             </div>
                             <p className="text-[11px] text-amber-200/90 leading-relaxed">
-                                Scheduled Archive jobs permanently remove source files from the SMB share once tape write and checksum verification succeed.
+                                Scheduled Archive jobs write data to tape with checksum verification, currently retain SMB source files with explicit job and audit warnings because atomic replacement protection cannot be guaranteed, and record this policy acknowledgment for manual cleanup.
                             </p>
                             <label className="flex items-start gap-2 cursor-pointer text-xs text-white">
                                 <input
@@ -215,7 +223,7 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
                                     onChange={(e) => setConfirmArchiveDelete(e.target.checked)}
                                     className="mt-0.5"
                                 />
-                                <span>I confirm source files may be deleted automatically after verified archival.</span>
+                                <span>I confirm the Archive policy for this schedule (source files are currently retained with warnings until manual cleanup).</span>
                             </label>
                         </div>
                     )}

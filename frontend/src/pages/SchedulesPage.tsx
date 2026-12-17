@@ -1,6 +1,6 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useCallback } from "react"
 import { api } from "@/lib/api"
-import { useDemoMode } from "@/lib/demoMode"
+import { useDemoMode } from "@/lib/demoModeData"
 import { formatLocalTimestamp, getDisplayTimeZone } from "@/lib/format"
 import CreateScheduleModal from "@/components/schedules/CreateScheduleModal"
 import EditScheduleModal from "@/components/schedules/EditScheduleModal"
@@ -8,13 +8,25 @@ import { ErrorState } from "@/components/ui/ErrorState"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import { AppIcon } from "@/components/ui/AppIcon"
 
+interface ScheduleEntry {
+    id: string
+    name: string
+    cron: string
+    job_type?: string
+    enabled?: boolean
+    last_run?: string
+    next_run?: string
+    source_id?: string | number
+    compression?: string
+}
+
 export default function SchedulesPage() {
     const { isDemoMode } = useDemoMode()
-    const [schedules, setSchedules] = useState<any[]>([])
+    const [schedules, setSchedules] = useState<ScheduleEntry[]>([])
     const [isLoading, setIsLoading] = useState(true)
     const [error, setError] = useState<string | null>(null)
     const [showCreateModal, setShowCreateModal] = useState(false)
-    const [editSchedule, setEditSchedule] = useState<{ isOpen: boolean; data: any }>({
+    const [editSchedule, setEditSchedule] = useState<{ isOpen: boolean; data: ScheduleEntry | null }>({
         isOpen: false,
         data: null
     })
@@ -27,7 +39,7 @@ export default function SchedulesPage() {
         id: null
     })
 
-    const fetchSchedules = async () => {
+    const fetchSchedules = useCallback(async () => {
         setIsLoading(true)
         setError(null)
         if (isDemoMode) {
@@ -42,7 +54,7 @@ export default function SchedulesPage() {
         try {
             const res = await api.getSchedules()
             if (res.success && res.data) {
-                setSchedules(res.data.schedules)
+                setSchedules(res.data.schedules as ScheduleEntry[])
             } else {
                 setError(res.error || 'Failed to fetch schedules')
             }
@@ -52,11 +64,11 @@ export default function SchedulesPage() {
         } finally {
             setIsLoading(false)
         }
-    }
+    }, [isDemoMode])
 
     useEffect(() => {
-        fetchSchedules()
-    }, [isDemoMode])
+        void fetchSchedules()
+    }, [fetchSchedules])
 
     const handleDelete = async (id: string) => {
         if (isDemoMode) {

@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react"
-import { api } from "@/lib/api"
+import { api, type DiagnosticReportRecord } from "@/lib/api"
 import {
     Activity,
     ShieldCheck,
@@ -20,27 +20,30 @@ import {
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import HealthChecksList from "@/components/diagnostics/HealthChecksList"
-import { useToast } from "@/contexts/ToastContext"
+import { useToast } from "@/contexts/toastStore"
 
-import { useSocket } from "@/contexts/SocketProvider"
+import { useSocket } from "@/contexts/socketStore"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 
 
 
-interface DiagnosticReport {
-    id: number;
-    timestamp: string;
-    overall_status: 'pass' | 'fail' | 'warning';
-    summary: string;
-    report_json_path: string;
-    report_text_path: string;
+interface DiagnosticsHealthCheck {
+    name: string
+    status?: string
+    message?: string
+}
+
+interface DiagnosticsHealthData {
+    overall?: string
+    timestamp?: string
+    checks?: DiagnosticsHealthCheck[]
 }
 
 export default function SelfTestPage() {
     const { socket } = useSocket();
     const { showToast } = useToast();
-    const [reports, setReports] = useState<DiagnosticReport[]>([]);
-    const [lastResult, setLastResult] = useState<any>(null);
+    const [reports, setReports] = useState<DiagnosticReportRecord[]>([]);
+    const [lastResult, setLastResult] = useState<DiagnosticsHealthData | null>(null);
     const [loading, setLoading] = useState(true);
     const [running, setRunning] = useState(false);
     const [expandedReport, setExpandedReport] = useState<number | null>(null);
@@ -80,7 +83,7 @@ export default function SelfTestPage() {
 
     useEffect(() => {
         if (!socket) return;
-        const handleUpdate = (data: any) => {
+        const handleUpdate = (data: { type?: string; job_type?: string; status?: string }) => {
             if (data?.type === 'diagnostics_run' || data?.job_type === 'diagnostics_run') {
                 if (data.status === 'completed' || data.status === 'error' || data.status === 'failed') {
                     setRunning(false);
@@ -216,14 +219,14 @@ export default function SelfTestPage() {
                                     <Cpu className="size-3" />
                                     <span className="text-[8px] font-bold uppercase tracking-wider">Load Avg</span>
                                 </div>
-                                <span className="text-sm font-mono font-bold text-white">{lastResult?.checks?.find((c: any) => c.name === 'System Load')?.message?.split(': ')[1] || '---'}</span>
+                                <span className="text-sm font-mono font-bold text-white">{lastResult?.checks?.find((c) => c.name === 'System Load')?.message?.split(': ')[1] || '---'}</span>
                             </div>
                             <div className="flex flex-col gap-1">
                                 <div className="flex items-center gap-1.5 text-muted-foreground">
                                     <HardDrive className="size-3" />
                                     <span className="text-[8px] font-bold uppercase tracking-wider">Free Space</span>
                                 </div>
-                                <span className="text-sm font-mono font-bold text-white">{lastResult?.checks?.find((c: any) => c.name === 'Disk Space')?.message?.split(' ')[0] || '---'} GB</span>
+                                <span className="text-sm font-mono font-bold text-white">{lastResult?.checks?.find((c) => c.name === 'Disk Space')?.message?.split(' ')[0] || '---'} GB</span>
                             </div>
                         </div>
                     </div>
@@ -257,9 +260,9 @@ export default function SelfTestPage() {
                                                     <div className="flex items-center gap-4">
                                                         <div className={cn(
                                                             "size-8 rounded flex items-center justify-center border",
-                                                            getStatusColor(report.overall_status)
+                                                            getStatusColor(report.overall_status || report.overall || 'unknown')
                                                         )}>
-                                                            {getStatusIcon(report.overall_status)}
+                                                            {getStatusIcon(report.overall_status || report.overall || 'unknown')}
                                                         </div>
                                                         <div className="flex flex-col">
                                                             <div className="flex items-center gap-2">

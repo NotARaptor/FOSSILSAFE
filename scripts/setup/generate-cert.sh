@@ -4,7 +4,7 @@
 
 set -e
 
-CERT_DIR="/etc/fossilsafe/certs"
+CERT_DIR="${FOSSILSAFE_CERT_DIR:-/etc/fossilsafe/certs}"
 HOSTNAME="${1:-fossilsafe.local}"
 DAYS=365
 

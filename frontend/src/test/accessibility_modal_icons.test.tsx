@@ -7,13 +7,13 @@ import { AppIcon } from '@/components/ui/AppIcon';
 import LoginPage from '@/pages/LoginPage';
 import AppLayout from '@/layouts/AppLayout';
 import DashboardPage from '@/pages/DashboardPage';
-import { api } from '@/lib/api';
+import { api, ApiResponse, SystemInfo } from '@/lib/api';
 
-vi.mock('@/lib/demoMode', () => ({
+vi.mock('@/lib/demoModeData', () => ({
     useDemoMode: () => ({ isDemoMode: false, toggleDemoMode: vi.fn() }),
 }));
 
-vi.mock('@/contexts/AuthContext', () => ({
+vi.mock('@/contexts/authStore', () => ({
     useAuth: () => ({
         user: { id: 1, username: 'admin', role: 'admin' },
         logout: vi.fn(),
@@ -21,18 +21,18 @@ vi.mock('@/contexts/AuthContext', () => ({
     }),
 }));
 
-vi.mock('@/contexts/SocketProvider', () => ({
+vi.mock('@/contexts/socketStore', () => ({
     useSocket: () => ({ socket: null, connected: false }),
 }));
 
-vi.mock('@/contexts/ToastContext', () => ({
+vi.mock('@/contexts/toastStore', () => ({
     useToast: () => ({ showToast: vi.fn(), toasts: [], removeToast: vi.fn() }),
 }));
 
 describe('Accessibility, Modal Focus Management, and Offline Icons', () => {
     beforeEach(() => {
         vi.restoreAllMocks();
-        vi.spyOn(api, 'getSSOConfig').mockResolvedValue({ success: true, data: { enabled: false } } as any);
+        vi.spyOn(api, 'getSSOConfig').mockResolvedValue({ success: true, data: { issuer: '', client_id: '', client_secret: '', enabled: false } });
         vi.spyOn(api, 'getSystemStats').mockResolvedValue({
             success: true,
             data: {
@@ -47,17 +47,17 @@ describe('Accessibility, Modal Focus Management, and Offline Icons', () => {
                 drives: { total: 1, busy: 0 },
                 jobs: { active: 0 },
                 library_info: { name: 'LT-S2', slots: 4 },
-            },
-        } as any);
+            } as unknown as SystemInfo,
+        });
         vi.spyOn(api, 'getDriveHealth').mockResolvedValue({
             success: true,
-            data: { drives: [{ id: '0', type: 'LTO-6', status: 'idle', current_tape: null }] },
-        } as any);
+            data: { drives: [{ id: '0', type: 'LTO-6', status: 'idle' }] },
+        });
         vi.spyOn(api, 'getPredictiveDriveHealth').mockResolvedValue({
             success: true,
             data: { data: {} },
-        } as any);
-        vi.spyOn(api, 'getJobs').mockResolvedValue({ success: true, data: { jobs: [] } } as any);
+        });
+        vi.spyOn(api, 'getJobs').mockResolvedValue({ success: true, data: { jobs: [], total: 0 } });
         vi.spyOn(api, 'getTapes').mockResolvedValue({
             success: true,
             data: {
@@ -65,7 +65,7 @@ describe('Accessibility, Modal Focus Management, and Offline Icons', () => {
                     { barcode: 'HDA044L6', alias: 'Slot1', slot_number: 1, location_type: 'slot', status: 'available' },
                 ],
             },
-        } as any);
+        } as ApiResponse<{ tapes: Array<{ barcode: string; alias: string; slot_number: number; location_type: 'slot'; status: 'available' }> }>);
     });
 
     it('Modal renders role="dialog", aria-modal="true", closes on Escape, and restores focus', () => {

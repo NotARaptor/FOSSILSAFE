@@ -1,24 +1,13 @@
 import React, { useEffect, useState } from 'react'
-import { api } from '../lib/api'
+import { api, type DiagnosticReportRecord } from '../lib/api'
 import { formatLocalTimestamp } from '../lib/format'
-import { useToast } from '../contexts/ToastContext'
+import { useToast } from '../contexts/toastStore'
 import ConfirmationModal from './ui/ConfirmationModal'
 import { FileText, Download, Trash2, CheckCircle, AlertCircle, AlertTriangle, Clock } from 'lucide-react'
 
-interface DiagnosticReport {
-    id: number
-    overall_status?: string
-    status?: string
-    summary: string
-    timestamp?: string
-    created_at?: string
-    report_json_path?: string
-    report_text_path?: string
-}
-
 const DiagnosticsHistory: React.FC = () => {
     const { showToast } = useToast()
-    const [reports, setReports] = useState<DiagnosticReport[]>([])
+    const [reports, setReports] = useState<DiagnosticReportRecord[]>([])
     const [loading, setLoading] = useState(true)
     const [error, setError] = useState<string | null>(null)
     const [deleteId, setDeleteId] = useState<number | null>(null)

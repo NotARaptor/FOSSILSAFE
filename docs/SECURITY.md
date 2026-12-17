@@ -3,8 +3,8 @@
 ## Threat Model
 FossilSafe is designed for LAN and VPN deployments where you control network access. It is not recommended to expose the UI or API directly to the public internet without a VPN or a hardened reverse proxy.
 
-## API Key Authentication
-All `/api/*` and `/socket.io/*` endpoints require an API key by default. The key is stored in `/etc/fossilsafe/config.json`.
+## API Key & Transport Security
+By default on standard appliances, `nginx` terminates TLS (HTTPS) on port `443` and proxies `/api/*` and `/socket.io/*` to Gunicorn on `127.0.0.1:5000`. All `/api/*` and `/socket.io/*` endpoints require an API key by default (stored in `/etc/fossilsafe/config.json`) in addition to authenticated sessions/2FA for UI actions.
 
 ## Multi-User and Access Control
 FossilSafe includes granular permission roles (Admin, Operator, Viewer) and optional TOTP Two-Factor Authentication (2FA) for the web interface.

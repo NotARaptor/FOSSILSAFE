@@ -2,8 +2,8 @@ import { useState, useEffect } from "react"
 import { useNavigate } from "react-router-dom"
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
-import { useDemoMode } from "@/lib/demoMode"
-import { useToast } from "@/contexts/ToastContext"
+import { useDemoMode } from "@/lib/demoModeData"
+import { useToast } from "@/contexts/toastStore"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import { ErrorState } from "@/components/ui/ErrorState"
 import { EmptyState } from "@/components/ui/EmptyState"
@@ -24,12 +24,47 @@ const MOCK_EQUIPMENT = {
     ]
 };
 
+interface DriveCardItem {
+    id: string
+    driveIndex?: number
+    type: string
+    status: string
+    readiness?: string
+    activity: string
+    speed: string
+    tape: string
+    cleaningNeeded?: boolean
+    health: number | null
+    predStatus?: string
+    alertTotal?: number
+    alertCritical?: number
+    alertWarning?: number
+}
+
+interface LibraryCardItem {
+    id: string
+    name: string
+    status: string
+    slots: string
+    drives: number
+}
+
+interface PredictiveDriveHealthEntry {
+    score?: number
+    status?: string
+    alert_stats?: {
+        total?: number
+        critical?: number
+        warning?: number
+    }
+}
+
 export default function EquipmentPage() {
     const navigate = useNavigate();
     const { isDemoMode } = useDemoMode();
     const { showToast } = useToast();
-    const [drives, setDrives] = useState<any[]>(isDemoMode ? MOCK_EQUIPMENT.drives : []);
-    const [libraries, setLibraries] = useState<any[]>(isDemoMode ? MOCK_EQUIPMENT.libraries : []);
+    const [drives, setDrives] = useState<DriveCardItem[]>(isDemoMode ? MOCK_EQUIPMENT.drives : []);
+    const [libraries, setLibraries] = useState<LibraryCardItem[]>(isDemoMode ? MOCK_EQUIPMENT.libraries : []);
     const [loading, setLoading] = useState(!isDemoMode);
     const [error, setError] = useState<string | null>(null);
     const [scanning, setScanning] = useState(false);
@@ -46,15 +81,17 @@ export default function EquipmentPage() {
         type: 'unmount'
     });
 
-    const [selectedTape, setSelectedTape] = useState<any | null>(null);
+    const [selectedTape, setSelectedTape] = useState<Parameters<typeof ContextPanel>[0]['tape']>(null);
     const [panelOpen, setPanelOpen] = useState(false);
     const [calibrationOpen, setCalibrationOpen] = useState(false);
 
     useEffect(() => {
         if (isDemoMode) {
-            setDrives(MOCK_EQUIPMENT.drives);
-            setLibraries(MOCK_EQUIPMENT.libraries);
-            setLoading(false);
+            queueMicrotask(() => {
+                setDrives(MOCK_EQUIPMENT.drives);
+                setLibraries(MOCK_EQUIPMENT.libraries);
+                setLoading(false);
+            });
             return;
         }
 
@@ -70,7 +107,10 @@ export default function EquipmentPage() {
                 api.getPredictiveDriveHealth(),
             ]);
 
-            const predMap: Record<string, any> = predRes.success ? ((predRes.data as any)?.data ?? predRes.data ?? {}) : {};
+            const predRaw = predRes.success ? (predRes.data as unknown as { data?: Record<string, PredictiveDriveHealthEntry> } | Record<string, PredictiveDriveHealthEntry> | undefined) : undefined;
+            const predMap: Record<string, PredictiveDriveHealthEntry> = predRaw
+                ? (('data' in predRaw && predRaw.data ? predRaw.data : predRaw) as Record<string, PredictiveDriveHealthEntry>)
+                : {};
 
             if (driveRes.success && driveRes.data) {
                 const rawDrives = Array.isArray(driveRes.data.drives) ? driveRes.data.drives : [];
@@ -102,7 +142,8 @@ export default function EquipmentPage() {
             }
 
             if (statsRes.success && statsRes.data) {
-                const libInfo = (statsRes.data as any).library_info;
+                const statsWithLibrary = statsRes.data as unknown as { library_info?: { drive_only?: boolean; name?: string }; tapes_online: number; total_slots: number };
+                const libInfo = statsWithLibrary.library_info;
                 const isDriveOnly = Boolean(libInfo?.drive_only);
                 setLibraries([{
                     id: isDriveOnly ? 'DRIVE-ONLY' : 'LIB-DEFAULT',
@@ -406,10 +447,10 @@ export default function EquipmentPage() {
                 isOpen={confirmModal.isOpen}
                 onClose={() => setConfirmModal({ isOpen: false, driveId: null, tape: null, type: 'unmount' })}
                 onConfirm={() => {
-                    if (confirmModal.type === 'unmount') {
-                        confirmModal.driveId && handleUnmount(confirmModal.driveId);
-                    } else if (confirmModal.type === 'lock') {
-                        confirmModal.tape && handleLockTape(confirmModal.tape);
+                    if (confirmModal.type === 'unmount' && confirmModal.driveId) {
+                        void handleUnmount(confirmModal.driveId);
+                    } else if (confirmModal.type === 'lock' && confirmModal.tape) {
+                        void handleLockTape(confirmModal.tape);
                     }
                 }}
                 title={confirmModal.type === 'unmount' ? "Unmount Media" : "Apply Permanent WORM Lock"}

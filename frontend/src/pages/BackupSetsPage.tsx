@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useCallback } from "react"
 import { cn } from "@/lib/utils"
 import { api, BackupSet, Snapshot, GraphData } from "@/lib/api"
 import { formatLocalTimestamp, formatStorageBytes } from "@/lib/format"
@@ -18,25 +18,7 @@ export default function BackupSetsPage() {
     const [activeTab, setActiveTab] = useState<'topology' | 'snapshots'>('topology')
     const [inspectedSnapshot, setInspectedSnapshot] = useState<Snapshot | null>(null)
 
-    useEffect(() => {
-        fetchBackupSets()
-    }, [])
-
-    const fetchBackupSets = async () => {
-        setLoading(true)
-        const res = await api.getBackupSets()
-        if (res.success && res.data) {
-            setBackupSets(res.data.backup_sets)
-            if (res.data.backup_sets.length > 0 && !selectedSet) {
-                handleSelectSet(res.data.backup_sets[0])
-            }
-        } else {
-            setError(res.error || "Failed to fetch backup sets")
-        }
-        setLoading(false)
-    }
-
-    const handleSelectSet = async (set: BackupSet) => {
+    const handleSelectSet = useCallback(async (set: BackupSet) => {
         setSelectedSet(set)
         setLoading(true)
 
@@ -54,7 +36,38 @@ export default function BackupSetsPage() {
         }
 
         setLoading(false)
-    }
+    }, [])
+
+    const fetchBackupSets = useCallback(async () => {
+        setLoading(true)
+        const res = await api.getBackupSets()
+        if (res.success && res.data) {
+            setBackupSets(res.data.backup_sets)
+            if (res.data.backup_sets.length > 0) {
+                setSelectedSet((prev) => {
+                    if (!prev) {
+                        void handleSelectSet(res.data!.backup_sets[0])
+                    }
+                    return prev
+                })
+            }
+        } else {
+            setError(res.error || "Failed to fetch backup sets")
+        }
+        setLoading(false)
+    }, [handleSelectSet])
+
+    useEffect(() => {
+        let cancelled = false
+        queueMicrotask(() => {
+            if (!cancelled) {
+                void fetchBackupSets()
+            }
+        })
+        return () => {
+            cancelled = true
+        }
+    }, [fetchBackupSets])
 
     if (loading && backupSets.length === 0) {
         return (

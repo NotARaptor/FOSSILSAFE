@@ -1,6 +1,7 @@
 import { useNavigate } from "react-router-dom"
-import { useState, useEffect } from "react"
+import { useState, useEffect, useCallback } from "react"
 import { api, Job, Tape } from "../lib/api"
+import { getErrorMessage } from "../lib/errors"
 import RestoreWizard from "@/components/RestoreWizard"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import PromptModal from "@/components/ui/PromptModal"
@@ -18,11 +19,11 @@ import {
     Ban
 } from "lucide-react"
 
-import { useDemoMode } from "@/lib/demoMode"
+import { useDemoMode } from "@/lib/demoModeData"
 import { ThroughputWidget } from "@/components/ThroughputWidget"
 import { ContextPanel } from "@/components/ContextPanel"
-import { useSocket } from "@/contexts/SocketProvider"
-import { useToast } from "@/contexts/ToastContext"
+import { useSocket } from "@/contexts/socketStore"
+import { useToast } from "@/contexts/toastStore"
 import { AppIcon } from "@/components/ui/AppIcon"
 import { Modal } from "@/components/ui/Modal"
 import { StagingHealthWidget } from "@/components/StagingHealthWidget"
@@ -67,6 +68,16 @@ const getResourceIconColor = (percent: number, isLive = true): string => {
     return 'text-destructive'; // Red - critical
 };
 
+interface DrivePredictiveSummary {
+    score?: number
+    status?: string
+    alert_stats?: {
+        total?: number
+        critical?: number
+        warning?: number
+    }
+}
+
 export default function DashboardPage() {
     const navigate = useNavigate();
     const { showToast } = useToast();
@@ -74,10 +85,10 @@ export default function DashboardPage() {
     const { isDemoMode, mockStats, mockDrives, mockJobs, mockTapes } = useDemoMode();
 
     // STRICT MODE: Initialize with null/empty when NOT in demo mode
-    const [stats, setStats] = useState<SystemStats | null>(isDemoMode ? (mockStats as any) : null);
-    const [drives, setDrives] = useState<DriveInfo[]>(isDemoMode ? (mockDrives as any) : []);
+    const [stats, setStats] = useState<SystemStats | null>(isDemoMode ? mockStats : null);
+    const [drives, setDrives] = useState<DriveInfo[]>(isDemoMode ? mockDrives : []);
     const [jobs, setJobs] = useState<Job[]>(isDemoMode ? mockJobs : []);
-    const [driveHealth, setDriveHealth] = useState<Record<string, any>>({});
+    const [driveHealth, setDriveHealth] = useState<Record<string, DrivePredictiveSummary>>({});
     const [activeJob, setActiveJob] = useState<Job | null>(isDemoMode ? mockJobs.find((j: Job) => j.status === 'running') || null : null);
     const [tapes, setTapes] = useState<Tape[]>(isDemoMode ? mockTapes : []);
     const [selectedBarcodes, setSelectedBarcodes] = useState<string[]>([]);
@@ -159,15 +170,15 @@ export default function DashboardPage() {
                 if (isDemoMode) {
                     // Update local state for demo
                     if (destType === 'slot') {
-                        const updatedTapes = tapes.map(t => t.barcode === barcode ? { ...t, slot_number: destValue, location_type: 'slot' } : t);
-                        setTapes(updatedTapes as any);
+                        const updatedTapes = tapes.map(t => t.barcode === barcode ? { ...t, slot_number: destValue, location_type: 'slot' as const } : t);
+                        setTapes(updatedTapes);
                     } else {
                         // Simulate move to drive for demo
                         const updatedDrives = [...drives];
                         updatedDrives[destValue] = { ...updatedDrives[destValue], current_tape: barcode, status: 'idle' };
                         setDrives(updatedDrives);
-                        const updatedTapes = tapes.map(t => t.barcode === barcode ? { ...t, location_type: 'drive', slot_number: destValue } : t);
-                        setTapes(updatedTapes as any);
+                        const updatedTapes = tapes.map(t => t.barcode === barcode ? { ...t, location_type: 'drive' as const, slot_number: destValue } : t);
+                        setTapes(updatedTapes);
                     }
                     return;
                 }
@@ -198,11 +209,11 @@ export default function DashboardPage() {
         });
     };
 
-    const fetchDashboardData = async (silent = false) => {
+    const fetchDashboardData = useCallback(async (silent = false) => {
         // In demo mode, use mock data and skip API calls
         if (isDemoMode) {
-            setStats(mockStats as any);
-            setDrives(mockDrives as any);
+            setStats(mockStats);
+            setDrives(mockDrives);
             setJobs(mockJobs);
             setTapes(mockTapes);
             setActiveJob(mockJobs.find((j: Job) => isActiveJobStatus(j.status)) || null);
@@ -245,7 +256,7 @@ export default function DashboardPage() {
             setDrives(drivesRes.data.drives.map(d => ({
                 id: d.id,
                 type: d.type,
-                status: d.status as any,
+                status: d.status as DriveInfo['status'],
                 current_tape: d.current_tape,
                 cleaning_needed: Boolean(d.cleaning_needed),
             })));
@@ -257,14 +268,26 @@ export default function DashboardPage() {
         // Fetch predictive drive health (30-day TapeAlerts telemetry)
         const healthRes = await api.getPredictiveDriveHealth();
         if (healthRes.success && healthRes.data) {
-            const rawHealth = (healthRes.data as any).data || healthRes.data || {};
+            const rawResp = healthRes.data as unknown as { data?: Record<string, DrivePredictiveSummary> } | Record<string, DrivePredictiveSummary>;
+            const rawHealth = ('data' in rawResp && rawResp.data ? rawResp.data : rawResp) as Record<string, DrivePredictiveSummary>;
             setDriveHealth(rawHealth);
         }
 
         // Fetch system stats
         const statsRes = await api.getSystemStats();
         if (statsRes.success && statsRes.data) {
-            const apiData = statsRes.data as any;
+            const apiData = statsRes.data as unknown as {
+                total_capacity_bytes?: number;
+                cache_disk_percent?: number;
+                disk_percent?: number;
+                cpu_percent?: number;
+                ram_percent?: number;
+                memory_percent?: number;
+                used_capacity_bytes?: number;
+                tapes_online?: number;
+                total_slots?: number;
+                mailslot_enabled?: boolean;
+            };
             const totalCap = apiData.total_capacity_bytes ?? 0;
             hasCapacity = totalCap > 0;
 
@@ -286,7 +309,7 @@ export default function DashboardPage() {
             }
         } else {
             if (tapesRes.success && tapesRes.data?.tapes) {
-                const onlineTapes = currentTapes.filter((t: any) => t.status !== 'offline').length;
+                const onlineTapes = currentTapes.filter((t) => t.status !== 'offline').length;
                 setStats({
                     cache_disk_percent: 0,
                     cpu_percent: 0,
@@ -308,13 +331,15 @@ export default function DashboardPage() {
         setIsLive(telemetrySuccess);
         setErrors(newErrors);
         setLoading(false);
-    };
+    }, [isDemoMode, mockStats, mockDrives, mockJobs, mockTapes]);
 
     const { socket } = useSocket();
 
     useEffect(() => {
-        void fetchDashboardData(false);
-    }, [isDemoMode]);
+        queueMicrotask(() => {
+            void fetchDashboardData(false);
+        });
+    }, [fetchDashboardData]);
 
     useEffect(() => {
         if (!socket) return;
@@ -332,7 +357,7 @@ export default function DashboardPage() {
             socket.off('job_update', handleUpdate);
             socket.off('job_progress', handleUpdate);
         };
-    }, [socket]);
+    }, [socket, fetchDashboardData]);
 
     const formatBytes = (bytes: number) => formatStorageBytes(bytes);
 
@@ -952,8 +977,8 @@ export default function DashboardPage() {
                                                 } else {
                                                     showToast(res.error || "Bulk format failed", "error")
                                                 }
-                                            } catch (e: any) {
-                                                showToast("Action failed: " + (e.message || "Unknown error"), "error")
+                                            } catch (e: unknown) {
+                                                showToast("Action failed: " + getErrorMessage(e, "Unknown error"), "error")
                                             }
                                         }
                                     })
@@ -1071,8 +1096,8 @@ export default function DashboardPage() {
                                             showToast(res.error || 'Erase failed', 'error');
                                         }
                                     }
-                                } catch (err: any) {
-                                    showToast('Erase failed: ' + (err.message || 'Unknown error'), 'error');
+                                } catch (err: unknown) {
+                                    showToast('Erase failed: ' + getErrorMessage(err, 'Unknown error'), 'error');
                                 } finally {
                                     setSubmittingErase(false);
                                 }
@@ -1107,6 +1132,6 @@ export default function DashboardPage() {
     );
 }
 
-function cn(...inputs: any[]) {
+function cn(...inputs: Array<string | false | null | undefined>) {
     return inputs.filter(Boolean).join(' ');
 }

@@ -6,29 +6,47 @@ This guide documents the exact installer flow and defaults used by `scripts/inst
 
 - Debian 12 (bookworm), Debian 13 (trixie), or Ubuntu 24.04 LTS with `systemd` and `apt`.
 
-## Quick install
+## Quick install (prebuilt appliance release)
+
+Prebuilt release tarballs include verified `frontend/dist/` assets, runtime-only Python requirements (`requirements.txt`), `THIRD_PARTY_NOTICES.md`, `SBOM.cdx.json`, `DEPENDENCY_INVENTORY.json`, and `RELEASE_MANIFEST.json`, so **Node.js, npm, `pytest`, Playwright, and compilers are not installed on the appliance**:
 
 ```bash
-git clone https://github.com/NotARaptor/FOSSILSAFE.git
-cd FOSSILSAFE/scripts
+VERSION="1.0.0"
+sha256sum -c "fossilsafe-${VERSION}.tar.gz.sha256"
+tar -xzf "fossilsafe-${VERSION}.tar.gz"
+cd "fossilsafe-${VERSION}"
 sudo ./install.sh
 ```
 
-Headless API-only install:
+Headless API-only install (loopback port 5000 by default, no Nginx):
 
 ```bash
-git clone https://github.com/NotARaptor/FOSSILSAFE.git
-cd FOSSILSAFE/scripts
 sudo ./install.sh --headless
 ```
+
+Non-interactive upgrade of an existing appliance (verifies `RELEASE_MANIFEST.json`, checks for active jobs, backs up DB/config/install to `/var/backups/fossilsafe/`, rebuilds a clean runtime-only virtualenv, and rolls back automatically on failure):
+
+```bash
+sudo ./install.sh --upgrade --non-interactive
+```
+
+### Online / Offline Installation Limitations
+
+- Standard appliance installation and upgrades require outbound HTTP/HTTPS access to configured Debian/Ubuntu `apt` repositories (to install OS tools such as `mtx`, `mt-st`, `sg3-utils`, `smbclient`, `nginx`, `openssl`, `fuse3`) and PyPI (to populate `/opt/fossilsafe/venv` from `requirements.txt`).
+- Air-gapped offline environments are not supported out of the box unless local `apt` mirrors and a local Python wheel mirror (`PIP_INDEX_URL` / `PIP_FIND_LINKS`) are provided.
+- Source checkout installation (`./install.sh` without `RELEASE_MANIFEST.json` and prebuilt `frontend/dist/`) is intended for developer/staging setups only; it additionally installs Node.js/npm to compile the UI.
+
+### Manual Rollback Notes
+
+If an upgrade fails mid-flight, `scripts/install.sh` restores the previous `/opt/fossilsafe` runtime, `/var/www/fossilsafe` UI bundle, `/etc/fossilsafe/config.json`, `state.json`, and `lto_backup.db` from the timestamped snapshot in `/var/backups/fossilsafe/`. To downgrade manually after a completed upgrade, unpack the previous release archive and run `sudo ./install.sh --upgrade --non-interactive`, or restore files from the corresponding `/var/backups/fossilsafe/` backup directory with `fossilsafe.service` stopped.
 
 ## Installer prompts (interactive mode)
 
 When run in a TTY, the installer shows defaults and then asks:
 
 1. **Use defaults? [Y/n]**
-   - Default mode: **UI (nginx + frontend)**
-   - Default UI port: **8080**
+   - Default mode: **UI (nginx HTTPS + frontend)**
+   - Default UI port: **443**
    - Default backend bind: **127.0.0.1**
    - Default backend port: **5000**
    - Default DB path: **/var/lib/fossilsafe/lto_backup.db**
@@ -55,7 +73,7 @@ The installer also respects environment variables:
 - `FOSSILSAFE_STATE_PATH` (default `/var/lib/fossilsafe/state.json`)
 - `FOSSILSAFE_CREDENTIAL_KEY_PATH` (default `/var/lib/fossilsafe/credential_key.bin`)
 - `FOSSILSAFE_CATALOG_BACKUP_DIR` (default `/var/lib/fossilsafe/catalog-backups`)
-- `FOSSILSAFE_UI_PORT` (default `8080` if UI mode)
+- `FOSSILSAFE_UI_PORT` (default `443` in UI mode; HTTPS via `nginx`)
 - `FOSSILSAFE_BACKEND_PORT` (default `5000`)
 - `FOSSILSAFE_BACKEND_BIND` (default `127.0.0.1`)
 - `FOSSILSAFE_HEADLESS=1` (skip UI build + nginx)
@@ -64,11 +82,11 @@ The installer also respects environment variables:
 
 ## Packages installed by the script
 
-UI mode installs:
+Prebuilt appliance UI mode installs runtime OS packages only (**no** `nodejs` or `npm`):
 
-- `acl`, `coreutils`, `curl`, `fuse3`, `libfuse3-4` (or `libfuse3-3` on Debian 12), `gzip`, `lsscsi`, `mtx`, `mt-st`, `nginx`, `python3`, `python3-venv`, `rsync`, `sg3-utils`, `smbclient`, `cifs-utils`, `sudo`, `tar`, `util-linux`, `nodejs`, `npm`
+- `acl`, `coreutils`, `curl`, `fuse3`, `libfuse3-4` (or `libfuse3-3` on Debian 12), `gzip`, `lsscsi`, `mtx`, `mt-st`, `nginx`, `python3`, `python3-venv`, `rsync`, `sg3-utils`, `smbclient`, `cifs-utils`, `sudo`, `tar`, `util-linux`, `certbot`, `python3-certbot-nginx`
 
-Headless mode installs the same list **minus** `nginx`, `nodejs`, and `npm`.
+Headless mode installs the same list **minus** `nginx`, `certbot`, `python3-certbot-nginx`, `nodejs`, and `npm`. Only source-checkout UI builds without prebuilt `frontend/dist/` request `nodejs` and `npm`.
 
 ### LTFS tooling requirement
 
@@ -103,12 +121,9 @@ binaries into `/usr/local/bin`. See `THIRD_PARTY_NOTICES.md` for LTFS attributio
 10. Writes `fossilsafe.service` and, in UI mode, nginx config + static assets.
 11. Starts and enables the `fossilsafe.service` systemd unit (if systemd is available).
 
-### Frontend build determinism
+### Frontend packaging and manifest verification
 
-UI installs always use `npm ci` with the committed `frontend/package-lock.json`. The installer runs
-the npm install/build steps as the `fossilsafe` service user and repairs any root-owned
-`frontend/node_modules` from prior runs. Frontend build output is captured in
-`/var/log/fossilsafe/install-frontend.log`; if the build fails, consult this log for the full error.
+Release bundles produced by `./scripts/build-release.sh --version <ver>` contain prebuilt static assets under `frontend/dist/` and SHA-256 checksums in `RELEASE_MANIFEST.json`. `install.sh` verifies all manifest checksums and asset references before modifying `/opt/fossilsafe` or `/var/www/fossilsafe`. No `frontend/src/`, `node_modules/`, or `requirements-dev.txt` are required on the appliance.
 
 ## Tape device permissions and symlinks
 

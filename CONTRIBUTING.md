@@ -40,5 +40,23 @@ For the full DCO text, please see [DCO.md](DCO.md).
 ## Code Style Expectations
 Prefer clear, readable code over clever tricks. Since this is an infrastructure project, reliability and practical engineering are the top priorities.
 
+## Development Environment & Verification
+
+Developers building from a clean Git checkout should use a local `.venv` alongside Node.js 22+ / npm:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+(cd frontend && npm ci)
+```
+
+Before opening a pull request or creating a release archive, run the full verification checks:
+
+```bash
+PYTHONPATH=. .venv/bin/python -m pytest -rs backend/tests/
+(cd frontend && npm run lint && npx tsc -b && CI=true npx vitest run && npm run build)
+```
+
 ## Documentation Improvements
 Fixing typos, clarifying instructions, or adding examples in the `docs/` folder is always appreciated. Practical guidance is preferred over marketing language.

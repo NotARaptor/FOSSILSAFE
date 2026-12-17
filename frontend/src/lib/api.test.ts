@@ -35,9 +35,9 @@ describe('ApiClient', () => {
 
     describe('cleanupLogs', () => {
         it('should call cleanup endpoint with retention days', async () => {
-            ;(fetch as any)
-                .mockResolvedValueOnce(mockJsonResponse({ csrf_token: 'csrf-1' }))
-                .mockResolvedValueOnce(mockJsonResponse({ success: true, deleted_count: 50 }))
+            vi.mocked(fetch)
+                .mockResolvedValueOnce(mockJsonResponse({ csrf_token: 'csrf-1' }) as unknown as Response)
+                .mockResolvedValueOnce(mockJsonResponse({ success: true, deleted_count: 50 }) as unknown as Response)
 
             const result = await api.cleanupLogs(30)
             expect(result.success).toBe(true)
@@ -53,9 +53,9 @@ describe('ApiClient', () => {
 
     describe('unloadTape', () => {
         it('should call unload endpoint', async () => {
-            ;(fetch as any)
-                .mockResolvedValueOnce(mockJsonResponse({ csrf_token: 'csrf-2' }))
-                .mockResolvedValueOnce(mockJsonResponse({ success: true, message: 'Unload started' }))
+            vi.mocked(fetch)
+                .mockResolvedValueOnce(mockJsonResponse({ csrf_token: 'csrf-2' }) as unknown as Response)
+                .mockResolvedValueOnce(mockJsonResponse({ success: true, message: 'Unload started' }) as unknown as Response)
 
             const result = await api.unloadTape(0)
             expect(result.success).toBe(true)
@@ -68,9 +68,9 @@ describe('ApiClient', () => {
 
     describe('wipeTape', () => {
         it('should call wipe endpoint for specified barcode', async () => {
-            ;(fetch as any)
-                .mockResolvedValueOnce(mockJsonResponse({ csrf_token: 'csrf-3' }))
-                .mockResolvedValueOnce(mockJsonResponse({ success: true, job_id: 123 }))
+            vi.mocked(fetch)
+                .mockResolvedValueOnce(mockJsonResponse({ csrf_token: 'csrf-3' }) as unknown as Response)
+                .mockResolvedValueOnce(mockJsonResponse({ success: true, job_id: 123 }) as unknown as Response)
 
             const result = await api.wipeTape('TAPE01', 0)
             expect(result.success).toBe(true)

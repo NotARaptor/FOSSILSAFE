@@ -1,4 +1,5 @@
 import importlib
+import importlib.util
 import os
 import sys
 import tempfile
@@ -10,12 +11,14 @@ try:
 except ImportError:
     FLASK_AVAILABLE = False
 
-# Eventlet is incompatible with Python 3.14+ (missing thread.start_joinable_thread)
-PYTHON_314_PLUS = sys.version_info >= (3, 14)
+# Legacy eventlet (if installed locally) is incompatible with Python 3.14+
+EVENTLET_PYTHON314_CONFLICT = (
+    sys.version_info >= (3, 14) and importlib.util.find_spec("eventlet") is not None
+)
 
 
 @unittest.skipIf(not FLASK_AVAILABLE, "Flask not installed")
-@unittest.skipIf(PYTHON_314_PLUS, "Eventlet incompatible with Python 3.14+")
+@unittest.skipIf(EVENTLET_PYTHON314_CONFLICT, "Eventlet incompatible with Python 3.14+")
 class WsgiSafeImportTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
