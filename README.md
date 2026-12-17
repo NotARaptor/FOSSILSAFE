@@ -13,6 +13,18 @@
 FossilSafe is an open-source tool for managing LTO tape backups with a focus on simple, reliable archival workflows. It is designed for homelabs, studios, and small organizations that need a practical way to back up essential data securely to tape.
 Unlike traditional backup suites, FossilSafe focuses on simple, transparent tape workflows built around LTFS and standard Linux tools.
 
+## Easy Install
+
+Install the newest published FossilSafe appliance release on Debian 12/13 or Ubuntu 24.04 LTS (`sudo`, no Node.js required):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/NotARaptor/FOSSILSAFE/main/scripts/get-fossilsafe.sh | sudo bash
+```
+
+The bootstrap script fetches the newest published release from GitHub, verifies its SHA-256 checksum before extraction, and starts `install.sh`. Pass installer flags after `--` (for example `| sudo bash -s -- --headless` or `--upgrade`), set `FOSSILSAFE_VERSION=1.0.0-alpha.1` to pin a specific version, or inspect [scripts/get-fossilsafe.sh](scripts/get-fossilsafe.sh) / use the manual archive steps under [Installation & Upgrade](#installation--upgrade-prebuilt-appliance-releases) below.
+
+After installation, open the Web UI over HTTPS at `https://<host>`.
+
 ## Why FossilSafe Exists
 
 FossilSafe was built to bring the reliability of tape storage formats like LTFS to users who do not require the overhead of legacy enterprise suites. It provides a straightforward appliance experience—managing jobs, formatting media, streaming parallel writes, and maintaining long-term hardware-independent archives from a single host.
@@ -53,7 +65,9 @@ Feedback, hardware compatibility reports, and real-world testing are extremely v
 Download and verify a prebuilt FossilSafe release archive on the target Linux host (no Node.js, npm, or dev tools required):
 
 ```bash
-VERSION="1.0.0"
+VERSION="1.0.0-alpha.1"
+curl -fLO "https://github.com/NotARaptor/FOSSILSAFE/releases/download/v${VERSION}/fossilsafe-${VERSION}.tar.gz"
+curl -fLO "https://github.com/NotARaptor/FOSSILSAFE/releases/download/v${VERSION}/fossilsafe-${VERSION}.tar.gz.sha256"
 sha256sum -c "fossilsafe-${VERSION}.tar.gz.sha256"
 tar -xzf "fossilsafe-${VERSION}.tar.gz"
 cd "fossilsafe-${VERSION}"

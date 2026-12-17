@@ -276,6 +276,7 @@ rsync -a \
   --exclude='e2e' \
   --exclude='build-release.sh' \
   --exclude='generate-sbom.py' \
+  --exclude='get-fossilsafe.sh' \
   --exclude='__pycache__' \
   --exclude='*.pyc' \
   --exclude='*.pyo' \

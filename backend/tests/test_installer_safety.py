@@ -768,3 +768,104 @@ echo "SNAP_DIR_OUT=${{UPGRADE_SNAPSHOT_DIR}}"
     assert not (snap_dir / "lto_backup.db-wal").exists()
     assert not (snap_dir / "lto_backup.db-shm").exists()
     assert _read_jobs_from_copy(snap_db, tmp_path) == [(1, "completed"), (2, "live_wal_row")]
+
+
+@pytest.mark.parametrize("bad_version", ["../evil", "1.0;id", "-bad", "1.0..2"])
+def test_get_fossilsafe_rejects_unsafe_version_and_repo(tmp_path, bad_version):
+    """Bootstrap script must reject path traversal, shell meta-characters, and malformed repos."""
+    import os
+
+    script = REPO_ROOT / "scripts" / "get-fossilsafe.sh"
+    env = os.environ.copy()
+    env["FOSSILSAFE_DRY_RUN"] = "1"
+    env["FOSSILSAFE_VERSION"] = bad_version
+    res = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, timeout=10)
+    assert res.returncode != 0
+    assert "Invalid release version string" in res.stderr
+
+    env["FOSSILSAFE_VERSION"] = "1.0.0-alpha.1"
+    env["FOSSILSAFE_REPO"] = "bad/repo/extra"
+    res_repo = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, timeout=10)
+    assert res_repo.returncode != 0
+    assert "Invalid repository slug" in res_repo.stderr
+
+
+def test_get_fossilsafe_verifies_checksum_and_resolves_latest_release(tmp_path):
+    """Bootstrap script must resolve latest release JSON, verify sha256 strictly, and reject corrupted checksums."""
+    import os
+    import stat
+    import tarfile
+
+    script = REPO_ROOT / "scripts" / "get-fossilsafe.sh"
+    version = "1.2.3-rc.1"
+    rel_name = f"fossilsafe-{version}"
+    stage = tmp_path / rel_name
+    stage.mkdir()
+    (stage / "RELEASE_MANIFEST.json").write_text('{"version":"1.2.3-rc.1","files":{}}\n', encoding="utf-8")
+    inst = stage / "install.sh"
+    inst.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    inst.chmod(inst.stat().st_mode | stat.S_IXUSR)
+
+    tar_path = tmp_path / f"{rel_name}.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        tf.add(stage, arcname=rel_name)
+
+    good_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+    sha_file = tmp_path / f"{rel_name}.tar.gz.sha256"
+    sha_file.write_text(f"{good_sha}  {tar_path.name}\n", encoding="utf-8")
+
+    json_file = tmp_path / "releases.json"
+    json_file.write_text(
+        json.dumps([{"tag_name": f"v{version}", "draft": False}]),
+        encoding="utf-8",
+    )
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text(
+        f"""#!/usr/bin/env bash
+out=""
+url=""
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -H) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+if [[ "$url" == *"/releases?per_page="* ]]; then
+  cat {str(json_file)!r}
+elif [[ "$url" == *{tar_path.name!r} ]]; then
+  cp {str(tar_path)!r} "$out"
+elif [[ "$url" == *{sha_file.name!r} ]]; then
+  cp {str(sha_file)!r} "$out"
+else
+  exit 22
+fi
+""",
+        encoding="utf-8",
+    )
+    curl_stub.chmod(curl_stub.stat().st_mode | stat.S_IXUSR)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    env["FOSSILSAFE_DRY_RUN"] = "1"
+    env.pop("FOSSILSAFE_VERSION", None)
+
+    res_ok = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, timeout=15)
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert f"Verified FossilSafe {version}" in res_ok.stdout
+
+    # Corrupt checksum file must fail before extraction
+    sha_file.write_text(f"{'0' * 64}  {tar_path.name}\n", encoding="utf-8")
+    res_bad_hash = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, timeout=15)
+    assert res_bad_hash.returncode != 0
+    assert "SHA-256 verification failed" in res_bad_hash.stderr
+
+    # Wrong filename in checksum file must be rejected cleanly
+    sha_file.write_text(f"{good_sha}  other.tar.gz\n", encoding="utf-8")
+    res_bad_name = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, timeout=15)
+    assert res_bad_name.returncode != 0
+    assert "malformed or does not match" in res_bad_name.stderr
