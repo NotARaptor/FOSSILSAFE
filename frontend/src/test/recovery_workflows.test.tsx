@@ -75,7 +75,7 @@ describe('Disaster Recovery safe workflows and honest readiness checks', () => {
     expect(screen.queryByRole('option', { name: /CLN119CU/ })).not.toBeInTheDocument()
   })
 
-  it('CatalogRebuildWizard reviews discovered catalogs and commits via importScannedCatalog', async () => {
+  it('CatalogRebuildWizard reviews discovered catalogs and commits via importScannedCatalog with discovery_token', async () => {
     vi.spyOn(api, 'scanTapeForCatalog').mockResolvedValue({
       success: true,
       data: {
@@ -83,6 +83,7 @@ describe('Disaster Recovery safe workflows and honest readiness checks', () => {
         catalogs: [{ job_id: 42, backup_set_id: 'set-1', total_files: 12, total_bytes: 2048, _trust_level: 'trusted' }],
         trust_level: 'trusted',
         verification_message: 'Verified 1 catalog(s)',
+        discovery_token: 'tok-scan-42',
       },
     })
     const importSpy = vi.spyOn(api, 'importScannedCatalog').mockResolvedValue({
@@ -97,8 +98,28 @@ describe('Disaster Recovery safe workflows and honest readiness checks', () => {
     await waitFor(() => expect(screen.getByText(/JOB-42 · Set set-1/i)).toBeInTheDocument())
     fireEvent.click(screen.getByRole('button', { name: 'Import to Catalog' }))
 
-    await waitFor(() => expect(importSpy).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(importSpy).toHaveBeenCalledWith('tok-scan-42'))
     expect(screen.getByText(/Imported 12 files into the catalog database/i)).toBeInTheDocument()
+  })
+
+  it('CatalogRebuildWizard blocks import when scan response omits discovery_token', async () => {
+    vi.spyOn(api, 'scanTapeForCatalog').mockResolvedValue({
+      success: true,
+      data: {
+        catalog: { job_id: 42, backup_set_id: 'set-1', total_files: 12, total_bytes: 2048, _trust_level: 'trusted' },
+        catalogs: [{ job_id: 42, backup_set_id: 'set-1', total_files: 12, total_bytes: 2048, _trust_level: 'trusted' }],
+        trust_level: 'trusted',
+        verification_message: 'Verified 1 catalog(s)',
+      },
+    })
+    const importSpy = vi.spyOn(api, 'importScannedCatalog')
+
+    render(<CatalogRebuildWizard isOpen={true} onClose={vi.fn()} tapes={TAPES} />)
+    fireEvent.change(screen.getByLabelText(/Data Tape Barcode/i), { target: { value: 'HDA044L6' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Start Scan' }))
+
+    await waitFor(() => expect(screen.getByText(/did not return a discovery token/i)).toBeInTheDocument())
+    expect(importSpy).not.toHaveBeenCalled()
   })
 
   it('EmergencyDumpModal sends canonical barcode/destination payload and polls job status to completion', async () => {

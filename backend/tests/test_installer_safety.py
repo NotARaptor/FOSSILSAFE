@@ -522,6 +522,7 @@ HEADLESS=0
 HAVE_SYSTEMD=1
 SKIP_SYSTEM_SERVICES=0
 STAGED_VENV_DIR=""
+VENV_DIR={sys.prefix!r}
 INSTALL_DIR={vars_map['INSTALL_DIR']!r}
 DATA_DIR={vars_map['DATA_DIR']!r}
 DB_PATH={vars_map['DB_PATH']!r}
@@ -869,3 +870,122 @@ fi
     res_bad_name = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, timeout=15)
     assert res_bad_name.returncode != 0
     assert "malformed or does not match" in res_bad_name.stderr
+
+
+def test_installer_self_test_steps_headless_data_dir_and_uninstall_scripts(tmp_path):
+    """Verify --self-test runs cleanly, step headers are 1..12, DATA_DIR uses 0750, get-fossilsafe cleans temp dir, and uninstall has --help/root guard."""
+    # 1. Non-root --self-test must exit 0 cleanly
+    res_st = subprocess.run(
+        ["bash", str(INSTALL_SH), "--self-test", "--headless"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_st.returncode == 0, res_st.stderr
+    assert "Self-test mode" in res_st.stdout
+
+    # 2. Sequential step headers 1..12, openssl in UI packages, headless clears UI_PORT, DATA_DIR 0750 in rollback
+    script_text = INSTALL_SH.read_text(encoding="utf-8")
+    for n in range(1, 13):
+        assert f'step_header "[{n}/${{STEP_TOTAL}}]' in script_text, f"Missing step [{n}/12]"
+    assert '"[5/${STEP_TOTAL}] LTFS readiness"' not in script_text
+    assert '  openssl\n' in script_text
+    assert 'if [[ "${UI_PORT_SET}" -eq 0 ]]; then\n    UI_PORT=""' in script_text
+    assert '(pathlib.Path(os.environ["DATA_DIR"]), 0o750)' in script_text
+
+    # 3. uninstall.sh --help exits 0 without prompting; non-root invocation fails closed
+    uninstall_script = INSTALL_SH.parent / "uninstall.sh"
+    res_help = subprocess.run(["bash", str(uninstall_script), "--help"], capture_output=True, text=True, timeout=10)
+    assert res_help.returncode == 0
+    assert "Usage:" in res_help.stdout
+    res_nonroot = subprocess.run(["bash", str(uninstall_script), "--yes"], capture_output=True, text=True, timeout=10)
+    assert res_nonroot.returncode != 0
+    assert "Root privileges" in res_nonroot.stderr
+
+    # 4. get-fossilsafe.sh does not use exec before EXIT cleanup of /tmp/fossilsafe-get.*
+    get_text = (INSTALL_SH.parent / "get-fossilsafe.sh").read_text(encoding="utf-8")
+    assert "exec ./install.sh" not in get_text
+
+
+def test_rollback_db_replace_failure_after_wal_removal_restores_wal_and_gates_restart(tmp_path):
+    """Failure during mv after WAL/SHM removal must restore live DB+WAL+SHM cleanly, gate restart, and give truthful guidance."""
+    vars_map, sctl_log = _prepare_rollback_env(tmp_path / "mv_fail_after_wal")
+    db_path = pathlib.Path(vars_map["DB_PATH"])
+    # Wrap `mv` in bash test harness so moving *.rollback.staging.* -> DB_PATH fails after WAL/SHM removal
+    res = _run_rollback_script(
+        vars_map,
+        """
+mv() {
+  if [[ "$*" == *".rollback.staging."* ]]; then
+    return 1
+  fi
+  command mv "$@"
+}
+UPGRADE_IN_PROGRESS=1
+rollback_upgrade
+""",
+    )
+    assert res.returncode != 0
+    assert "INCOMPLETE ROLLBACK:" in res.stderr
+    assert "restored pre-rollback database and WAL/SHM sidecars" in res.stderr
+    assert "Service restart state: NOT attempted" in res.stderr
+    assert "restart" not in sctl_log.read_text(encoding="utf-8")
+    # Realistic uncheckpointed WAL row must remain intact and recoverable on disk
+    assert _read_jobs_from_copy(db_path, tmp_path) == [(1, "completed"), (2, "live_wal_row")]
+    assert pathlib.Path(f"{db_path}-wal").exists()
+
+
+@pytest.mark.parametrize("scenario", ["signed", "empty", "damaged", "missing", "wrong_key"])
+def test_rollback_restores_matching_audit_checkpoint(tmp_path, monkeypatch, scenario):
+    from backend.database import Database
+    from backend.utils.hashing import AuditSigner
+
+    env, log = _prepare_rollback_env(tmp_path / "audit")
+    path = pathlib.Path(env["DB_PATH"])
+    key = pathlib.Path(env["CONFIG_PATH"]).parent / "audit_key.pem"
+    monkeypatch.setenv("FOSSIL_SAFE_AUDIT_KEY_PATH", str(key))
+    for suffix in ("", "-wal", "-shm"):
+        pathlib.Path(str(path) + suffix).unlink(missing_ok=True)
+    db = Database(str(path))
+    if scenario != "empty":
+        db.add_audit_log("before")
+    db.close()
+    result = _run_rollback_script(env, f"""
+INSTALL_MODE="upgrade"
+BACKUP_BASE_DIR={str(tmp_path / "backups")!r}
+fail() {{ echo "FAIL: $*" >&2; exit 1; }}
+backup_existing_install
+echo "SNAP_DIR_OUT=${{UPGRADE_SNAPSHOT_DIR}}"
+""")
+    assert result.returncode == 0, result.stderr
+    env["SNAP_DIR"] = result.stdout.split("SNAP_DIR_OUT=")[1].strip()
+    snapshot = pathlib.Path(env["SNAP_DIR"]) / "lto_backup.db.audit-head"
+    db = Database(str(path))
+    db.add_audit_log("during")
+    db.close()
+    head = pathlib.Path(str(path) + ".audit-head")
+    previous = head.read_bytes()
+    if scenario == "damaged":
+        snapshot.write_bytes(previous)
+    if scenario == "missing":
+        snapshot.unlink()
+    if scenario == "wrong_key":
+        key.unlink()
+        AuditSigner()
+    result = _run_rollback_script(env, "UPGRADE_IN_PROGRESS=1; rollback_upgrade")
+    if scenario in ("damaged", "missing", "wrong_key"):
+        assert result.returncode != 0 and "restart " not in log.read_text()
+        assert head.read_bytes() == previous
+        with sqlite3.connect(path) as con:
+            assert con.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 2
+        return
+    assert result.returncode == 0, result.stderr
+    assert list(snapshot.parent.glob("pre-rollback-db.*/*.audit-head"))[0].read_bytes() == previous
+    assert head.exists() == (scenario == "signed")
+    db = Database(str(path))
+    try:
+        assert db.verify_audit_chain()["valid"]
+        db.add_audit_log("after")
+        assert db.verify_audit_chain()["checkpoint_verified"]
+    finally:
+        db.close()

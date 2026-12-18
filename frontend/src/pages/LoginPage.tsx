@@ -22,6 +22,14 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
                 setSsoEnabled(true)
             }
         })
+        if (typeof window !== 'undefined' && window.location?.search) {
+            const params = new URLSearchParams(window.location.search)
+            const ssoErr = params.get('error')
+            if (ssoErr) {
+                const details = params.get('details')
+                setError(details ? `SSO sign-in failed (${ssoErr}): ${details}` : `SSO sign-in failed (${ssoErr})`)
+            }
+        }
     }, [])
 
     const handleSubmit = async (e: React.FormEvent) => {
@@ -101,11 +109,19 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
                 throw new Error(errText || 'Login failed');
             }
 
-            const token = data.data?.token || data.token || '';
-            const userObj = data.data?.user;
-            const uname = userObj?.username || username;
-            const role = userObj?.role || 'operator';
-            localStorage.setItem('token', token);
+            const payload = (data.data || data) as {
+                token?: string;
+                username?: string;
+                role?: string;
+                user?: { id: number; username: string; role: string; has_2fa: boolean };
+            };
+            const token = payload.token || data.token || '';
+            const userObj = payload.user || data.user;
+            const uname = userObj?.username || payload.username || username;
+            const role = userObj?.role || payload.role || 'operator';
+            if (token) {
+                localStorage.setItem('token', token);
+            }
             onLogin(token, uname, role);
         } catch (err: unknown) {
             console.error('Login error:', err);

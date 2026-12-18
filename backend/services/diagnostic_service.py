@@ -13,8 +13,12 @@ from pathlib import Path
 from typing import Dict, Optional, List
 
 from backend.utils.datetime import now_utc_iso
+from backend.utils.hardware import inspect_ltfs_dumps
 from backend.config_store import load_config
 from backend.diag import run_diagnostics as run_backend_diagnostics
+import logging
+
+logger = logging.getLogger(__name__)
 
 class DiagnosticService:
     def __init__(self, db, tape_controller, log_manager, get_devices_func, library_manager=None):
@@ -23,6 +27,40 @@ class DiagnosticService:
         self.log_manager = log_manager
         self.get_devices = get_devices_func
         self.library_manager = library_manager
+        self._last_dump_alert_signature = None
+
+    def _inspect_and_report_ltfs_dumps(self) -> Dict:
+        """Inspect LTFS dump artifacts in temp storage and emit a deduplicated warning if pressure is high."""
+        summary = inspect_ltfs_dumps(dump_dir=tempfile.gettempdir())
+        if summary.get('pressure'):
+            sig = (
+                summary.get('count', 0),
+                summary.get('total_bytes', 0),
+                tuple(summary.get('warnings') or ()),
+            )
+            if sig != self._last_dump_alert_signature:
+                self._last_dump_alert_signature = sig
+                msg = "; ".join(summary.get('warnings') or ["LTFS diagnostic dump pressure detected"])
+                logger.warning("LTFS_DUMP_PRESSURE: %s", msg)
+                if hasattr(self.db, 'add_audit_log'):
+                    try:
+                        self.db.add_audit_log(
+                            action='LTFS_DUMP_PRESSURE',
+                            level='warning',
+                            category='hardware',
+                            message=msg,
+                            detail={
+                                'count': summary.get('count'),
+                                'total_bytes': summary.get('total_bytes'),
+                                'free_bytes': summary.get('free_bytes'),
+                                'dump_dir': summary.get('dump_dir'),
+                            },
+                        )
+                    except Exception:
+                        pass
+        else:
+            self._last_dump_alert_signature = None
+        return summary
 
     def run_health_check(self) -> Dict:
         """Run a quick system health check."""
@@ -83,6 +121,21 @@ class DiagnosticService:
             })
         except Exception as e:
             results['checks'].append({'name': 'Disk Space', 'status': 'warning', 'message': str(e)})
+
+        try:
+            dump_summary = self._inspect_and_report_ltfs_dumps()
+            results['checks'].append({
+                'name': 'LTFS Diagnostic Dumps',
+                'status': 'warning' if dump_summary.get('pressure') else 'pass',
+                'message': (
+                    "; ".join(dump_summary.get('warnings') or [])
+                    if dump_summary.get('pressure')
+                    else f"{dump_summary.get('count', 0)} dumps ({dump_summary.get('total_bytes', 0) / (1024 * 1024):.1f} MiB)"
+                ),
+                'details': dump_summary,
+            })
+        except Exception as e:
+            results['checks'].append({'name': 'LTFS Diagnostic Dumps', 'status': 'warning', 'message': str(e)})
         
         statuses = [c['status'] for c in results['checks']]
         # Overall status logic: fail if any fail, else warning if any warning, else pass
@@ -112,6 +165,12 @@ class DiagnosticService:
         
         # Add binary integrity audit (FS-04)
         results['binary_integrity'] = self.verify_system_binaries()
+
+        # Include LTFS diagnostic dump inspection (never deletes unresolved dumps)
+        try:
+            results['ltfs_dumps'] = self._inspect_and_report_ltfs_dumps()
+        except Exception:
+            results['ltfs_dumps'] = {'count': 0, 'pressure': False, 'warnings': ['Unable to inspect LTFS dumps']}
         
         # Update overall status if health, compression, or integrity failed
         if health['overall'] == 'fail' or results['compression_test'].get('overall') == 'fail' or results['binary_integrity'].get('overall') == 'fail':
@@ -501,6 +560,12 @@ class DiagnosticService:
                 journal = _safe_run(['journalctl', '-u', 'fossilsafe', '-n', '500', '--no-pager', '-l'], timeout=10)
                 with open(os.path.join(bundle_dir, 'journalctl.txt'), 'w') as f:
                     f.write(journal.get('stdout', '') + journal.get('stderr', ''))
+            except Exception:
+                pass
+
+            try:
+                with open(os.path.join(bundle_dir, 'ltfs_dumps.json'), 'w') as f:
+                    json.dump(self._inspect_and_report_ltfs_dumps(), f, indent=2, default=str)
             except Exception:
                 pass
 

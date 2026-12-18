@@ -73,8 +73,8 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
     vi.spyOn(api, 'getSystemStats').mockResolvedValue({ success: true, data: { mailslot_enabled: false, mailslot_count: 0 } as SystemInfo })
 
     fireEvent.click(screen.getByRole('button', { name: 'Maintenance' }))
-    await waitFor(() => expect(screen.getByLabelText(/Log Retention Policy/i)).toBeInTheDocument())
-    expect((screen.getByLabelText(/Log Retention Policy/i) as HTMLSelectElement).value).toBe('')
+    await waitFor(() => expect(screen.getByLabelText(/Manual Log Cleanup \(One-Shot\)/i)).toBeInTheDocument())
+    expect((screen.getByLabelText(/Manual Log Cleanup \(One-Shot\)/i) as HTMLSelectElement).value).toBe('')
     expect(screen.getByText(/0 mail slots detected/i)).toBeInTheDocument()
   })
 
@@ -261,5 +261,43 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
     if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
       expect(localStorage.getItem('apiKey')).toBeNull()
     }
+  })
+
+  it('SettingsPage requires backend Vault health before green banner and resets Manual Log Cleanup select on cancel', async () => {
+    vi.spyOn(api, 'getSystemInfo').mockResolvedValue({
+      success: true,
+      data: {
+        version: '1.0.0',
+        hostname: 'fsafe',
+        uptime: 100,
+        load_avg: [0.1, 0.1, 0.1],
+        hardware_available: true,
+        hardware_reason: null,
+      },
+    })
+    vi.spyOn(api, 'getKMSConfig').mockResolvedValue({
+      success: true,
+      data: { type: 'local', vault_addr: '', mount_path: 'secret', vault_token_configured: false },
+    })
+    vi.spyOn(api, 'getKMSStatus').mockResolvedValue({
+      success: true,
+      data: { type: 'LocalKeyProvider', available: true },
+    })
+
+    wrap(<SettingsPage />, ['/settings?tab=maintenance'])
+    fireEvent.click(await screen.findByRole('button', { name: 'Maintenance' }))
+    const cleanupSelect = (await screen.findByLabelText(/Manual Log Cleanup \(One-Shot\)/i)) as HTMLSelectElement
+    fireEvent.change(cleanupSelect, { target: { value: '30' } })
+    expect(await screen.findByText(/Run One-Shot Log Cleanup/i)).toBeInTheDocument()
+
+    // Cancelling confirmation resets dropdown back to empty string
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(cleanupSelect.value).toBe('')
+
+    // Toggling Vault shows unverified warning rather than verified green banner
+    const vaultCheckbox = screen.getByRole('checkbox', { name: /Enable Vault Provider/i })
+    fireEvent.click(vaultCheckbox)
+    expect(await screen.findByText(/Vault Unsaved or Unverified/i)).toBeInTheDocument()
+    expect(screen.queryByText(/Vault Integration Verified and Secure/i)).not.toBeInTheDocument()
   })
 })

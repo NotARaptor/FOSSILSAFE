@@ -3,8 +3,13 @@ from flask_wtf.csrf import generate_csrf
 from backend.utils.responses import success_response
 from backend.utils.encryption import encrypt_secret, decrypt_secret
 from backend.rate_limiter import RateLimiter
+import base64
+import hashlib
+import hmac as _hmac
 import os
+import time
 import urllib.parse
+from typing import Optional
 
 auth_bp = Blueprint('auth', __name__)
 _login_rate_limiter = RateLimiter()
@@ -46,7 +51,7 @@ import requests
 import secrets
 import json
 from flask import request, redirect, url_for, session as flask_session
-from backend.auth import get_auth_manager, require_admin, require_auth
+from backend.auth import get_auth_manager, require_admin, require_auth, require_auth_allow_pending_2fa
 from backend.utils.responses import error_response
 
 def get_oidc_config(db):
@@ -86,6 +91,150 @@ def get_sso_config():
         safe_config['client_secret'] = '********'
         
     return success_response(data=safe_config)
+
+def _b64url_decode(data: str) -> bytes:
+    padding = '=' * (-len(data) % 4)
+    return base64.urlsafe_b64decode(data + padding)
+
+
+def _jwk_to_public_key(jwk: dict):
+    from cryptography.hazmat.primitives.asymmetric import rsa, ec, ed25519
+    kty = jwk.get('kty')
+    if kty == 'RSA':
+        n = int.from_bytes(_b64url_decode(jwk['n']), 'big')
+        e = int.from_bytes(_b64url_decode(jwk['e']), 'big')
+        return rsa.RSAPublicNumbers(e, n).public_key()
+    if kty == 'EC':
+        crv_map = {
+            'P-256': ec.SECP256R1(),
+            'P-384': ec.SECP384R1(),
+            'P-521': ec.SECP521R1(),
+        }
+        curve = crv_map.get(jwk.get('crv'))
+        if not curve:
+            raise ValueError(f"Unsupported EC curve: {jwk.get('crv')}")
+        x = int.from_bytes(_b64url_decode(jwk['x']), 'big')
+        y = int.from_bytes(_b64url_decode(jwk['y']), 'big')
+        return ec.EllipticCurvePublicNumbers(x, y, curve).public_key()
+    if kty == 'OKP' and jwk.get('crv') == 'Ed25519':
+        return ed25519.Ed25519PublicKey.from_public_bytes(_b64url_decode(jwk['x']))
+    raise ValueError(f"Unsupported JWK key type: {kty}")
+
+
+def _verify_jwt_signature(signing_input: bytes, signature: bytes, alg: str, pub_key) -> None:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, ec, ed25519
+    from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+
+    hash_algs = {'256': hashes.SHA256(), '384': hashes.SHA384(), '512': hashes.SHA512()}
+    if alg in ('RS256', 'RS384', 'RS512'):
+        pub_key.verify(signature, signing_input, padding.PKCS1v15(), hash_algs[alg[2:]])
+        return
+    if alg in ('PS256', 'PS384', 'PS512'):
+        h_alg = hash_algs[alg[2:]]
+        pub_key.verify(
+            signature,
+            signing_input,
+            padding.PSS(mgf=padding.MGF1(h_alg), salt_length=h_alg.digest_size),
+            h_alg,
+        )
+        return
+    if alg in ('ES256', 'ES384', 'ES512'):
+        h_alg = hash_algs[alg[2:]]
+        coord_size = (pub_key.curve.key_size + 7) // 8
+        if len(signature) != coord_size * 2:
+            raise ValueError("Invalid ECDSA signature length")
+        r = int.from_bytes(signature[:coord_size], 'big')
+        s = int.from_bytes(signature[coord_size:], 'big')
+        pub_key.verify(encode_dss_signature(r, s), signing_input, ec.ECDSA(h_alg))
+        return
+    if alg == 'EdDSA' and isinstance(pub_key, ed25519.Ed25519PublicKey):
+        pub_key.verify(signature, signing_input)
+        return
+    raise ValueError(f"Unsupported JWT signature algorithm: {alg}")
+
+
+def _verify_oidc_id_token(id_token: str, config: dict, expected_nonce: Optional[str]) -> dict:
+    """Validate OIDC id_token JWT signature via JWKS and verify claims strictly."""
+    if not id_token or not isinstance(id_token, str):
+        raise ValueError("Missing OIDC id_token")
+    parts = id_token.split('.')
+    if len(parts) != 3:
+        raise ValueError("Malformed JWT")
+    header_b64, payload_b64, sig_b64 = parts
+    header = json.loads(_b64url_decode(header_b64).decode('utf-8'))
+    claims = json.loads(_b64url_decode(payload_b64).decode('utf-8'))
+
+    alg = header.get('alg', '')
+    if not alg or alg.lower() == 'none' or alg.startswith('HS'):
+        raise ValueError(f"Rejected JWT algorithm: {alg}")
+
+    jwks_uri = config.get('jwks_uri')
+    if not jwks_uri:
+        raise ValueError("OIDC configuration missing jwks_uri")
+    from backend.utils.validation import validate_webhook_url
+    valid_jwks, jwks_err = validate_webhook_url(jwks_uri)
+    if not valid_jwks:
+        raise ValueError(jwks_err or "Invalid jwks_uri")
+
+    jwks_resp = requests.get(jwks_uri, timeout=5, allow_redirects=False)
+    jwks_resp.raise_for_status()
+    jwks = jwks_resp.json()
+    keys = jwks.get('keys', [])
+    if not isinstance(keys, list) or not keys:
+        raise ValueError("Empty JWKS keyset")
+
+    kid = header.get('kid')
+    candidates = [k for k in keys if (kid is None or k.get('kid') == kid)]
+    if not candidates:
+        raise ValueError(f"No matching JWKS key for kid={kid}")
+
+    signing_input = f"{header_b64}.{payload_b64}".encode('ascii')
+    signature = _b64url_decode(sig_b64)
+
+    verified = False
+    last_err = None
+    for jwk in candidates:
+        try:
+            pub_key = _jwk_to_public_key(jwk)
+            _verify_jwt_signature(signing_input, signature, alg, pub_key)
+            verified = True
+            break
+        except Exception as exc:
+            last_err = exc
+    if not verified:
+        raise ValueError(f"ID token signature verification failed: {last_err}")
+
+    now = int(time.time())
+    exp = claims.get('exp')
+    if not isinstance(exp, (int, float)) or exp < now - 60:
+        raise ValueError("ID token expired")
+    nbf = claims.get('nbf')
+    if isinstance(nbf, (int, float)) and nbf > now + 60:
+        raise ValueError("ID token not yet valid")
+
+    issuer = (config.get('issuer') or '').rstrip('/')
+    claim_iss = (claims.get('iss') or '').rstrip('/')
+    if not issuer or not _hmac.compare_digest(claim_iss, issuer):
+        raise ValueError("ID token issuer mismatch")
+
+    aud = claims.get('aud')
+    client_id = config.get('client_id') or ''
+    if isinstance(aud, list):
+        if client_id not in aud:
+            raise ValueError("ID token audience mismatch")
+        if len(aud) > 1 and claims.get('azp') != client_id:
+            raise ValueError("ID token azp mismatch")
+    elif aud != client_id:
+        raise ValueError("ID token audience mismatch")
+
+    if not expected_nonce or not isinstance(claims.get('nonce'), str) or not _hmac.compare_digest(claims['nonce'], expected_nonce):
+        raise ValueError("ID token nonce mismatch")
+
+    if not claims.get('sub'):
+        raise ValueError("ID token missing subject")
+    return claims
+
 
 @auth_bp.route('/api/auth/sso/config', methods=['POST'])
 @require_admin
@@ -127,6 +276,15 @@ def update_sso_config():
          # Fallback or strict error? Let's verify discovery works as a validation step.
          return error_response(f"OIDC Discovery failed for {issuer}: {str(e)}")
 
+    for ep_name in ('authorization_endpoint', 'token_endpoint', 'userinfo_endpoint', 'jwks_uri'):
+        ep_url = provider_config.get(ep_name)
+        if ep_name in ('authorization_endpoint', 'token_endpoint', 'jwks_uri') and not ep_url:
+            return error_response(f"OIDC Discovery response missing required {ep_name}", status_code=400)
+        if ep_url:
+            ok_ep, err_ep = validate_webhook_url(ep_url)
+            if not ok_ep:
+                return error_response(err_ep or f"Invalid OIDC {ep_name}", status_code=400)
+
     new_config = {
         'enabled': enabled,
         'issuer': issuer,
@@ -162,19 +320,18 @@ def sso_login():
     flask_session['oidc_state'] = state
     flask_session['oidc_nonce'] = nonce
     
-    # Build redirect URL
+    # Build redirect URL safely
     redirect_uri = url_for('auth.sso_callback', _external=True)
-    
-    auth_url = (
-        f"{config['authorization_endpoint']}?"
-        f"client_id={config['client_id']}&"
-        f"response_type=code&"
-        f"scope=openid email profile&"
-        f"redirect_uri={redirect_uri}&"
-        f"state={state}&"
-        f"nonce={nonce}"
-    )
-    
+    params = urllib.parse.urlencode({
+        'client_id': config['client_id'],
+        'response_type': 'code',
+        'scope': 'openid email profile',
+        'redirect_uri': redirect_uri,
+        'state': state,
+        'nonce': nonce,
+    })
+    auth_url = f"{config['authorization_endpoint']}?{params}"
+
     return redirect(auth_url)
 
 @auth_bp.route('/api/auth/sso/callback', methods=['GET'])
@@ -191,9 +348,10 @@ def sso_callback():
     if not code or not state:
          return redirect("/?error=sso_invalid_request")
          
-    # Verify state (one-time use)
+    # Verify state and nonce (one-time use)
     stored_state = flask_session.pop('oidc_state', None)
-    if not stored_state or state != stored_state:
+    expected_nonce = flask_session.pop('oidc_nonce', None)
+    if not stored_state or not _hmac.compare_digest(str(state), str(stored_state)):
         return redirect("/?error=sso_state_mismatch")
         
     auth_mgr = get_auth_manager()
@@ -204,8 +362,13 @@ def sso_callback():
 
     redirect_uri = url_for('auth.sso_callback', _external=True)
     
-    # Exchange code for token
+    # Exchange code for token and strictly validate OIDC ID token
     try:
+        from backend.utils.validation import validate_webhook_url
+        ok_tok, _ = validate_webhook_url(config.get('token_endpoint', ''))
+        if not ok_tok:
+            return redirect("/?error=sso_invalid_endpoint")
+
         token_resp = requests.post(
             config['token_endpoint'],
             data={
@@ -216,21 +379,33 @@ def sso_callback():
                 'client_secret': config['client_secret'],
             },
             headers={'Accept': 'application/json'},
-            timeout=10
+            timeout=10,
+            allow_redirects=False,
         )
         token_resp.raise_for_status()
         tokens = token_resp.json()
+
+        id_claims = _verify_oidc_id_token(tokens.get('id_token'), config, expected_nonce)
         access_token = tokens.get('access_token')
-        
-        # Get User Info
-        user_resp = requests.get(
-            config['userinfo_endpoint'],
-            headers={'Authorization': f"Bearer {access_token}"},
-            timeout=10
-        )
-        user_resp.raise_for_status()
-        user_info = user_resp.json()
-        
+        user_info = dict(id_claims)
+
+        userinfo_ep = config.get('userinfo_endpoint')
+        if userinfo_ep and access_token:
+            ok_ui, _ = validate_webhook_url(userinfo_ep)
+            if not ok_ui:
+                return redirect("/?error=sso_invalid_endpoint")
+            user_resp = requests.get(
+                userinfo_ep,
+                headers={'Authorization': f"Bearer {access_token}"},
+                timeout=10,
+                allow_redirects=False,
+            )
+            user_resp.raise_for_status()
+            fetched_info = user_resp.json()
+            if fetched_info.get('sub') and fetched_info['sub'] != id_claims['sub']:
+                return redirect("/?error=sso_subject_mismatch")
+            user_info.update(fetched_info)
+
     except Exception as e:
         print(f"SSO Token Exchange Error: {e}")
         return redirect("/?error=sso_token_exchange_failed")
@@ -315,13 +490,9 @@ def sso_callback():
     
     is_https = request.is_secure or request.headers.get('X-Forwarded-Proto') == 'https'
     resp = redirect("/")
-    resp.set_cookie('sso_token', session_token, max_age=60, secure=is_https, httponly=False, samesite='Lax')
     resp.set_cookie('session_token', session_token, max_age=86400, secure=is_https, httponly=True, samesite='Lax')
-    # NOTE: Secure=False for local dev ease, should be True in prod. 
-    # HttpOnly=False so JS can read and put it in localStorage/headers for API calls? 
-    # Actually, better to use standard session cookie if we switched to that, but current arch usage is header-based 'Authorization: Bearer'
-    # So we let frontend read this cookie, set its own store, and then delete it.
-    
+    resp.delete_cookie('sso_token', samesite='Lax')
+
     return resp
 
 # --- Standard Auth Routes ---
@@ -409,26 +580,110 @@ def logout():
     resp.delete_cookie('sso_token', samesite='Lax')
     return resp, status
 
+def _extract_session_token() -> Optional[str]:
+    auth_header = request.headers.get('Authorization', '')
+    if auth_header.startswith('Bearer '):
+        return auth_header[7:]
+    return request.cookies.get('session_token')
+
+
 @auth_bp.route('/api/auth/me', methods=['GET'])
-@require_auth
 def get_me():
-    """Get current user info."""
+    """Get current user info (including pending 2FA completion state)."""
     auth_mgr = get_auth_manager()
-    user = auth_mgr.get_current_user()
-    if not user:
+    if not auth_mgr:
+        return error_response("Authentication system unavailable", status_code=503)
+
+    session = getattr(g, 'session', None)
+    if session is None:
+        token = _extract_session_token()
+        if not token:
+            return error_response("Authentication required", status_code=401)
+        session = auth_mgr.validate_session(token, allow_pending_2fa=True)
+        if not session:
+            return error_response("Invalid or expired session", status_code=401)
+        g.session = session
+
+    if getattr(session, 'token', None) == 'global_api_key' and getattr(session, 'user_id', None) == 0:
+        return success_response(data={
+            'id': 0,
+            'username': 'system',
+            'role': 'admin',
+            'has_2fa': True,
+            'two_factor_verified': True,
+            'require_2fa': False,
+        })
+
+    user = auth_mgr.get_user_by_id(session.user_id)
+    if not user or not getattr(user, 'is_active', True):
         return error_response("Not authenticated", status_code=401)
-        
+
+    has_totp = bool(user.totp_secret)
+    pending_2fa = bool(has_totp and not session.has_2fa)
     return success_response(data={
         'id': user.id,
         'username': user.username,
         'role': user.role,
-        'has_2fa': bool(user.totp_secret)
+        'has_2fa': has_totp,
+        'two_factor_verified': not pending_2fa,
+        'require_2fa': pending_2fa,
     })
 
 # --- 2FA Management ---
 
+@auth_bp.route('/api/auth/2fa/verify', methods=['POST'])
+@require_auth_allow_pending_2fa
+def verify_pending_2fa():
+    """Complete second-factor TOTP verification for a pending authenticated session (e.g. post-SSO)."""
+    auth_mgr = get_auth_manager()
+    if not auth_mgr:
+        return error_response("Authentication system unavailable", status_code=503)
+
+    token = _extract_session_token()
+    if not token:
+        return error_response("Authentication required", status_code=401)
+
+    session = auth_mgr.validate_session(token, allow_pending_2fa=True)
+    if not session:
+        return error_response("Invalid or expired session", status_code=401)
+
+    user = auth_mgr.get_user_by_id(session.user_id)
+    if not user or not getattr(user, 'is_active', True):
+        return error_response("Not authenticated", status_code=401)
+
+    client_ip = request.remote_addr or "unknown"
+    allowed, lock_msg = _login_rate_limiter.check_rate_limit(f"2fa:{user.id}:{client_ip}")
+    if not allowed:
+        return error_response(lock_msg or "Too many failed 2FA attempts", status_code=429)
+
+    data = request.get_json(silent=True) or {}
+    code = str(data.get('code') or data.get('totp_code') or '').strip()
+    if not code:
+        return error_response("2FA code is required", status_code=400)
+
+    if not user.totp_secret:
+        auth_mgr.complete_session_2fa(token)
+        return success_response(data={'token': token, 'has_2fa': False})
+
+    import pyotp
+    if not pyotp.TOTP(user.totp_secret).verify(code, valid_window=1):
+        _login_rate_limiter.record_attempt(f"2fa:{user.id}:{client_ip}")
+        return error_response("Invalid verification code", status_code=401)
+
+    _login_rate_limiter.clear_attempts(f"2fa:{user.id}:{client_ip}")
+    auth_mgr.complete_session_2fa(token)
+    return success_response(
+        data={
+            'token': token,
+            'user': {'id': user.id, 'username': user.username, 'role': user.role, 'has_2fa': True},
+            'has_2fa': True,
+        },
+        message="2FA verification complete",
+    )
+
+
 @auth_bp.route('/api/auth/2fa/setup', methods=['POST'])
-@require_admin # Adjust if non-admins can setup 2FA for themselves
+@require_auth
 def setup_2fa():
     auth_mgr = get_auth_manager()
     user = auth_mgr.get_current_user()

@@ -1,7 +1,9 @@
 import time
+import tempfile
 import threading
 from typing import Dict, List, Optional, Any
 from backend.utils.datetime import now_utc_iso
+from backend.utils.hardware import inspect_ltfs_dumps
 
 class MetricsService:
     """
@@ -39,14 +41,23 @@ class MetricsService:
                 self._api_timings = self._api_timings[-1000:]
     
     def _get_tape_metrics(self) -> Dict[str, int]:
-        """Get tape counts by status."""
+        """Get tape counts by normalized operational state."""
         metrics = {'online': 0, 'offline': 0, 'error': 0, 'total': 0}
         try:
             tapes = self.db.get_tape_inventory()
             for tape in tapes:
-                status = tape.get('status', 'offline').lower()
-                if status in metrics:
-                    metrics[status] += 1
+                barcode = str(tape.get('barcode') or '')
+                if not barcode or barcode.startswith('__'):
+                    continue
+                status = (tape.get('status') or 'offline').lower()
+                if status in ('available', 'loaded', 'in_use', 'online', 'cleaning'):
+                    metrics['online'] += 1
+                elif status in ('offline', 'empty'):
+                    metrics['offline'] += 1
+                elif status == 'error':
+                    metrics['error'] += 1
+                else:
+                    metrics['online'] += 1
                 metrics['total'] += 1
         except Exception:
             pass
@@ -83,6 +94,7 @@ class MetricsService:
         """Aggregate and return current system metrics (JSON format)."""
         tape_metrics = self._get_tape_metrics()
         job_metrics = self._get_job_metrics()
+        dump_metrics = inspect_ltfs_dumps(dump_dir=tempfile.gettempdir())
         
         with self._lock:
             timings = self._api_timings
@@ -107,6 +119,8 @@ class MetricsService:
                 "jobs_failed": job_metrics['failed'],
                 "jobs_running": job_metrics['running'],
                 "data_written_bytes": self._get_data_written_bytes(),
+                "ltfs_dump_count": dump_metrics['count'],
+                "ltfs_dump_bytes": dump_metrics['total_bytes'],
             },
             "performance": {
                 "api_requests_tracked": count,
@@ -154,23 +168,24 @@ class MetricsService:
         lines.append("# TYPE fossilsafe_data_written_bytes counter")
         lines.append(f"fossilsafe_data_written_bytes {data_bytes}")
         lines.append("")
+
+        # LTFS diagnostic dump pressure metrics
+        dump_metrics = inspect_ltfs_dumps(dump_dir=tempfile.gettempdir())
+        lines.append("# HELP fossilsafe_ltfs_dumps_count Number of LTFS diagnostic dump files present")
+        lines.append("# TYPE fossilsafe_ltfs_dumps_count gauge")
+        lines.append(f"fossilsafe_ltfs_dumps_count {dump_metrics['count']}")
+        lines.append("# HELP fossilsafe_ltfs_dumps_bytes Total bytes consumed by LTFS diagnostic dumps")
+        lines.append("# TYPE fossilsafe_ltfs_dumps_bytes gauge")
+        lines.append(f"fossilsafe_ltfs_dumps_bytes {dump_metrics['total_bytes']}")
+        lines.append("")
         
         # API latency histogram
         with self._lock:
             lines.append("# HELP fossilsafe_api_latency_seconds API request latency histogram")
             lines.append("# TYPE fossilsafe_api_latency_seconds histogram")
-            cumulative = 0
             for bucket in self.LATENCY_BUCKETS:
-                cumulative += self._histogram_counts.get(bucket, 0) - cumulative
-                # Actually need cumulative count
-                pass
-            
-            # Rebuild cumulative properly
-            cumulative = 0
-            for bucket in self.LATENCY_BUCKETS:
-                bucket_count = sum(1 for t in self._api_timings if t <= bucket)
-                lines.append(f'fossilsafe_api_latency_seconds_bucket{{le="{bucket}"}} {bucket_count}')
-            lines.append(f'fossilsafe_api_latency_seconds_bucket{{le="+Inf"}} {len(self._api_timings)}')
+                lines.append(f'fossilsafe_api_latency_seconds_bucket{{le="{bucket}"}} {self._histogram_counts.get(bucket, 0)}')
+            lines.append(f'fossilsafe_api_latency_seconds_bucket{{le="+Inf"}} {self._histogram_counts.get(float("inf"), self._total_requests)}')
             lines.append(f"fossilsafe_api_latency_seconds_sum {self._total_latency_sum:.4f}")
             lines.append(f"fossilsafe_api_latency_seconds_count {self._total_requests}")
         lines.append("")

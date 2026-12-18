@@ -37,11 +37,21 @@ def run_diagnostics():
                 summary = f"Self-test completed: {results.get('overall', 'unknown')}"
                 job_service.update_job_with_log(job_id, "completed", summary, "success")
                 if socketio:
-                    socketio.emit('job_update', {'job_id': job_id, 'job_type': 'diagnostics_run', 'type': 'diagnostics_run', 'status': 'completed', 'overall': results.get('overall')})
+                    from backend.utils.socketio_auth import emit_authorized_socketio_event
+                    emit_authorized_socketio_event(
+                        socketio,
+                        'job_update',
+                        {'job_id': job_id, 'job_type': 'diagnostics_run', 'type': 'diagnostics_run', 'status': 'completed', 'overall': results.get('overall')},
+                    )
             except Exception as e:
                 job_service.update_job_with_log(job_id, "error", f"Self-test failed: {e}", "error")
                 if socketio:
-                    socketio.emit('job_update', {'job_id': job_id, 'job_type': 'diagnostics_run', 'type': 'diagnostics_run', 'status': 'error', 'error': str(e)})
+                    from backend.utils.socketio_auth import emit_authorized_socketio_event
+                    emit_authorized_socketio_event(
+                        socketio,
+                        'job_update',
+                        {'job_id': job_id, 'job_type': 'diagnostics_run', 'type': 'diagnostics_run', 'status': 'error', 'error': str(e)},
+                    )
             finally:
                 job_service.cleanup_job_flag(job_id)
                 

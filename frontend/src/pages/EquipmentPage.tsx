@@ -68,6 +68,8 @@ export default function EquipmentPage() {
     const [loading, setLoading] = useState(!isDemoMode);
     const [error, setError] = useState<string | null>(null);
     const [scanning, setScanning] = useState(false);
+    const [releaseBlocks, setReleaseBlocks] = useState<Record<string, { drive?: number; barcode?: string | null; last_confirmed_step?: string; error?: string; next_action?: string }>>({});
+    const [clearingDrive, setClearingDrive] = useState<number | null>(null);
 
     const [confirmModal, setConfirmModal] = useState<{
         isOpen: boolean;
@@ -101,11 +103,20 @@ export default function EquipmentPage() {
                 setLoading(true);
                 isInitial = false;
             }
-            const [driveRes, statsRes, predRes] = await Promise.all([
+            const recPromise = typeof api.getLibraryReconciliation === 'function'
+                ? api.getLibraryReconciliation().catch(() => ({ success: false as const, data: undefined }))
+                : Promise.resolve({ success: false as const, data: undefined });
+            const [driveRes, statsRes, predRes, recRes] = await Promise.all([
                 api.getDriveHealth(),
                 api.getSystemStats(),
                 api.getPredictiveDriveHealth(),
+                recPromise,
             ]);
+            if (recRes.success && recRes.data?.reconciliation?.drive_release_blocks) {
+                setReleaseBlocks(recRes.data.reconciliation.drive_release_blocks);
+            } else {
+                setReleaseBlocks({});
+            }
 
             const predRaw = predRes.success ? (predRes.data as unknown as { data?: Record<string, PredictiveDriveHealthEntry> } | Record<string, PredictiveDriveHealthEntry> | undefined) : undefined;
             const predMap: Record<string, PredictiveDriveHealthEntry> = predRaw
@@ -199,6 +210,25 @@ export default function EquipmentPage() {
         }
     };
 
+    const handleClearReleaseBlock = async (driveIdx: number, expectedBarcode?: string | null) => {
+        setClearingDrive(driveIdx);
+        try {
+            const res = await api.clearDriveReleaseBlock(driveIdx, expectedBarcode || undefined);
+            if (res.success) {
+                setReleaseBlocks(prev => {
+                    const next = { ...prev };
+                    delete next[String(driveIdx)];
+                    return next;
+                });
+                showToast(`Drive ${driveIdx} reconciled and release block cleared`, 'success');
+            } else {
+                showToast(res.error || `Drive ${driveIdx} reconciliation blocked`, 'error');
+            }
+        } finally {
+            setClearingDrive(null);
+        }
+    };
+
     const handleInspectHealth = async (barcode: string) => {
         if (!barcode || barcode === 'None') return;
         setLoading(true);
@@ -251,6 +281,38 @@ export default function EquipmentPage() {
                     </div>
                 </div>
             </header>
+
+            {Object.keys(releaseBlocks).length > 0 && (
+                <div className="bg-red-950/30 border border-red-500/40 rounded p-4 space-y-3" data-testid="drive-release-blocks-banner">
+                    <div className="flex items-center justify-between gap-4">
+                        <div className="text-xs font-bold text-red-200 uppercase tracking-wider">
+                            Unresolved Drive Release Block — Manual Reconciliation Required
+                        </div>
+                    </div>
+                    {Object.entries(releaseBlocks).map(([driveKey, block]) => {
+                        const driveNum = Number(block.drive ?? driveKey);
+                        return (
+                            <div key={driveKey} className="flex flex-wrap items-center justify-between gap-4 bg-[#121214] border border-red-500/20 rounded px-3 py-2.5 text-xs">
+                                <div className="space-y-1">
+                                    <div className="font-mono text-white">
+                                        Drive {driveKey}{block.barcode ? ` · Cartridge ${block.barcode}` : ''} · Last step: {block.last_confirmed_step || 'unknown'}
+                                    </div>
+                                    <div className="text-red-300/90">{block.error}</div>
+                                    {block.next_action && <div className="text-[#a1a1aa]">{block.next_action}</div>}
+                                </div>
+                                <button
+                                    type="button"
+                                    disabled={clearingDrive === driveNum}
+                                    onClick={() => handleClearReleaseBlock(driveNum, block.barcode)}
+                                    className="px-3 py-1.5 rounded bg-red-500/20 border border-red-400/50 text-red-100 hover:bg-red-500/30 text-[10px] font-bold uppercase tracking-wider disabled:opacity-50"
+                                >
+                                    {clearingDrive === driveNum ? 'Reconciling...' : 'Reconcile & Clear Release Block'}
+                                </button>
+                            </div>
+                        );
+                    })}
+                </div>
+            )}
 
             {error ? (
                 <ErrorState

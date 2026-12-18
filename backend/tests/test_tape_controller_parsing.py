@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -7,8 +9,20 @@ from backend.tape.runner import CommandResult
 
 class TapeControllerParsingTests(unittest.TestCase):
     def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_env = {k: os.environ.get(k) for k in ("FOSSILSAFE_DATA_DIR", "FOSSILSAFE_STATE_PATH")}
+        os.environ["FOSSILSAFE_DATA_DIR"] = self._tmpdir.name
+        os.environ["FOSSILSAFE_STATE_PATH"] = os.path.join(self._tmpdir.name, "state.json")
         self.controller = TapeLibraryController(device="/dev/nst0", changer="/dev/sg1", config={}, state={})
         self.controller.drive_only_mode = False
+
+    def tearDown(self):
+        for k, val in self._orig_env.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+        self._tmpdir.cleanup()
 
     def test_derive_tape_serial_from_barcode(self):
         self.assertEqual(self.controller._derive_tape_serial("XA0005L6"), "XA0005")

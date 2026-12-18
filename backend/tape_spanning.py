@@ -2,7 +2,10 @@
 Tape Spanning Manager - Handles multi-volume archives across multiple tapes.
 """
 import os
+import secrets
+import shutil
 import subprocess
+import tempfile
 import threading
 from typing import Dict, Optional, Callable, List
 from dataclasses import dataclass, field
@@ -69,6 +72,7 @@ class TapeSpanningManager:
         self._lock = threading.Lock()
         self._tape_change_events: Dict[int, threading.Event] = {}
         self._session_drives: Dict[int, int] = {}
+        self._job_dirs: Dict[int, str] = {}
     
     def _log(self, message: str, level: str = 'info'):
         """Log a message."""
@@ -80,7 +84,8 @@ class TapeSpanningManager:
     def _emit(self, event: str, data: Dict):
         """Emit a SocketIO event."""
         if self.socketio:
-            self.socketio.emit(event, data, namespace='/')
+            from backend.utils.socketio_auth import emit_authorized_socketio_event
+            emit_authorized_socketio_event(self.socketio, event, data, namespace='/')
     
     def create_session(self, job_id: int, initial_tape: str, drive: int = 0) -> SpanningSession:
         """Create a new spanning session for a job."""
@@ -241,6 +246,44 @@ class TapeSpanningManager:
             'error': session.error,
         }
     
+    def _get_internal_api_base_url(self) -> str:
+        env_url = os.environ.get('FOSSILSAFE_INTERNAL_API_URL', '').strip()
+        if env_url:
+            return env_url.rstrip('/')
+        host = '127.0.0.1'
+        port = 5000
+        try:
+            from backend import config_store
+            cfg = config_store.load_config() or {}
+            cfg_host = str(cfg.get('backend_bind_host') or cfg.get('host') or '127.0.0.1').strip()
+            if cfg_host and cfg_host not in ('0.0.0.0', '::'):
+                host = cfg_host
+            cfg_port = cfg.get('backend_port') or cfg.get('port')
+            if cfg_port is not None:
+                port = int(cfg_port)
+        except Exception:
+            pass
+        return f"http://{host}:{port}"
+
+    def _allocate_job_dir(self, job_id: int) -> str:
+        self.cleanup_job_artifacts(job_id)
+        data_dir = os.environ.get('FOSSILSAFE_DATA_DIR', '').strip()
+        if data_dir:
+            base_dir = os.path.join(data_dir, 'runtime', 'spanning')
+            os.makedirs(base_dir, mode=0o700, exist_ok=True)
+            os.chmod(base_dir, 0o700)
+            job_dir = tempfile.mkdtemp(prefix=f'job_{job_id}_', dir=base_dir)
+        else:
+            job_dir = tempfile.mkdtemp(prefix=f'fossilsafe-span-{job_id}-')
+        os.chmod(job_dir, 0o700)
+        self._job_dirs[job_id] = job_dir
+        return job_dir
+
+    def cleanup_job_artifacts(self, job_id: int) -> None:
+        job_dir = self._job_dirs.pop(job_id, None)
+        if job_dir and os.path.exists(job_dir):
+            shutil.rmtree(job_dir, ignore_errors=True)
+
     def build_tar_command(self, job_id: int, device: str, files_list: str, 
                           extra_args: List[str] = None) -> List[str]:
         """
@@ -248,9 +291,9 @@ class TapeSpanningManager:
         
         The new-volume-script is called when tape is full.
         """
-        # Create the tape change script
-        script_path = f"/tmp/fossilsafe_tape_change_{job_id}.sh"
-        self._create_tape_change_script(script_path, job_id)
+        job_dir = self._allocate_job_dir(job_id)
+        script_path = os.path.join(job_dir, f"tape_change_{secrets.token_hex(8)}.sh")
+        self._create_tape_change_script(script_path, job_id, job_dir=job_dir)
         
         cmd = [
             'tar',
@@ -265,7 +308,7 @@ class TapeSpanningManager:
         
         return cmd
     
-    def _create_tape_change_script(self, path: str, job_id: int):
+    def _create_tape_change_script(self, path: str, job_id: int, job_dir: Optional[str] = None):
         """Create the script that tar calls when it needs a new volume."""
         api_key = ""
         try:
@@ -274,20 +317,41 @@ class TapeSpanningManager:
         except Exception:
             api_key = ""
 
-        auth_header = f'-H "X-API-Key: {api_key}" ' if api_key else ''
+        api_key = api_key.replace('\r', '').replace('\n', '')
+        base_url = self._get_internal_api_base_url()
+        target_dir = job_dir or os.path.dirname(os.path.abspath(path))
+
+        curl_cfg_flag = ''
+        if api_key:
+            cfg_path = os.path.join(target_dir, 'curl_auth.cfg')
+            escaped_key = api_key.replace('\\', '\\\\').replace('"', '\\"')
+            fd_cfg = os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd_cfg, 'w', encoding='utf-8') as cf:
+                    cf.write(f'header = "X-API-Key: {escaped_key}"\n')
+                os.chmod(cfg_path, 0o600)
+            except Exception:
+                try:
+                    os.close(fd_cfg)
+                except OSError:
+                    pass
+                raise
+            quoted_cfg = cfg_path.replace("'", "'\"'\"'")
+            curl_cfg_flag = f"-K '{quoted_cfg}' "
+
         script = f"""#!/bin/bash
 # FossilSafe tape change script for job {job_id}
 # This signals the backend to request a tape change
 
-curl -X POST http://localhost:5000/api/spanning/{job_id}/request-change \\
-    {auth_header}-H "Content-Type: application/json" \\
+curl -X POST {curl_cfg_flag}"{base_url}/api/spanning/{job_id}/request-change" \\
+    -H "Content-Type: application/json" \\
     -d '{{"reason": "Tape full"}}' || true
 
 # Wait for tape change to complete
 MAX_WAIT=3600
 WAITED=0
 while [ $WAITED -lt $MAX_WAIT ]; do
-    STATUS=$(curl -s {auth_header}http://localhost:5000/api/spanning/{job_id}/status | grep -o '"state":"[^"]*"' | cut -d'"' -f4)
+    STATUS=$(curl -s {curl_cfg_flag}"{base_url}/api/spanning/{job_id}/status" | grep -o '"state":"[^"]*"' | cut -d'"' -f4)
     if [ "$STATUS" = "running" ]; then
         exit 0  # Continue with new tape
     elif [ "$STATUS" = "failed" ]; then
@@ -299,6 +363,14 @@ done
 
 exit 1  # Timeout
 """
-        with open(path, 'w') as f:
-            f.write(script)
-        os.chmod(path, 0o755)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(script)
+            os.chmod(path, 0o700)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise

@@ -162,7 +162,10 @@ mkdir -p "${BUILD_SRC}" "${APPLIANCE_DIR}" "${OUT_DIR}"
 
 echo "==> Staging source tree (official_release=${OFFICIAL_RELEASE}, version=${EFFECTIVE_VERSION})..."
 if [[ "${FROM_WORKING_TREE}" -eq 1 ]]; then
-  rsync -a \
+  # Stage only files that would be proposed for Git. Omit locally excluded
+  # reports, website sources and runtime state even from the test checkout.
+  git -C "${REPO_ROOT}" ls-files -co --exclude-standard -z > "${WORK_ROOT}/sources"
+  rsync -a --from0 --files-from="${WORK_ROOT}/sources" \
     --exclude='.git' \
     --exclude='node_modules' \
     --exclude='frontend/dist' \
@@ -259,7 +262,7 @@ chmod 0755 "${APPLIANCE_DIR}/install.sh"
 cp -a "${BUILD_SRC}/requirements.txt" "${APPLIANCE_DIR}/requirements.txt"
 cp -a "${BUILD_SRC}/gunicorn.conf.py" "${APPLIANCE_DIR}/gunicorn.conf.py"
 
-for doc_file in LICENSE THIRD_PARTY_NOTICES.md README.md ARCHITECTURE.md CONTRIBUTING.md; do
+for doc_file in LICENSE DCO.md THIRD_PARTY_NOTICES.md README.md ARCHITECTURE.md CONTRIBUTING.md; do
   if [[ -f "${BUILD_SRC}/${doc_file}" ]]; then
     cp -a "${BUILD_SRC}/${doc_file}" "${APPLIANCE_DIR}/${doc_file}"
   fi
@@ -269,14 +272,20 @@ if [[ -d "${BUILD_SRC}/docs" ]]; then
   rsync -a --exclude='.DS_Store' --exclude='._*' "${BUILD_SRC}/docs/" "${APPLIANCE_DIR}/docs/"
 fi
 
+if [[ -d "${BUILD_SRC}/assets" ]]; then
+  rsync -a --exclude='.DS_Store' --exclude='._*' "${BUILD_SRC}/assets/" "${APPLIANCE_DIR}/assets/"
+fi
+
 rsync -a --exclude='.DS_Store' --exclude='._*' "${BUILD_SRC}/packaging/" "${APPLIANCE_DIR}/packaging/"
 
 mkdir -p "${APPLIANCE_DIR}/scripts"
 rsync -a \
   --exclude='e2e' \
   --exclude='build-release.sh' \
+  --exclude='check_docs.py' \
   --exclude='generate-sbom.py' \
   --exclude='get-fossilsafe.sh' \
+  --exclude='schemas' \
   --exclude='__pycache__' \
   --exclude='*.pyc' \
   --exclude='*.pyo' \
@@ -286,6 +295,7 @@ rsync -a \
 
 rsync -a \
   --exclude='tests' \
+  --exclude='generate_openapi.py' \
   --exclude='__pycache__' \
   --exclude='*.pyc' \
   --exclude='*.pyo' \
@@ -403,8 +413,14 @@ for required_rel in \
   "${APPLIANCE_NAME}/requirements.txt" \
   "${APPLIANCE_NAME}/gunicorn.conf.py" \
   "${APPLIANCE_NAME}/LICENSE" \
+  "${APPLIANCE_NAME}/DCO.md" \
   "${APPLIANCE_NAME}/THIRD_PARTY_NOTICES.md" \
+  "${APPLIANCE_NAME}/docs/README.md" \
+  "${APPLIANCE_NAME}/docs/API.md" \
+  "${APPLIANCE_NAME}/assets/logo.svg" \
   "${APPLIANCE_NAME}/backend/lto_backend_main.py" \
+  "${APPLIANCE_NAME}/backend/terminal_console.py" \
+  "${APPLIANCE_NAME}/backend/openapi.json" \
   "${APPLIANCE_NAME}/frontend/dist/index.html" \
   "${APPLIANCE_NAME}/RELEASE_MANIFEST.json" \
   "${APPLIANCE_NAME}/DEPENDENCY_INVENTORY.json" \
@@ -416,7 +432,7 @@ do
   fi
 done
 
-FORBIDDEN_REGEX='(\.git(/|$)|node_modules/|backend/tests/|frontend/src/|frontend/package\.json|frontend/package-lock\.json|requirements-dev\.txt|scripts/e2e/|scripts/build-release\.sh|scripts/generate-sbom\.py|/website/|^[^/]+/tests/|\.map$|\.db($|-)|\.key$|\.pem$|credential_key\.bin|\.flask_secret|test_venv/|/venv/|/\.DS_Store|/\._)'
+FORBIDDEN_REGEX='(devtools/|hardware_acceptance_report|\.git(/|$)|node_modules/|backend/tests/|backend/generate_openapi\.py|frontend/src/|frontend/package\.json|frontend/package-lock\.json|requirements-dev\.txt|scripts/e2e/|scripts/build-release\.sh|scripts/check_docs\.py|scripts/generate-sbom\.py|scripts/schemas/|documentation_closure_report\.md|archive_move_implementation_plan\.md|/website/|^[^/]+/tests/|\.map$|\.db($|-)|\.key$|\.pem$|credential_key\.bin|\.flask_secret|test_venv/|/venv/|/\.DS_Store|/\._)'
 if grep -E "${FORBIDDEN_REGEX}" "${TAR_LISTING}"; then
   echo "ERROR: Forbidden dev/test/secret file(s) found in release tarball!" >&2
   exit 1

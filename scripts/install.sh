@@ -454,7 +454,7 @@ PY
     printf "%s %-80s %s\n" "${BOX_V}" "systemctl restart fossilsafe" "${BOX_V}"
   else
     printf "%s %-80s %s\n" "${BOX_V}" "Manual start (backend):" "${BOX_V}"
-    printf "%s %-80s %s\n" "${BOX_V}" "${VENV_DIR}/bin/gunicorn -c ${INSTALL_DIR}/gunicorn.conf.py backend.lto_backend_main:app" "${BOX_V}"
+    printf "%s %-80s %s\n" "${BOX_V}" "${VENV_DIR}/bin/gunicorn -c ${INSTALL_DIR}/gunicorn.conf.py backend.wsgi_safe:app" "${BOX_V}"
     if [[ "${HEADLESS}" -eq 0 ]]; then
       printf "%s %-80s %s\n" "${BOX_V}" "Reload nginx after UI config changes: nginx -t && systemctl reload nginx" "${BOX_V}"
     fi
@@ -627,21 +627,27 @@ if [[ "${SHOW_HELP}" -eq 1 ]]; then
   cat <<EOF
 Usage: $0 [--headless] [--upgrade|--repair|--fresh|--purge] [--yes|--non-interactive]
             [--force] [--backend-port PORT] [--ui-port PORT] [--domain DOMAIN]
-            [--email EMAIL] [--secure] [--self-test]
+            [--email EMAIL] [--secure] [--self-test] [--help|-h]
 
 FossilSafe Appliance Installer & Upgrader (Debian 12/13, Ubuntu 24.04)
 - Standard mode installs the prebuilt Web UI (Nginx HTTPS on port 443 by default)
   plus the Flask/Gunicorn backend into /opt/fossilsafe with zero Node.js/npm required.
 - --headless skips Nginx and serves API-only on loopback port 5000.
 - --upgrade snapshots the installed runtime, database, and config to /var/backups/fossilsafe
-  before upgrading and automatically rolls back on failure.
+  before upgrading and automatically rolls back on failure. Use --force to override active-job refusal.
+- --repair re-applies configuration/units on an existing host; --fresh reinstalls cleanly;
+  --purge removes existing install/data before fresh install (requires --yes or PURGE confirmation).
+- --secure sets setup_mode="secure" in config.json; --self-test inspects local state without root.
 - Prerequisites: Root privileges plus online apt and PyPI access to install OS tools
-  (mtx, mt-st, sg3-utils, samba/smbclient, nginx, openssl) and Python runtime dependencies.
+  (lsscsi, mt-st, sg3-utils, psmisc, smbclient, cifs-utils, fuse3, nginx; mtx when changer detected)
+  and Python runtime dependencies. Host openssl is required for self-signed TLS certificates.
 
 Environment overrides:
-  FOSSILSAFE_INSTALL_DIR, FOSSILSAFE_CONFIG_PATH, FOSSILSAFE_DATA_DIR, FOSSILSAFE_DB_PATH
-  FOSSILSAFE_STATE_PATH, FOSSILSAFE_UI_PORT (default: 443), FOSSILSAFE_BACKEND_PORT (default: 5000),
-  FOSSILSAFE_BACKEND_BIND (default: 127.0.0.1), FOSSILSAFE_HEADLESS, FOSSILSAFE_CORS_ORIGINS
+  FOSSILSAFE_INSTALL_DIR, FOSSILSAFE_CONFIG_PATH, FOSSILSAFE_DATA_DIR, FOSSILSAFE_DB_PATH,
+  FOSSILSAFE_STATE_PATH, FOSSILSAFE_CREDENTIAL_KEY_PATH, FOSSILSAFE_CATALOG_BACKUP_DIR,
+  FOSSILSAFE_UI_PORT (default: 443), FOSSILSAFE_BACKEND_PORT (default: 5000),
+  FOSSILSAFE_BACKEND_BIND (default: 127.0.0.1), FOSSILSAFE_HEADLESS, FOSSILSAFE_DOMAIN,
+  FOSSILSAFE_EMAIL, FOSSILSAFE_API_KEY, FOSSILSAFE_CORS_ORIGINS, FOSSILSAFE_LTFS_REF
 EOF
   SKIP_SUMMARY=1
   exit 0
@@ -651,56 +657,7 @@ trap 'on_exit $?' EXIT
 trap 'handle_error $? "${LAST_CMD:-${BASH_COMMAND}}"' ERR
 trap 'record_last_cmd' DEBUG
 
-if [[ "${SELF_TEST}" -eq 1 ]]; then
-  SKIP_SUMMARY=1
-  HAVE_SYSTEMD=0
-  if command -v systemctl >/dev/null 2>&1; then
-    HAVE_SYSTEMD=1
-  fi
-  self_backend_port="${BACKEND_PORT:-5000}"
-  self_ui_port="${UI_PORT:-443}"
-  detect_existing_install
-  if [[ "${INSTALL_MODE_SET}" -eq 1 ]]; then
-    detected_mode="${INSTALL_MODE}"
-  elif [[ "${EXISTING_INSTALL}" -eq 1 ]]; then
-    detected_mode="upgrade"
-  else
-    detected_mode="install"
-  fi
-  unit_status="missing"
-  if [[ -f "${SYSTEMD_UNIT_DIR}/${SERVICE_NAME}" ]]; then
-    unit_status="present"
-  fi
-  mapfile -t self_backend_pids < <(list_port_listeners "${self_backend_port}")
-  mapfile -t self_ui_pids < <(list_port_listeners "${self_ui_port}")
-  if ! self_test_port_listeners; then
-    exit 1
-  fi
-  backend_list="none"
-  ui_list="none"
-  if [[ "${#self_backend_pids[@]}" -gt 0 ]]; then
-    backend_list="$(join_by ", " "${self_backend_pids[@]}")"
-  fi
-  if [[ "${#self_ui_pids[@]}" -gt 0 ]]; then
-    ui_list="$(join_by ", " "${self_ui_pids[@]}")"
-  fi
-  enabled_status="systemd unavailable"
-  active_status="systemd unavailable"
-  if [[ "${HAVE_SYSTEMD}" -eq 1 ]]; then
-    enabled_status="$(systemctl is-enabled fossilsafe.service 2>/dev/null || true)"
-    active_status="$(systemctl is-active fossilsafe.service 2>/dev/null || true)"
-  fi
-  info "Self-test mode"
-  printf "  Install mode: %s\n" "${detected_mode}"
-  printf "  Unit file: %s\n" "${unit_status}"
-  printf "  Backend port (%s): %s\n" "${self_backend_port}" "${backend_list}"
-  printf "  UI port (%s): %s\n" "${self_ui_port}" "${ui_list}"
-  printf "  systemctl is-enabled: %s\n" "${enabled_status}"
-  printf "  systemctl is-active: %s\n" "${active_status}"
-  exit 0
-fi
-
-if [[ "$(id -u)" -ne 0 ]]; then
+if [[ "${SELF_TEST}" -eq 0 && "$(id -u)" -ne 0 ]]; then
   CURRENT_STEP="[1/${STEP_TOTAL}] Checking prerequisites"
   CURRENT_CAUSE="Root privileges are required to install system packages and configure services."
   CURRENT_NEXT="Re-run with sudo: sudo ./scripts/install.sh"
@@ -1008,6 +965,7 @@ list_port_listeners() {
   local pid
   local found
   local -a pids
+  pids=()
   if command -v ss >/dev/null 2>&1; then
     while IFS= read -r line; do
       found=0
@@ -1015,7 +973,10 @@ list_port_listeners() {
         found=1
         pid="${BASH_REMATCH[1]}"
         if [[ -n "${pid}" ]]; then
-          append_unique pids "${pid}"
+          case " ${pids[*]:-} " in
+            *" ${pid} "*) ;;
+            *) pids+=("${pid}") ;;
+          esac
         fi
         line="${line#*pid=${pid}}"
       done
@@ -1027,24 +988,34 @@ list_port_listeners() {
     while IFS= read -r line; do
       pid="$(echo "${line}" | awk '{print $2}')"
       if [[ -n "${pid}" && "${pid}" =~ ^[0-9]+$ ]]; then
-        append_unique pids "${pid}"
+        case " ${pids[*]:-} " in
+          *" ${pid} "*) ;;
+          *) pids+=("${pid}") ;;
+        esac
       fi
     done < <(lsof -n -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null | tail -n +2)
   fi
-  printf '%s\n' "${pids[@]}"
+  if [[ "${#pids[@]}" -gt 0 ]]; then
+    printf '%s\n' "${pids[@]}"
+  fi
 }
 
 self_test_port_listeners() {
   local port="5000"
   local -a pids
   local pid
-  mapfile -t pids < <(list_port_listeners "${port}")
-  for pid in "${pids[@]}"; do
-    if [[ -z "${pid}" || ! "${pid}" =~ ^[0-9]+$ ]]; then
-      err "Self-test: invalid PID output from list_port_listeners ${port}: ${pid}"
-      return 1
-    fi
-  done
+  pids=()
+  while IFS= read -r pid; do
+    [[ -n "${pid}" ]] && pids+=("${pid}")
+  done < <(list_port_listeners "${port}")
+  if [[ "${#pids[@]}" -gt 0 ]]; then
+    for pid in "${pids[@]}"; do
+      if [[ ! "${pid}" =~ ^[0-9]+$ ]]; then
+        err "Self-test: invalid PID output from list_port_listeners ${port}: ${pid}"
+        return 1
+      fi
+    done
+  fi
   return 0
 }
 
@@ -1162,15 +1133,81 @@ detect_existing_install() {
   if systemd_unit_exists; then
     reasons+=("systemd unit fossilsafe.service")
   fi
-  EXISTING_REASONS=("${reasons[@]}")
   if [[ "${#reasons[@]}" -gt 0 ]]; then
+    EXISTING_REASONS=("${reasons[@]}")
     EXISTING_INSTALL=1
   else
+    EXISTING_REASONS=()
     EXISTING_INSTALL=0
   fi
 
-  mapfile -t EXISTING_BACKEND_PIDS < <(list_port_listeners "${BACKEND_PORT}")
+  EXISTING_BACKEND_PIDS=()
+  local _pid=""
+  while IFS= read -r _pid; do
+    [[ -n "${_pid}" ]] && EXISTING_BACKEND_PIDS+=("${_pid}")
+  done < <(list_port_listeners "${BACKEND_PORT}")
 }
+
+if [[ "${SELF_TEST}" -eq 1 ]]; then
+  SKIP_SUMMARY=1
+  HAVE_SYSTEMD=0
+  if command -v systemctl >/dev/null 2>&1; then
+    HAVE_SYSTEMD=1
+  fi
+  self_backend_port="${BACKEND_PORT:-5000}"
+  if [[ "${HEADLESS}" -eq 1 && "${UI_PORT_SET}" -eq 0 ]]; then
+    self_ui_port=""
+  else
+    self_ui_port="${UI_PORT:-443}"
+  fi
+  detect_existing_install
+  if [[ "${INSTALL_MODE_SET}" -eq 1 ]]; then
+    detected_mode="${INSTALL_MODE}"
+  elif [[ "${EXISTING_INSTALL}" -eq 1 ]]; then
+    detected_mode="upgrade"
+  else
+    detected_mode="install"
+  fi
+  unit_status="missing"
+  if [[ -f "${SYSTEMD_UNIT_DIR}/${SERVICE_NAME}" ]]; then
+    unit_status="present"
+  fi
+  self_backend_pids=()
+  while IFS= read -r _pid; do
+    [[ -n "${_pid}" ]] && self_backend_pids+=("${_pid}")
+  done < <(list_port_listeners "${self_backend_port}")
+  self_ui_pids=()
+  if [[ -n "${self_ui_port}" ]]; then
+    while IFS= read -r _pid; do
+      [[ -n "${_pid}" ]] && self_ui_pids+=("${_pid}")
+    done < <(list_port_listeners "${self_ui_port}")
+  fi
+  if ! self_test_port_listeners; then
+    exit 1
+  fi
+  backend_list="none"
+  ui_list="none"
+  if [[ "${#self_backend_pids[@]}" -gt 0 ]]; then
+    backend_list="$(join_by ", " "${self_backend_pids[@]}")"
+  fi
+  if [[ "${#self_ui_pids[@]}" -gt 0 ]]; then
+    ui_list="$(join_by ", " "${self_ui_pids[@]}")"
+  fi
+  enabled_status="systemd unavailable"
+  active_status="systemd unavailable"
+  if [[ "${HAVE_SYSTEMD}" -eq 1 ]]; then
+    enabled_status="$(systemctl is-enabled fossilsafe.service 2>/dev/null || true)"
+    active_status="$(systemctl is-active fossilsafe.service 2>/dev/null || true)"
+  fi
+  info "Self-test mode"
+  printf "  Install mode: %s\n" "${detected_mode}"
+  printf "  Unit file: %s\n" "${unit_status}"
+  printf "  Backend port (%s): %s\n" "${self_backend_port}" "${backend_list}"
+  printf "  UI port (%s): %s\n" "${self_ui_port:-disabled}" "${ui_list}"
+  printf "  systemctl is-enabled: %s\n" "${enabled_status}"
+  printf "  systemctl is-active: %s\n" "${active_status}"
+  exit 0
+fi
 
 read_existing_config_defaults() {
   local config_values
@@ -1321,6 +1358,71 @@ finally:
 PY
 }
 
+# Bind each offline database copy to its original signed audit head. Never re-sign.
+audit_snapshot_head() {
+  local interpreter="${VENV_DIR:-${INSTALL_DIR}/venv}/bin/python"
+  if [[ ! -x "${interpreter}" ]]; then interpreter=python3; fi
+  "${interpreter}" -I - "$1" "$2" "$3" "${CONFIG_PATH%/*}/audit_key.pem" <<'PY'
+import os, sqlite3, stat, sys, tempfile
+from pathlib import Path
+
+db, source, target, key = map(Path, sys.argv[1:])
+def read_regular(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+            sys.exit("Unsafe audit snapshot input")
+        return f.read(limit + 1)
+
+with sqlite3.connect(db.resolve().as_uri() + "?immutable=1", uri=True) as conn:
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(audit_log)")}
+    row = None
+    if "hash_version" in columns:
+        row = conn.execute("SELECT id, entry_hash, hash_version FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+        seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='audit_log'").fetchone()
+        if (seq[0] if seq else 0) != (row[0] if row else 0):
+            sys.exit("Audit sequence mismatch")
+    if row and row[2] not in (1, 2):
+        sys.exit("Unknown audit record version")
+
+head = None
+if row and row[2] == 2:
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    signer = load_pem_private_key(read_regular(key, 4096), password=None)
+    if not isinstance(signer, Ed25519PrivateKey):
+        sys.exit("Expected Ed25519 audit key")
+    head = read_regular(source, 128)
+    signer.public_key().verify(bytes.fromhex(head.decode("ascii")),
+                               f"FossilSafe/head/v2:{row[0]}:{row[1]}".encode())
+elif os.path.lexists(source):
+    sys.exit("Unexpected checkpoint for empty or legacy audit history")
+
+if source != target:
+    if head is None:
+        # A first v2 append during upgrade may have created a new checkpoint.
+        # Rollback has already preserved that file in the pre-rollback directory.
+        if os.path.lexists(target):
+            read_regular(target, 128)
+            target.unlink()
+    else:
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".audit-restore-")
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(head)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, target)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    directory = os.open(target.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+PY
+}
+
 backup_existing_install() {
   local timestamp
   timestamp="$(date -u +"%Y%m%d%H%M%S")"
@@ -1392,6 +1494,9 @@ PY
     fi
     if [[ -f "${DB_PATH}" ]]; then
       cp -a "${DB_PATH}.bak.${timestamp}" "${UPGRADE_SNAPSHOT_DIR}/lto_backup.db"
+      if ! audit_snapshot_head "${UPGRADE_SNAPSHOT_DIR}/lto_backup.db" "${DB_PATH}.audit-head" "${UPGRADE_SNAPSHOT_DIR}/lto_backup.db.audit-head"; then
+        fail "Cannot verify the original audit checkpoint. Preserve the audit key, database and checkpoint."
+      fi
       : > "${UPGRADE_SNAPSHOT_DIR}/db-expected"
       DB_SNAP="${UPGRADE_SNAPSHOT_DIR}/lto_backup.db" DB_TABLES_OUT="${UPGRADE_SNAPSHOT_DIR}/db-schema-tables.txt" python3 - <<'PY'
 import os, sqlite3, urllib.parse
@@ -1537,13 +1642,15 @@ rollback_upgrade() {
     err "  1. Stop services cleanly: sudo systemctl stop ${SERVICE_NAME} nginx"
     err "  2. Restore files from snapshot: ${UPGRADE_SNAPSHOT_DIR} (config.json, lto_backup.db, credential_key.bin, certs/, install_dir/)"
     err "  3. Only replace ${DB_PATH} (and remove ${DB_PATH}-wal/${DB_PATH}-shm) after verifying: sqlite3 ${UPGRADE_SNAPSHOT_DIR}/lto_backup.db 'PRAGMA integrity_check;'"
-    err "  4. Verify permissions (0600 on keys/secrets/state, 0640 on ${DB_PATH} and ${CONFIG_PATH}, 0700 on ${DATA_DIR} and ${CERT_DIR})"
+    err "  4. Verify permissions (0600 on keys/secrets/state, 0640 on ${DB_PATH} and ${CONFIG_PATH}, 0750 on ${DATA_DIR}, 0700 on ${CERT_DIR})"
     err "  5. Inspect service logs before restarting: sudo journalctl -u ${SERVICE_NAME} -n 120"
   }
 
   warn "Upgrade failed; rolling back from ${UPGRADE_SNAPSHOT_DIR}..."
   if [[ -n "${STAGED_VENV_DIR}" && -d "${STAGED_VENV_DIR}" ]]; then
-    rm -rf "${STAGED_VENV_DIR}"
+    if ! rm -rf "${STAGED_VENV_DIR}" >/dev/null 2>&1; then
+      rollback_record_error "Failed to remove temporary staged virtualenv at ${STAGED_VENV_DIR}."
+    fi
   fi
   if [[ "${HAVE_SYSTEMD}" -eq 1 && "${SKIP_SYSTEM_SERVICES}" -eq 0 ]]; then
     systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || true
@@ -1636,15 +1743,19 @@ rollback_upgrade() {
       rm -f "${db_stage}" >/dev/null 2>&1 || true
       db_restored_ok=0
       rollback_record_error "Staged rollback SQLite database failed integrity/schema check (${stage_verify_err}); existing database and WAL/SHM files were preserved."
+    elif ! audit_snapshot_head "${db_stage}" "${UPGRADE_SNAPSHOT_DIR}/lto_backup.db.audit-head" "${UPGRADE_SNAPSHOT_DIR}/lto_backup.db.audit-head"; then
+      rm -f "${db_stage}"
+      db_restored_ok=0
+      rollback_record_error "Audit snapshot verification failed. Preserved live database and checkpoint."
     else
       local db_pre_dir="${UPGRADE_SNAPSHOT_DIR}/pre-rollback-db.$$"
       local pre_backup_ok=1
       local sidecar=""
-      if [[ -e "${DB_PATH}" || -L "${DB_PATH}" || -e "${DB_PATH}-wal" || -L "${DB_PATH}-wal" || -e "${DB_PATH}-shm" || -L "${DB_PATH}-shm" ]]; then
+      if [[ -e "${DB_PATH}" || -L "${DB_PATH}" || -e "${DB_PATH}-wal" || -L "${DB_PATH}-wal" || -e "${DB_PATH}-shm" || -L "${DB_PATH}-shm" || -e "${DB_PATH}.audit-head" || -L "${DB_PATH}.audit-head" ]]; then
         if ! install -d -m 0700 "${db_pre_dir}" >/dev/null 2>&1; then
           pre_backup_ok=0
         else
-          for sidecar in "" "-wal" "-shm"; do
+          for sidecar in "" "-wal" "-shm" ".audit-head"; do
             if [[ -e "${DB_PATH}${sidecar}" || -L "${DB_PATH}${sidecar}" ]]; then
               if ! cp -a "${DB_PATH}${sidecar}" "${db_pre_dir}/$(basename "${DB_PATH}${sidecar}")" >/dev/null 2>&1; then
                 pre_backup_ok=0
@@ -1684,21 +1795,75 @@ rollback_upgrade() {
           db_restored_ok=0
           rollback_record_error "Failed to remove SQLite WAL/SHM sidecar files (${DB_PATH}-wal/${DB_PATH}-shm); aborted database replacement before reopening to prevent stale WAL replay. Recoverable database state preserved."
         elif [[ -e "${DB_PATH}-wal" || -L "${DB_PATH}-wal" || -e "${DB_PATH}-shm" || -L "${DB_PATH}-shm" ]]; then
+          for wal_ext in "-wal" "-shm"; do
+            local preserved_sidecar="${db_pre_dir}/$(basename "${DB_PATH}${wal_ext}")"
+            if [[ -e "${preserved_sidecar}" && ! -e "${DB_PATH}${wal_ext}" && ! -L "${DB_PATH}${wal_ext}" ]]; then
+              cp -a "${preserved_sidecar}" "${DB_PATH}${wal_ext}" >/dev/null 2>&1 || true
+            fi
+          done
           rm -f "${db_stage}" >/dev/null 2>&1 || true
           db_restored_ok=0
-          rollback_record_error "SQLite WAL/SHM sidecar files still present before replacement; aborted to prevent stale WAL replay."
+          rollback_record_error "SQLite WAL/SHM sidecar files still present before replacement; aborted to prevent stale WAL replay. Recoverable database preserved at ${db_pre_dir}."
         elif ! mv -f "${db_stage}" "${DB_PATH}"; then
+          local restore_ok=1
+          local wal_ext=""
+          for wal_ext in "" "-wal" "-shm"; do
+            local preserved_file="${db_pre_dir}/$(basename "${DB_PATH}${wal_ext}")"
+            if [[ -e "${preserved_file}" || -L "${preserved_file}" ]]; then
+              if ! cp -a "${preserved_file}" "${DB_PATH}${wal_ext}" >/dev/null 2>&1; then
+                restore_ok=0
+              fi
+            fi
+          done
           rm -f "${db_stage}" >/dev/null 2>&1 || true
           db_restored_ok=0
-          rollback_record_error "Failed to replace SQLite database at ${DB_PATH}; recoverable database and WAL/SHM files were preserved at ${db_pre_dir}."
+          if [[ "${restore_ok}" -eq 1 ]]; then
+            rollback_record_error "Failed to replace SQLite database at ${DB_PATH}; restored pre-rollback database and WAL/SHM sidecars from ${db_pre_dir} (service restart gated)."
+          else
+            rollback_record_error "Failed to replace SQLite database at ${DB_PATH} and could not restore all live sidecars; manually inspect/restore from ${db_pre_dir} (or snapshot ${UPGRADE_SNAPSHOT_DIR}/lto_backup.db) before starting services."
+          fi
         elif [[ -e "${DB_PATH}-wal" || -L "${DB_PATH}-wal" || -e "${DB_PATH}-shm" || -L "${DB_PATH}-shm" ]]; then
+          local restore_ok=1
+          local wal_ext=""
+          for wal_ext in "" "-wal" "-shm"; do
+            local preserved_file="${db_pre_dir}/$(basename "${DB_PATH}${wal_ext}")"
+            if [[ -e "${preserved_file}" || -L "${preserved_file}" ]]; then
+              if ! cp -a "${preserved_file}" "${DB_PATH}${wal_ext}" >/dev/null 2>&1; then
+                restore_ok=0
+              fi
+            fi
+          done
           db_restored_ok=0
-          rollback_record_error "SQLite WAL/SHM sidecar reappeared during replacement at ${DB_PATH}; aborting before reopening. Previous database preserved at ${db_pre_dir}."
+          if [[ "${restore_ok}" -eq 1 ]]; then
+            rollback_record_error "SQLite WAL/SHM sidecar reappeared during replacement at ${DB_PATH}; restored pre-rollback database and WAL/SHM from ${db_pre_dir} before reopening (service restart gated)."
+          else
+            rollback_record_error "SQLite WAL/SHM sidecar reappeared during replacement at ${DB_PATH}; manually restore consistent database and WAL/SHM from ${db_pre_dir} before starting services."
+          fi
         else
           local post_verify_err=""
           if ! post_verify_err="$(verify_sqlite_snapshot "${DB_PATH}" "${UPGRADE_SNAPSHOT_DIR}/db-schema-tables.txt" 2>&1)"; then
+            local restore_ok=1
+            local wal_ext=""
+            for wal_ext in "" "-wal" "-shm"; do
+              local preserved_file="${db_pre_dir}/$(basename "${DB_PATH}${wal_ext}")"
+              if [[ -e "${preserved_file}" || -L "${preserved_file}" ]]; then
+                if ! cp -a "${preserved_file}" "${DB_PATH}${wal_ext}" >/dev/null 2>&1; then
+                  restore_ok=0
+                fi
+              fi
+            done
             db_restored_ok=0
-            rollback_record_error "Rolled-back SQLite database verification failed for ${DB_PATH} (${post_verify_err}); previous database preserved at ${db_pre_dir}."
+            if [[ "${restore_ok}" -eq 1 ]]; then
+              rollback_record_error "Rolled-back SQLite database verification failed for ${DB_PATH} (${post_verify_err}); restored pre-rollback database and WAL/SHM from ${db_pre_dir} (service restart gated)."
+            else
+              rollback_record_error "Rolled-back SQLite database verification failed for ${DB_PATH} (${post_verify_err}); manually inspect/restore from ${db_pre_dir} or ${UPGRADE_SNAPSHOT_DIR}/lto_backup.db before starting services."
+            fi
+          elif ! audit_snapshot_head "${DB_PATH}" "${UPGRADE_SNAPSHOT_DIR}/lto_backup.db.audit-head" "${DB_PATH}.audit-head" ||
+               ! audit_snapshot_head "${DB_PATH}" "${DB_PATH}.audit-head" "${DB_PATH}.audit-head"; then
+            db_restored_ok=0
+            rollback_record_error "Audit checkpoint restore failed. Preserve ${db_pre_dir} and the upgrade snapshot. Do not start services."
+          elif [[ -f "${db_pre_dir}/$(basename "${DB_PATH}").audit-head" ]]; then
+            warn "Preserved pre-rollback audit history and checkpoint in ${db_pre_dir}."
           else
             rm -rf "${db_pre_dir}" >/dev/null 2>&1 || true
           fi
@@ -1707,10 +1872,13 @@ rollback_upgrade() {
     fi
   fi
 
-  if ! chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}" >/dev/null 2>&1 || ! chmod 0700 "${DATA_DIR}" >/dev/null 2>&1; then
+  if ! chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}" >/dev/null 2>&1 || ! chmod 0750 "${DATA_DIR}" >/dev/null 2>&1; then
     rollback_record_error "Failed to set ownership/permissions on ${DATA_DIR}."
   fi
   if [[ "${db_restored_ok}" -eq 1 && -f "${DB_PATH}" ]]; then
+    if [[ -f "${DB_PATH}.audit-head" ]] && ! chown "${SERVICE_USER}:${SERVICE_USER}" "${DB_PATH}.audit-head"; then
+      rollback_record_error "Failed to restore audit checkpoint ownership."
+    fi
     if ! chown "${SERVICE_USER}:${SERVICE_USER}" "${DB_PATH}" >/dev/null 2>&1 || ! chmod 0640 "${DB_PATH}" >/dev/null 2>&1; then
       rollback_record_error "Failed to set ownership/permissions on ${DB_PATH}."
     fi
@@ -1755,7 +1923,7 @@ rollback_upgrade() {
   if ! DB_RESTORED_OK="${db_restored_ok}" DATA_DIR="${DATA_DIR}" DB_PATH="${DB_PATH}" CONFIG_PATH="${CONFIG_PATH}" STATE_PATH="${STATE_PATH}" CREDENTIAL_KEY_PATH="${CREDENTIAL_KEY_PATH}" CERT_DIR="${CERT_DIR}" python3 - <<'PY' >/dev/null 2>&1
 import os, pathlib, sys
 checks = [
-    (pathlib.Path(os.environ["DATA_DIR"]), 0o700),
+    (pathlib.Path(os.environ["DATA_DIR"]), 0o750),
     (pathlib.Path(os.environ["CONFIG_PATH"]), 0o640),
     (pathlib.Path(os.environ["STATE_PATH"]), 0o600),
     (pathlib.Path(os.environ["CREDENTIAL_KEY_PATH"]), 0o600),
@@ -2798,7 +2966,7 @@ fi
 
 BACKEND_PORT="${BACKEND_PORT:-${DEFAULT_BACKEND_PORT}}"
 DB_PATH="${DB_PATH:-${DEFAULT_DB_PATH}}"
-if [[ -z "${UI_PORT}" ]]; then
+if [[ "${HEADLESS}" -eq 0 && -z "${UI_PORT}" ]]; then
   UI_PORT="${DEFAULT_UI_PORT}"
 fi
 
@@ -2879,6 +3047,9 @@ if [[ "${HEADLESS}" -eq 0 ]]; then
     BACKEND_BIND="${BACKEND_BIND:-${DEFAULT_BACKEND_BIND}}"
   fi
 else
+  if [[ "${UI_PORT_SET}" -eq 0 ]]; then
+    UI_PORT=""
+  fi
   BACKEND_BIND="${BACKEND_BIND:-${DEFAULT_BACKEND_BIND}}"
 fi
 
@@ -2961,11 +3132,15 @@ SYSTEM_PACKAGES=(
   curl
   fuse3
   gzip
+  zstd
+  lz4
   lsscsi
   mt-st
   nginx
+  openssl
   python3
   python3-venv
+  psmisc
   rsync
   sg3-utils
   smbclient
@@ -2988,10 +3163,13 @@ if [[ "${HEADLESS}" -eq 1 ]]; then
     curl
     fuse3
     gzip
+    zstd
+    lz4
     lsscsi
     mt-st
     python3
     python3-venv
+    psmisc
     rsync
     sg3-utils
     smbclient
@@ -3062,7 +3240,7 @@ if [[ "${HEADLESS}" -eq 0 ]]; then
   fi
 fi
 
-step_header "[5/${STEP_TOTAL}] LTFS readiness" \
+step_header "[6/${STEP_TOTAL}] LTFS readiness" \
   "LTFS readiness" \
   "Verifies mkltfs/ltfs/ltfsck and offers a safe fallback if missing." \
   "LTFS tools missing or vendor packages unavailable." \
@@ -3076,7 +3254,7 @@ if [[ "${LTFS_STATUS}" == "ready" ]]; then
   print_ltfs_versions
 fi
 
-step_header "[6/${STEP_TOTAL}] Creating virtualenv" \
+step_header "[7/${STEP_TOTAL}] Creating virtualenv" \
   "Creating virtualenv" \
   "Isolates Python dependencies from the system to keep upgrades safe." \
   "Virtualenv creation failed." \
@@ -3111,7 +3289,7 @@ fi
 
 install -d -m 0750 -o root -g "${SERVICE_USER}" "$(dirname "${CONFIG_PATH}")"
 install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "$(dirname "${CONFIG_PATH}")/hooks.d"
-install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DATA_DIR}"
+install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DATA_DIR}"
 DB_DIR="$(dirname "${DB_PATH}")"
 install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DB_DIR}"
 install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${STAGING_DIR}"
@@ -3236,7 +3414,7 @@ else
   API_KEY="${FOSSILSAFE_API_KEY:-}"
 fi
 
-step_header "[7/${STEP_TOTAL}] Installing Python dependencies" \
+step_header "[8/${STEP_TOTAL}] Installing Python dependencies" \
   "Installing Python dependencies" \
   "Installs backend requirements into the virtualenv." \
   "Copying application files or installing dependencies failed." \
@@ -3273,7 +3451,7 @@ else
   ok "Python runtime dependencies installed."
 fi
 
-step_header "[8/${STEP_TOTAL}] Installing FossilSafe files" \
+step_header "[9/${STEP_TOTAL}] Installing FossilSafe files" \
   "Installing FossilSafe files" \
   "Copies backend and UI assets into the install directory." \
   "Copying application files failed." \
@@ -3391,7 +3569,7 @@ fi
 
 ok "Application files installed to ${INSTALL_DIR}."
 
-step_header "[9/${STEP_TOTAL}] Validating backend imports" \
+step_header "[10/${STEP_TOTAL}] Validating backend imports" \
   "Validating backend imports" \
   "Checks the backend entrypoint can import cleanly." \
   "Backend import validation failed." \
@@ -3406,7 +3584,7 @@ if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
   fail "Virtualenv python not found at ${VENV_DIR}/bin/python"
 fi
 
-step_header "[10/${STEP_TOTAL}] Configuring services" \
+step_header "[11/${STEP_TOTAL}] Configuring services" \
   "Configuring services" \
   "Writes configuration, sets permissions, and prepares systemd/nginx." \
   "Configuration or systemd unit creation failed." \
@@ -3447,6 +3625,43 @@ chmod 0750 "$(dirname "${CONFIG_PATH}")"
 chown root:"${SERVICE_USER}" "${CONFIG_PATH}"
 chmod 0640 "${CONFIG_PATH}"
 chmod 600 "${STATE_PATH}"
+
+# Preserve the signing identity. The service can read the key but cannot replace it.
+AUDIT_KEY_PATH="$(dirname "${CONFIG_PATH}")/audit_key.pem"
+if ! "${VENV_DIR}/bin/python" -I - "${AUDIT_KEY_PATH}" "${DB_PATH}" "${SERVICE_USER}" <<'PY'
+import grp, os, sqlite3, stat, sys
+from pathlib import Path
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+path, db, group = sys.argv[1:]
+if not os.path.lexists(path):
+    if os.path.lexists(db + ".audit-head"):
+        sys.exit("Restore the missing audit signing key before upgrading.")
+    with sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True) as conn:
+        if conn.execute("SELECT 1 FROM audit_log LIMIT 1").fetchone():
+            sys.exit("Existing audit records require the original signing key.")
+    key = Ed25519PrivateKey.generate()
+    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
+        f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                  serialization.NoEncryption()))
+        f.flush()
+        os.fsync(f.fileno())
+with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+    info = os.fstat(f.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        sys.exit("Unsafe audit key file")
+    if not isinstance(serialization.load_pem_private_key(f.read(), password=None), Ed25519PrivateKey):
+        sys.exit("Invalid audit signing key type")
+    os.fchown(f.fileno(), os.geteuid(), grp.getgrnam(group).gr_gid)
+    os.fchmod(f.fileno(), 0o640)
+PY
+then
+  fail "Cannot prepare audit key. Preserve the existing key and audit database."
+fi
+if ! sudo -u "${SERVICE_USER}" test -r "${AUDIT_KEY_PATH}"; then
+  fail "Audit signing key is not readable by the service account."
+fi
 
 if [[ ! -f "${CREDENTIAL_KEY_PATH}" ]]; then
   info "Credential key not found; creating at ${CREDENTIAL_KEY_PATH}."
@@ -3783,7 +3998,7 @@ if [[ "${HAVE_SYSTEMD}" -eq 1 && "${SKIP_SYSTEM_SERVICES}" -eq 0 ]]; then
   fi
 fi
 
-step_header "[11/${STEP_TOTAL}] Starting & verifying" \
+step_header "[12/${STEP_TOTAL}] Starting & verifying" \
   "Starting & verifying" \
   "Starts FossilSafe and confirms the backend is responding." \
   "The service failed to start or systemd could not enable it." \

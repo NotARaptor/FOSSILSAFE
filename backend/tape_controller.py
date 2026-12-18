@@ -18,15 +18,17 @@ Handles all SCSI/SAS communication with tape drive and library changer
 import os
 import re
 import shutil
+import sys
 import subprocess
 import time
 import threading
 import logging
 from datetime import datetime
 from collections import deque
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any
 
-from backend.config_store import load_config, load_state, update_state
+from backend.config_store import load_config, load_state, save_state, update_state
 from backend.tape.devices import discover_devices, get_devices, is_medium_changer_device
 from backend.tape.runner import CommandResult, TapeCommandRunner
 from backend.exceptions import (
@@ -43,6 +45,234 @@ LIBRARY_DEGRADED = "DEGRADED"
 LIBRARY_OFFLINE = "OFFLINE"
 
 logger = logging.getLogger(__name__)
+
+
+def _expand_device_targets(device_paths: List[Optional[str]]) -> List[str]:
+    """Return unique symlink and canonical realpath targets for a set of device paths."""
+    expanded: List[str] = []
+    seen = set()
+    for raw in device_paths or []:
+        if not raw or not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        for candidate in (cleaned, os.path.realpath(cleaned)):
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                expanded.append(candidate)
+    return expanded
+
+
+def _find_active_ltfs_pids(
+    mount_point: Optional[str],
+    device_targets: List[str],
+    proc_root: str = "/proc",
+) -> Tuple[bool, List[str], str]:
+    """
+    Inspect procfs for any active `ltfs` process bound to `mount_point` or `device_targets`.
+    Returns `(inspection_ok, matching_pids, detail)` — fails closed on permission/OS errors.
+    """
+    if not os.path.isdir(proc_root):
+        return not sys.platform.startswith("linux"), [], "procfs unavailable on host"
+
+    mount_candidates: List[str] = []
+    if mount_point:
+        mount_candidates.append(mount_point)
+        real_mount = os.path.realpath(mount_point)
+        if real_mount and real_mount != mount_point:
+            mount_candidates.append(real_mount)
+
+    try:
+        entries = os.listdir(proc_root)
+    except (PermissionError, OSError) as exc:
+        return False, [], f"Process inspection denied for {proc_root}: {exc}"
+
+    if sys.platform.startswith("linux") and proc_root == "/proc" and not os.path.isfile("/proc/self/cmdline"):
+        return False, [], "procfs process visibility unavailable"
+    targets = set(_expand_device_targets(device_targets + mount_candidates))
+    self_pid = str(os.getpid())
+    matches: List[str] = []
+    for pid_name in entries:
+        if not pid_name.isdigit() or pid_name == self_pid:
+            continue
+        cmd_path = os.path.join(proc_root, pid_name, "cmdline")
+        try:
+            with open(cmd_path, "rb") as fh:
+                raw = fh.read().decode("utf-8", errors="ignore")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except (PermissionError, OSError) as exc:
+            return False, [], f"Process inspection denied for PID {pid_name}: {exc}"
+
+        # Keep argv boundaries. Monitoring scripts can quote an entire mount
+        # command in one argument without being an LTFS process.
+        argv = raw.rstrip("\0").split("\0")
+        tools = {"ltfs", "ltfsck", "mkltfs", "mount.ltfs"}
+        wrappers = {"sudo", "env", "timeout", "nice", "nohup", "runuser", "ionice"}
+        executable = os.path.basename(argv[0])
+        if executable not in tools:
+            if executable not in wrappers or not any(os.path.basename(a) in tools for a in argv[1:]):
+                continue
+
+        for arg in argv[1:]:
+            # Handle positional paths and comma-separated FUSE options.
+            paths = [arg]
+            for option in arg.removeprefix("-o").split(","):
+                key, sep, value = option.partition("=")
+                if sep and key in ("devname", "--devname", "--device"):
+                    paths.append(value)
+            if any(path.startswith("/") and (path in targets or os.path.realpath(path) in targets)
+                   for path in paths):
+                matches.append(pid_name)
+                break
+
+    return True, matches, ""
+
+
+def _probe_drive_owners(binary, paths, run):
+    """Check all users, including root-owned LTFS processes, on Linux tape nodes."""
+    if not sys.platform.startswith("linux") or not any(p.startswith("/dev/") for p in paths):
+        return run([binary, *paths], 10)
+
+    nodes = set()
+    for path in paths:
+        node = os.path.realpath(path)
+        match = re.fullmatch(r"/dev/(sg|nst|st)([0-9]{1,3})", node)
+        if not match:
+            raise ValueError(f"Unrecognized tape device for ownership check: {node}")
+        nodes.add(node)
+        # Rewinding and non-rewinding devices share a drive but have different inodes.
+        if match[1] in ("st", "nst"):
+            sibling = "/dev/" + ("st" if match[1] == "nst" else "nst") + match[2]
+            if os.path.exists(sibling):
+                nodes.add(sibling)
+
+    prefix = [] if os.geteuid() == 0 else ["/usr/bin/sudo", "-n"]
+    for node in sorted(nodes):
+        result = run([*prefix, "/usr/bin/fuser", "-a", node], 10)
+        if result.returncode == 0:
+            return result
+        # sudo denial and fuser "unused" can both return 1. Require the exact
+        # unused-node acknowledgement, with no PID or additional diagnostics.
+        if result.returncode != 1 or result.stdout.strip() or result.stderr.strip() != node + ":":
+            raise RuntimeError(f"Cannot verify all device owners for {node}. Check psmisc and sudoers.")
+    return subprocess.CompletedProcess([binary, *paths], 1, "", "")
+
+
+def verify_ltfs_device_release(
+    mount_point: Optional[str],
+    device_paths: List[Optional[str]],
+    *,
+    timeout: int = 600,
+    is_mounted_fn: Optional[Callable[[], bool]] = None,
+    proc_root: str = "/proc",
+    fuser_bin: Optional[str] = None,
+    require_fuser: bool = False,
+    run_cmd_fn: Optional[Callable[..., Any]] = None,
+    poll_interval: float = 1.0,
+) -> Tuple[bool, str, str]:
+    """
+    Fail-closed verification that LTFS OS mount detached, the LTFS daemon exited,
+    and no process holds open descriptors on drive devices (including symlinks).
+
+    Returns `(released, last_confirmed_step, detail)`.
+    """
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    device_targets = _expand_device_targets(device_paths)
+
+    # 1. OS mount detach check
+    def _still_mounted() -> bool:
+        if is_mounted_fn is not None:
+            try:
+                return bool(is_mounted_fn())
+            except Exception:
+                return True
+        if mount_point:
+            if os.path.ismount(mount_point):
+                return True
+            real_mp = os.path.realpath(mount_point)
+            if real_mp != mount_point and os.path.ismount(real_mp):
+                return True
+        return False
+
+    while True:
+        if not _still_mounted():
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, "os_detach", f"LTFS mount point remains attached after {timeout}s: {mount_point}"
+        time.sleep(min(poll_interval, max(0.01, remaining)))
+
+    last_step = "os_detach"
+
+    # 2. LTFS daemon exit check via procfs (fail closed on visibility/permission errors)
+    while True:
+        ok, active_pids, detail = _find_active_ltfs_pids(mount_point, device_targets, proc_root=proc_root)
+        if not ok:
+            return False, last_step, detail
+        if not active_pids:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return (
+                False,
+                last_step,
+                f"Timed out after {timeout}s waiting for LTFS daemon exit on {mount_point} (pids={active_pids})",
+            )
+        time.sleep(min(poll_interval, max(0.01, remaining)))
+
+    last_step = "daemon_exit"
+
+    # 3. Device descriptor release check via fuser when device nodes or procfs/fuser apply
+    existing_targets = [p for p in device_targets if os.path.exists(p)]
+    if sys.platform.startswith("linux") and any(
+        p.startswith("/dev/") and not os.path.exists(p) for p in device_targets
+    ):
+        return False, last_step, "Configured device unavailable during release check"
+    should_check_fuser = require_fuser or bool(existing_targets) or (fuser_bin is not None)
+    if should_check_fuser:
+        resolved_fuser = fuser_bin or shutil.which(
+            "fuser", path="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin"
+        )
+        if not resolved_fuser:
+            return (
+                False,
+                last_step,
+                "Required device readiness tool 'fuser' (psmisc) is missing; refusing unsafe unload",
+            )
+        probe_targets = existing_targets or device_targets
+        if not probe_targets:
+            return False, last_step, "No device paths resolved for release ownership check"
+
+        exec_fn = run_cmd_fn or (
+            lambda cmd, cmd_timeout=10: subprocess.run(cmd, capture_output=True, text=True, timeout=cmd_timeout)
+        )
+        while True:
+            try:
+                res = _probe_drive_owners(resolved_fuser, probe_targets, exec_fn)
+            except Exception as exc:
+                return False, last_step, f"Device ownership query ({resolved_fuser}) failed: {exc}"
+
+            rc = getattr(res, "returncode", None)
+            stdout = (getattr(res, "stdout", "") or "").strip()
+            stderr = (getattr(res, "stderr", "") or "").strip()
+            if rc == 1 and not stdout and not stderr:
+                last_step = "device_release"
+                break
+            if rc not in (0, 1):
+                err_txt = stderr or stdout or f"rc={rc}"
+                return False, last_step, f"fuser query ambiguous/failed ({err_txt})"
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                holders = stdout or stderr or "unknown holder"
+                return False, last_step, f"Drive devices still held after {timeout}s ({holders})"
+            time.sleep(min(poll_interval, max(0.01, remaining)))
+    else:
+        last_step = "device_release"
+
+    return True, last_step, "OS mount detached, LTFS daemon exited, and device handles released"
 
 
 def extract_ltfs_identifiers(output: str) -> Dict[str, Optional[str]]:
@@ -85,12 +315,29 @@ def parse_mt_medium_present(output: str) -> bool:
     return bool(re.search(r'\bONLINE\b', output))
 
 
-def is_cleaning_barcode(barcode: Optional[str]) -> bool:
-    """Return True when a tape barcode matches standard LTO cleaning media patterns."""
-    normalized = str(barcode or '').strip().upper()
-    if not normalized:
-        return False
-    return normalized.startswith('CLN') or normalized.endswith('CU')
+from backend.utils.validation import cleaning_cartridge, is_cleaning_barcode, is_cleaning_media
+
+
+def confirm_ltfs_ready(runner: TapeCommandRunner, device: str) -> None:
+    """Handle the post-load medium transition before LTFS queries opcode support."""
+    for attempt in range(2):
+        result = runner.run(
+            ['sg_turs', '-v', device], timeout=15, name='sg_turs', allow_retry=False
+        )
+        if result.timed_out:
+            raise TapeMountError(f"Drive readiness check timed out for {device}")
+        if result.returncode == 0:
+            return
+        detail = (result.stderr or result.stdout or '').strip()
+        # sg3_utils exit 6 also covers resets and other unit attentions.
+        if (attempt == 0 and result.returncode == 6 and
+                'medium may have changed' in detail.lower()):
+            logger.info("Media change on %s, confirming drive readiness", device)
+            time.sleep(1)
+            continue
+        raise TapeMountError(
+            f"Drive readiness check failed for {device} (rc={result.returncode}): {detail[:300]}"
+        )
 
 
 class TapeLibraryController:
@@ -922,7 +1169,179 @@ class TapeLibraryController:
         )
         return res.returncode == 0 and self._medium_present(drive)
 
+    def _get_drive_release_block(self, drive: int) -> Optional[Dict]:
+        key = str(int(drive))
+        state_blocks = getattr(self, "_state", None)
+        if isinstance(state_blocks, dict):
+            blocked = (state_blocks.get("drive_release_blocked") or {}).get(key)
+            if isinstance(blocked, dict):
+                return blocked
+        try:
+            persisted = (load_state() or {}).get("drive_release_blocked") or {}
+            blocked = persisted.get(key)
+            if isinstance(blocked, dict):
+                return blocked
+        except Exception:
+            pass
+        return None
+
+    def _latch_drive_release_block(
+        self,
+        drive: int,
+        barcode: Optional[str],
+        last_step: str,
+        error: str,
+        next_action: str,
+    ) -> Dict:
+        key = str(int(drive))
+        entry = {
+            "drive": int(drive),
+            "barcode": barcode,
+            "last_confirmed_step": last_step,
+            "error": str(error),
+            "next_action": next_action,
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+        }
+        if not isinstance(getattr(self, "_state", None), dict):
+            self._state = {}
+        self._state.setdefault("drive_release_blocked", {})[key] = entry
+        try:
+            cur = (load_state() or {}).get("drive_release_blocked") or {}
+            cur[key] = entry
+            update_state({"drive_release_blocked": cur})
+        except Exception as exc:
+            logger.warning(f"Could not persist drive release block to state file: {exc}")
+        self._set_base_state(LIBRARY_DEGRADED, error=f"Drive {drive} release unresolved ({last_step}): {error}")
+        self._log_event(
+            "error",
+            f"DRIVE_RELEASE_BLOCKED: drive={drive} barcode={barcode} last_step={last_step}: {error}. Next action: {next_action}",
+        )
+        return entry
+
+    def get_drive_release_blocks(self) -> Dict[str, Dict]:
+        """Return active unresolved LTFS/drive release blocks keyed by drive index."""
+        combined: Dict[str, Dict] = {}
+        try:
+            persisted = (load_state() or {}).get("drive_release_blocked")
+            if isinstance(persisted, dict):
+                for k, v in persisted.items():
+                    if isinstance(v, dict):
+                        combined[str(k)] = dict(v)
+        except Exception as exc:
+            logger.warning(f"Failed reading persisted drive release blocks: {exc}")
+        state_blocks = getattr(self, "_state", None)
+        if isinstance(state_blocks, dict):
+            in_mem = state_blocks.get("drive_release_blocked")
+            if isinstance(in_mem, dict):
+                for k, v in in_mem.items():
+                    if isinstance(v, dict):
+                        combined[str(k)] = dict(v)
+        return combined
+
+    def reconcile_and_clear_drive_block(
+        self,
+        drive: int = 0,
+        expected_barcode: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """Re-verify OS/daemon/device release, drive identity, and inventory before clearing a latched drive block."""
+        try:
+            drive_idx = int(drive)
+        except (TypeError, ValueError):
+            return False, f"Invalid drive index: {drive!r}"
+        if drive_idx < 0:
+            return False, f"Invalid drive index: {drive_idx}"
+
+        key = str(drive_idx)
+        blocked_entry = self._get_drive_release_block(drive_idx)
+        mount_point = self._get_mount_point(drive_idx)
+        dev_path = self._get_device(drive_idx)
+        sg_dev = self._get_device_sg(drive_idx)
+        devices = [dev_path, sg_dev]
+
+        if not (dev_path or sg_dev):
+            return False, f"Drive {drive_idx} has no configured device path; verify device identity before clearing block"
+        if not self.drive_only_mode and self.changer and dev_path == self.changer:
+            return False, f"Drive {drive_idx} device path collides with changer {self.changer}; aborting block clear"
+        if self.changer and os.path.exists(self.changer):
+            if dev_path and not os.path.exists(dev_path):
+                return False, f"Configured drive device {dev_path} does not exist; verify drive identity before clearing block"
+            if sg_dev and not os.path.exists(sg_dev):
+                return False, f"Configured generic SCSI drive node {sg_dev} does not exist; verify drive identity"
+
+        released, step, detail = verify_ltfs_device_release(
+            mount_point,
+            devices,
+            timeout=10,
+            is_mounted_fn=lambda: self._is_ltfs_mounted(drive=drive_idx, mount_point=mount_point),
+            proc_root=getattr(self, '_proc_root', '/proc'),
+            fuser_bin=getattr(self, '_fuser_bin', None),
+            require_fuser=bool(getattr(self, '_require_fuser', False)),
+        )
+        if not released:
+            return False, f"Cannot clear block on drive {drive_idx} (last step={step}): {detail}"
+
+        recorded_barcode = blocked_entry.get("barcode") if isinstance(blocked_entry, dict) else None
+        expected = (expected_barcode or recorded_barcode or "").strip() or None
+
+        if not self.drive_only_mode:
+            try:
+                self._refresh_inventory_cache("reconcile")
+            except Exception as exc:
+                return False, f"Inventory reconciliation failed for drive {drive_idx}: {exc}"
+            status = self.get_drive_status(drive=drive_idx)
+            if status.get("error"):
+                return False, f"Drive {drive_idx} status inspection failed: {status.get('error')}"
+            if status.get("in_use"):
+                loaded_tape = status.get("loaded_tape")
+                if not loaded_tape:
+                    return False, (
+                        f"Drive {drive_idx} still holds an unidentified cartridge "
+                        f"(source slot={status.get('source_slot')}); verify changer inventory before clearing block"
+                    )
+                if expected and loaded_tape != expected:
+                    return False, (
+                        f"Drive {drive_idx} holds cartridge {loaded_tape}, expected {expected}; "
+                        f"resolve inventory mismatch before clearing block"
+                    )
+            elif expected_barcode:
+                try:
+                    barcodes = {t.get("barcode") for t in self.scan_barcodes() if t.get("barcode")}
+                except Exception as exc:
+                    return False, f"Changer inventory check failed for {expected_barcode}: {exc}"
+                if barcodes and expected_barcode not in barcodes:
+                    return False, f"Expected cartridge {expected_barcode} not present in drive or library slots during reconciliation"
+        else:
+            if expected_barcode:
+                status = self.get_drive_status(drive=drive_idx)
+                if status.get("in_use") and status.get("loaded_tape") and status.get("loaded_tape") != expected_barcode:
+                    return False, f"Drive {drive_idx} holds {status.get('loaded_tape')}, expected {expected_barcode}"
+
+        try:
+            state = load_state() or {}
+            cur = state.get("drive_release_blocked")
+            if isinstance(cur, dict) and key in cur:
+                cur.pop(key, None)
+                if not cur:
+                    state.pop("drive_release_blocked", None)
+                else:
+                    state["drive_release_blocked"] = cur
+                save_state(state)
+        except Exception as exc:
+            return False, f"Failed to clear persisted drive release block for drive {drive_idx}: {exc}"
+
+        if isinstance(getattr(self, "_state", None), dict):
+            (self._state.get("drive_release_blocked") or {}).pop(key, None)
+        if getattr(self, "_base_library_state", None) == LIBRARY_DEGRADED and not self.get_drive_release_blocks():
+            self._set_base_state(LIBRARY_ONLINE)
+        self._log_event("info", f"Drive {drive_idx} release block reconciled and cleared (expected={expected})")
+        return True, f"Drive {drive_idx} reconciled and release block cleared"
+
     def load_tape(self, barcode: str, drive: int = 0) -> bool:
+        if cleaning_cartridge(barcode, getattr(self, "db", None)):
+            raise TapeLoadError("Cleaning media are reserved for drive cleaning")
+        return self._load_cartridge(barcode, drive)
+
+    def _load_cartridge(self, barcode: str, drive: int = 0) -> bool:
         """
         Load a tape from slot into drive
         
@@ -932,6 +1351,12 @@ class TapeLibraryController:
             barcode: Tape barcode (e.g., '000001L6')
             drive: Drive number (default 0)
         """
+        blocked = self._get_drive_release_block(drive)
+        if blocked:
+            raise TapeLoadError(
+                f"Drive {drive} has an unresolved LTFS release warning (last step={blocked.get('last_confirmed_step')}): "
+                f"{blocked.get('error')}. {blocked.get('next_action')}"
+            )
         # Drive-only mode: verify against hardware
         if self.drive_only_mode:
             self._log_event("info", f"Drive-only mode: Verifying tape '{barcode}' in drive")
@@ -1028,13 +1453,17 @@ class TapeLibraryController:
     
     def unload_tape(self, drive: int = 0, dest_slot: Optional[int] = None) -> bool:
         """
-        Unload tape from drive back to its slot
-        
-        In drive-only mode, this just clears the state. User must physically remove tape.
-        
-        Args:
-            drive: Drive number (default 0)
+        Unload tape from drive back to its slot after confirming full LTFS release.
+
+        In drive-only mode, clears state after confirming eject/release.
         """
+        blocked = self._get_drive_release_block(drive)
+        if blocked:
+            raise TapeUnloadError(
+                f"Drive {drive} release is unresolved (last step={blocked.get('last_confirmed_step')}): "
+                f"{blocked.get('error')}. {blocked.get('next_action')}"
+            )
+
         try:
             mounted = self._get_mounted_tape(drive)
             drive_has_tape = bool(mounted)
@@ -1049,11 +1478,10 @@ class TapeLibraryController:
             if not drive_has_tape:
                 self._log_event("info", "No tape currently loaded")
                 return True
-            
-            # Unmount if LTFS mounted
-            if self._is_ltfs_mounted(drive=drive):
-                self.unmount_ltfs(drive=drive)
-            
+
+            # Always verify OS unmount, LTFS daemon exit, and device descriptor release even if mount disappeared
+            self.unmount_ltfs(drive=drive)
+
             # Drive-only mode: clear LTFS media removal prevention lock then take drive offline
             if self.drive_only_mode:
                 sg_dev = self._get_device_sg(drive)
@@ -1071,53 +1499,69 @@ class TapeLibraryController:
                     name="mt_offline",
                     allow_retry=False,
                 )
+                if off_res.returncode != 0:
+                    err_txt = (off_res.stderr or off_res.stdout or f"rc={off_res.returncode}").strip()
+                    self._latch_drive_release_block(
+                        drive,
+                        mounted,
+                        "device_release",
+                        f"Failed to eject drive {drive}: {err_txt}",
+                        f"Confirm LTFS exited and inspect drive {drive} manually before removing {mounted} and clearing maintenance block.",
+                    )
+                    raise TapeUnloadError(f"Failed to eject drive {drive}: {err_txt}")
                 self._set_mounted_tape(drive, None)
                 self.manual_tape_barcode = None
-                if off_res.returncode != 0:
-                    raise TapeUnloadError(f"Failed to eject drive {drive}: {off_res.stderr or off_res.stdout}")
                 self._log_event("info", f"Tape '{mounted}' unloaded in drive {drive}. Remove cartridge manually when ready.")
                 return True
-            
-            # Library mode: use changer to unload
+
+            # Library mode: confirm target slot and send eject before robotic unload
             home_slot = self._get_home_slot(drive, mounted)
             unload_slot = dest_slot if dest_slot is not None else self._resolve_unload_slot(drive, mounted)
             if unload_slot is None:
-                self._set_base_state(LIBRARY_DEGRADED, error="No available slot found to unload tape")
+                self._latch_drive_release_block(
+                    drive,
+                    mounted,
+                    "device_release",
+                    "No available home or empty slot found to unload tape",
+                    f"Reconcile changer inventory and free a storage slot before unloading {mounted}.",
+                )
                 raise TapeUnloadError("No available slot found to unload tape")
             if home_slot is None:
                 self._log_event("warning", f"Home slot unknown for {mounted}; unloading to slot {unload_slot}")
-            
-            # Send an eject (offline) command before robotic unload so kernel unlocks the medium
-            import time
+
             device_path = self._get_device(drive)
-            self._log_event("info", f"Sending offline/eject command to drive {drive}")
-            
-            # The drive firmware might still be flushing LTFS index for minutes after OS umount.
-            # 'mt offline' will fail with EIO while the drive is busy. We must poll until it accepts the offline.
-            mt_success = False
-            mt_wait_start = time.time()
-            while time.time() - mt_wait_start < 300: # 5 minutes max wait
-                try:
-                    res = self.command_runner.run(['mt', '-f', device_path, 'offline'], name="mt_offline")
-                    if res.returncode == 0:
-                        mt_success = True
+            if device_path and (os.path.exists(device_path) or getattr(self, '_require_mt_offline_check', False)):
+                self._log_event("info", f"Sending offline/eject command to drive {drive}")
+                mt_success = False
+                mt_last_err = "mt offline did not succeed"
+                mt_deadline = time.monotonic() + float(getattr(self, '_mt_offline_timeout', 300))
+                while time.monotonic() < mt_deadline:
+                    try:
+                        res = self.command_runner.run(['mt', '-f', device_path, 'offline'], name="mt_offline")
+                        if res.returncode == 0:
+                            mt_success = True
+                            break
+                        mt_last_err = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+                    except Exception as mt_err:
+                        mt_last_err = str(mt_err)
+                        if "Input/output error" not in mt_last_err and "Device or resource busy" not in mt_last_err:
+                            break
+                    remaining = mt_deadline - time.monotonic()
+                    if remaining <= 0:
                         break
-                except Exception as mt_err:
-                    if "Input/output error" in str(mt_err) or "Device or resource busy" in str(mt_err):
-                        time.sleep(5)
-                        continue
-                    else:
-                        self._log_event("warning", f"Drive offline command got unexpected error: {mt_err}")
-                        break
-                
-                # Command didn't throw exception but maybe returned non-zero
-                time.sleep(5)
-                
-            if mt_success:
-                time.sleep(2) # Give drive firmware a moment to physically process the eject
-            else:
-                self._log_event("warning", "Drive offline command timed out or failed, attempting forced robotic unload anyway.")
-                
+                    time.sleep(min(5.0, remaining))
+
+                if not mt_success:
+                    self._latch_drive_release_block(
+                        drive,
+                        mounted,
+                        "device_release",
+                        f"Drive offline/eject did not complete before unload ({mt_last_err})",
+                        f"Do NOT force robotic unload while drive may still hold media lock; verify drive {drive} state and reconcile inventory.",
+                    )
+                    raise TapeUnloadError(f"Drive {drive} offline/eject failed ({mt_last_err}); refusing unsafe robotic unload")
+                time.sleep(2)
+
             self._log_event("info", f"Unloading tape from drive {drive} to slot {unload_slot}")
             self._enter_busy()
             success = False
@@ -1131,10 +1575,7 @@ class TapeLibraryController:
                         self._set_mounted_tape(drive, None)
                         self._clear_home_slot(drive)
                         success = True
-                        
-                        # Poll alerts AFTER successful unload
                         self.poll_tape_alerts(drive)
-                        
                         return True
                     error = "Unload timed out; drive state unknown"
                     raise TapeUnloadError("Unload timed out and drive state could not be confirmed")
@@ -1142,14 +1583,11 @@ class TapeLibraryController:
                     detail = (result.stderr or result.stdout or f"rc={result.returncode}").strip()
                     error = f"mtx unload failed: {detail}"
                     raise TapeUnloadError(error)
-                
+
                 self._set_mounted_tape(drive, None)
                 self._clear_home_slot(drive)
                 success = True
-                
-                # Poll alerts AFTER successful unload
                 self.poll_tape_alerts(drive)
-                
                 return True
             except Exception as e:
                 error = error or str(e)
@@ -1158,9 +1596,10 @@ class TapeLibraryController:
                 self._exit_busy(success=success, error=error)
                 self._refresh_inventory_cache("unload")
 
+        except TapeUnloadError:
+            raise
         except Exception as e:
             raise TapeUnloadError(f"Failed to unload tape: {e}")
-        return False
 
     def force_unload(self, drive: int = 0, dest_slot: Optional[int] = None) -> bool:
         """Alias for force_unload_tape."""
@@ -1239,7 +1678,18 @@ class TapeLibraryController:
         if source_type == "drive" and dest_type == "drive":
             raise HardwareError("Drive-to-drive moves are not supported")
 
-        self._refresh_inventory_cache("pre-move")
+        if dest_type == "drive":
+            if source_type != "slot":
+                raise TapeLoadError("Select a labeled storage slot before loading a drive")
+            self._last_mtx_check = None
+            candidates = [t for t in self.scan_barcodes() if t.get("slot") == source_value and t.get("barcode")]
+            if len(candidates) != 1 or (barcode and barcode != candidates[0]["barcode"]):
+                raise TapeLoadError("Cannot verify source cartridge for drive load")
+            barcode = candidates[0]["barcode"]
+            if is_cleaning_media(candidates[0]) or cleaning_cartridge(barcode, getattr(self, "db", None)):
+                raise TapeLoadError("Cleaning media are reserved for drive cleaning")
+        else:
+            self._refresh_inventory_cache("pre-move")
         self._enter_busy()
         success = False
         error = None
@@ -1307,6 +1757,8 @@ class TapeLibraryController:
         2. Scan all possible tape devices using tapeinfo.
         3. Match the barcode from MAM data.
         """
+        if cleaning_cartridge(barcode, getattr(self, "db", None)):
+            raise CalibrationError("Cleaning media cannot be used for calibration")
         if self.drive_only_mode:
             raise CalibrationError("Calibration requires a library changer")
 
@@ -1392,7 +1844,7 @@ class TapeLibraryController:
             raise ValueError(f"Tape {barcode} is a cleaning tape and cannot be formatted.")
         if self.db:
             tape = self.db.get_tape(barcode)
-            if tape and tape.get('is_cleaning_tape'):
+            if is_cleaning_media(tape):
                 raise ValueError(f"Tape {barcode} is a registered cleaning tape and cannot be formatted.")
             
         success = False
@@ -1564,7 +2016,7 @@ class TapeLibraryController:
             raise ValueError(f"Tape {barcode} is a cleaning tape and cannot be wiped.")
         if self.db:
             tape = self.db.get_tape(barcode)
-            if tape and tape.get('is_cleaning_tape'):
+            if is_cleaning_media(tape):
                 raise ValueError(f"Tape {barcode} is a registered cleaning tape and cannot be wiped.")
             
         try:
@@ -1675,41 +2127,22 @@ class TapeLibraryController:
         timeout: int = 180,
     ) -> bool:
         """Wait for any ltfs FUSE daemon holding the mountpoint or sg device to exit."""
-        if not os.path.isdir('/proc'):
-            return True
-
-        self_pid = str(os.getpid())
-        wait_start = time.time()
-        while time.time() - wait_start < timeout:
-            ltfs_active = False
-            try:
-                for pid_name in os.listdir('/proc'):
-                    if not pid_name.isdigit() or pid_name == self_pid:
-                        continue
-                    cmd_path = os.path.join('/proc', pid_name, 'cmdline')
-                    try:
-                        with open(cmd_path, 'rb') as f:
-                            raw = f.read().decode('utf-8', errors='ignore')
-                    except OSError:
-                        continue
-                    if 'ltfs' in raw and (
-                        (mount_point and mount_point in raw)
-                        or (device_path and device_path in raw)
-                    ):
-                        ltfs_active = True
-                        break
-            except OSError:
+        targets = _expand_device_targets([device_path, getattr(self, 'drive_sg', None)])
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while True:
+            ok, active_pids, detail = _find_active_ltfs_pids(mount_point, targets, proc_root='/proc')
+            if not ok:
+                logger.warning(f"LTFS daemon visibility check failed: {detail}")
+                return False
+            if not active_pids:
                 return True
-
-            if not ltfs_active:
-                return True
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    f"Timed out after {timeout}s waiting for ltfs daemon on {mount_point} "
+                    f"(device={device_path or 'any'}) to exit (pids={active_pids})"
+                )
+                return False
             time.sleep(1)
-
-        logger.warning(
-            f"Timed out after {timeout}s waiting for ltfs daemon on {mount_point} "
-            f"(device={device_path or 'any'}) to exit"
-        )
-        return False
 
     def mount_ltfs(self, barcode: str = None, drive: int = 0) -> str:
         """
@@ -1721,6 +2154,12 @@ class TapeLibraryController:
         Returns:
             Mount point path
         """
+        blocked = self._get_drive_release_block(drive)
+        if blocked:
+            raise TapeMountError(
+                f"Drive {drive} has an unresolved LTFS release warning (last step={blocked.get('last_confirmed_step')}): "
+                f"{blocked.get('error')}. {blocked.get('next_action')}"
+            )
         try:
             # Load tape if specified and not loaded
             mounted = self._get_mounted_tape(drive)
@@ -1728,6 +2167,8 @@ class TapeLibraryController:
                 self.load_tape(barcode, drive)
                 mounted = self._get_mounted_tape(drive)
             
+            if cleaning_cartridge(mounted, getattr(self, "db", None)):
+                raise TapeMountError("Cannot mount a cleaning cartridge")
             if not mounted:
                 raise TapeError("No tape loaded in drive")
             
@@ -1735,18 +2176,13 @@ class TapeLibraryController:
             mount_point = self._get_mount_point(drive)
             
             try:
-                # First try to cleanly make dirs
                 os.makedirs(mount_point, exist_ok=True)
             except OSError as e:
-                # Catch Errno 17 (File exists) caused by broken mount
-                # or Errno 107 (Transport endpoint is not connected)
                 if e.errno in (17, 107) or "Transport endpoint" in str(e):
-                    print(f"Detected possible stale FUSE mount at {mount_point}, forcing umount...")
-                    self.command_runner.run(['sudo', '-n', 'umount', '-f', mount_point], name="umount_stale")
-                    time.sleep(1)
-                    os.makedirs(mount_point, exist_ok=True)
-                else:
-                    raise
+                    raise TapeMountError(
+                        f"Stale or broken FUSE mount endpoint at {mount_point}: {e}; reconcile drive before mounting"
+                    )
+                raise
             
             # Check if already mounted and verified for requested barcode
             verified_labels = getattr(self, '_verified_mount_labels', None)
@@ -1779,7 +2215,10 @@ class TapeLibraryController:
                 'devname=' + device_path
             ]
 
-            self._wait_for_ltfs_daemon_exit(mount_point, device_path=device_path, timeout=60)
+            if not self._wait_for_ltfs_daemon_exit(mount_point, device_path=device_path, timeout=60):
+                raise TapeMountError(f"LTFS daemon still active on {mount_point} or {device_path}")
+            if target_sg and device_path == target_sg:
+                confirm_ltfs_ready(self.command_runner, device_path)
             result = self.command_runner.run(cmd, name="ltfs")
 
             if result.returncode != 0:
@@ -1829,92 +2268,128 @@ class TapeLibraryController:
             return False, str(exc)
     
     def unmount_ltfs(self, mount_point: Optional[str] = None, drive: int = 0) -> bool:
-        """Unmount LTFS"""
+        """Unmount LTFS cleanly and fail closed unless daemon exit, device release, and readiness succeed."""
         try:
             if mount_point is None:
                 mount_point = self._get_mount_point(drive)
-
-            if not self._is_ltfs_mounted(drive=drive, mount_point=mount_point):
-                return True
-            
-            print(f"Unmounting LTFS from {mount_point}")
-            
-            result = self.command_runner.run(
-                ['sudo', '-n', 'umount', mount_point],
-                timeout=60,
-                name="umount",
-                allow_retry=True
-            )
-            
-            if result.returncode != 0:
-                err_msg = (result.stderr or result.stdout or "").lower()
-                if "not mounted" in err_msg:
-                    print(f"✓ LTFS already unmounted: {err_msg}")
-                    return True
-                    
-                # Try forced unmount
-                forced_result = self.command_runner.run(
-                    ['sudo', '-n', 'umount', '-f', mount_point],
-                    timeout=60,
-                    name="umount_force",
-                    allow_retry=True
-                )
-                if forced_result.returncode != 0:
-                    f_err_msg = (forced_result.stderr or forced_result.stdout or "").lower()
-                    if "not mounted" in f_err_msg:
-                        print(f"✓ LTFS already unmounted: {f_err_msg}")
-                        return True
-                    raise Exception(
-                        f"Forced unmount failed: {forced_result.stderr or result.stderr}"
-                    )
-            
-            print("✓ LTFS OS unmount completed")
-
-            # Wait for the ltfs FUSE daemon to finish flushing its index and close /dev/sg*
-            logger.info("Waiting for LTFS index flush and daemon exit on hardware...")
+            mounted_barcode = self._get_mounted_tape(drive)
+            device_path = self._get_device(drive)
             device_sg = self._get_device_sg(drive)
-            daemon_exited = self._wait_for_ltfs_daemon_exit(
-                mount_point, device_path=device_sg, timeout=180
-            )
-            if daemon_exited:
-                time.sleep(2)
 
-            probe_target = device_sg if (device_sg and os.path.exists(device_sg)) else self._get_device(drive)
-            if probe_target and os.path.exists(probe_target):
-                wait_start = time.time()
-                timeout = 120
-                while time.time() - wait_start < timeout:
+            if self._is_ltfs_mounted(drive=drive, mount_point=mount_point):
+                print(f"Unmounting LTFS from {mount_point}")
+                result = self.command_runner.run(
+                    ['sudo', '-n', 'umount', mount_point],
+                    timeout=60,
+                    name="umount",
+                    allow_retry=False,
+                )
+                if result.returncode != 0:
+                    err_msg = (result.stderr or result.stdout or f"rc={result.returncode}").strip()
+                    if "not mounted" not in err_msg.lower():
+                        self._latch_drive_release_block(
+                            drive,
+                            mounted_barcode,
+                            "pre_unmount",
+                            f"OS unmount failed: {err_msg}",
+                            f"Verify no active writers hold {mount_point}, inspect LTFS daemon, and reconcile drive {drive} before retry.",
+                        )
+                        raise TapeUnmountError(f"OS unmount failed: {err_msg}")
+                print("✓ LTFS OS unmount completed")
+
+            # Never skip daemon exit or device release verification even if mount table showed detached
+            logger.info("Waiting for LTFS index flush and daemon exit on hardware...")
+            daemon_exited = self._wait_for_ltfs_daemon_exit(
+                mount_point, device_path=device_sg or device_path, timeout=180
+            )
+            if not daemon_exited:
+                self._latch_drive_release_block(
+                    drive,
+                    mounted_barcode,
+                    "os_detach",
+                    f"LTFS daemon did not exit cleanly on {mount_point}",
+                    f"Do NOT force unload; verify LTFS flush completion on drive {drive} and reconcile inventory.",
+                )
+                raise TapeUnmountError(f"LTFS daemon still active or unreadable for {mount_point}")
+
+            released, step, detail = verify_ltfs_device_release(
+                mount_point,
+                [device_path, device_sg],
+                timeout=180,
+                is_mounted_fn=lambda: self._is_ltfs_mounted(drive=drive, mount_point=mount_point),
+                proc_root=getattr(self, '_proc_root', '/proc'),
+                fuser_bin=getattr(self, '_fuser_bin', None),
+                require_fuser=bool(getattr(self, '_require_fuser', False)),
+            )
+            if not released:
+                self._latch_drive_release_block(
+                    drive,
+                    mounted_barcode,
+                    step,
+                    detail,
+                    f"Inspect open processes on drive {drive} devices and reconcile inventory before unloading {mounted_barcode}.",
+                )
+                raise TapeUnmountError(f"Drive {drive} release incomplete ({step}): {detail}")
+
+            probe_target = device_sg if (device_sg and os.path.exists(device_sg)) else device_path
+            if probe_target and (os.path.exists(probe_target) or getattr(self, '_require_readiness_probe', False)):
+                probe_timeout = float(getattr(self, '_readiness_probe_timeout', 120))
+                deadline = time.monotonic() + probe_timeout
+                ready_confirmed = False
+                last_probe_err = "readiness probe timed out"
+                while time.monotonic() < deadline:
                     prob_res = self.command_runner.run(
                         ['sudo', '-n', 'sg_logs', '--page=0x38', probe_target],
                         timeout=10,
                         name="sg_logs_probe",
-                        allow_retry=False
+                        allow_retry=False,
                     )
                     if prob_res.returncode == 0:
-                        logger.info(f"Hardware index flush complete after {int(time.time() - wait_start)}s.")
+                        ready_confirmed = True
                         break
-                    err = (prob_res.stderr or prob_res.stdout or "").lower()
-                    if "busy" in err or "device or resource busy" in err:
-                        time.sleep(2)
+                    err = (prob_res.stderr or prob_res.stdout or f"rc={prob_res.returncode}").strip()
+                    if "busy" in err.lower():
+                        last_probe_err = err
                     elif prob_res.returncode == 127:
                         mt_res = self.command_runner.run(
-                            ['sudo', '-n', 'mt', '-f', self._get_device(drive), 'status'],
+                            ['sudo', '-n', 'mt', '-f', device_path, 'status'],
                             timeout=10,
                             name="mt_status_probe",
-                            allow_retry=False
+                            allow_retry=False,
                         )
-                        if mt_res.returncode == 0 or time.time() - wait_start >= 45:
+                        if mt_res.returncode == 0:
+                            ready_confirmed = True
                             break
-                        time.sleep(5)
+                        mt_err = (mt_res.stderr or mt_res.stdout or f"rc={mt_res.returncode}").strip()
+                        last_probe_err = mt_err
+                        if "busy" not in mt_err.lower():
+                            break
                     else:
+                        last_probe_err = err
                         break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    time.sleep(min(2.0, rem))
+
+                if not ready_confirmed:
+                    self._latch_drive_release_block(
+                        drive,
+                        mounted_barcode,
+                        "device_release",
+                        f"Drive readiness probe unresolved on {probe_target}: {last_probe_err}",
+                        f"Verify drive {drive} finished flushing index and run inventory reconciliation before unloading.",
+                    )
+                    raise TapeUnmountError(f"Drive readiness probe failed/timed out: {last_probe_err}")
 
             if hasattr(self, '_verified_mount_labels'):
                 self._verified_mount_labels.pop(drive, None)
 
             print("✓ LTFS unmount fully completed")
             return True
-            
+
+        except TapeUnmountError:
+            raise
         except Exception as e:
             raise TapeUnmountError(f"Failed to unmount LTFS: {e}")
 
@@ -2593,7 +3068,7 @@ class TapeLibraryController:
 
                 if is_full:
                     alias = None if barcode else f"Slot {slot_num} (no barcode)"
-                    is_cleaning = bool(barcode) and barcode.upper().endswith(('CU', 'CLN', 'CLEAN'))
+                    is_cleaning = is_cleaning_barcode(barcode)
                     has_barcode = bool(barcode)
 
                     location_type = 'mailslot' if is_mail_slot_override else 'slot'
@@ -2638,7 +3113,7 @@ class TapeLibraryController:
 
                 if is_full:
                     alias = None if barcode else f"Drive {drive_num} (no barcode)"
-                    is_cleaning = bool(barcode) and barcode.upper().endswith(('CU', 'CLN', 'CLEAN'))
+                    is_cleaning = is_cleaning_barcode(barcode)
                     has_barcode = bool(barcode)
 
                     tapes.append({
@@ -2685,7 +3160,7 @@ class TapeLibraryController:
 
                 if is_full:
                     alias = None if barcode else f"{report_as.capitalize()} {slot_num} (no barcode)"
-                    is_cleaning = bool(barcode) and barcode.upper().endswith(('CU', 'CLN', 'CLEAN'))
+                    is_cleaning = is_cleaning_barcode(barcode)
                     has_barcode = bool(barcode)
 
                     tapes.append({
@@ -2743,7 +3218,9 @@ class TapeLibraryController:
             print(f"Cleaning drive {drive} with tape {cleaning_tape_barcode}...")
             
             # Load cleaning tape
-            self.load_tape(cleaning_tape_barcode, drive)
+            if not cleaning_cartridge(cleaning_tape_barcode, getattr(self, "db", None)):
+                raise TapeLoadError("Drive cleaning requires a cleaning cartridge")
+            self._load_cartridge(cleaning_tape_barcode, drive)
             
             # Wait for cleaning to complete (typically 10-30 seconds)
             print("Cleaning in progress...")

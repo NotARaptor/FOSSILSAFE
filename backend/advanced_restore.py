@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from backend.catalog_security import logical_path
 from backend.drive_reservations import drive_reservations
 from backend.utils.encryption import EncryptionManager, HEADER_v1, HEADER_v2, is_encrypted_header
 
@@ -322,7 +323,8 @@ class AdvancedRestoreEngine:
     def _emit_tape_needed(self, restore_job_id: int, tape_barcode: str, job: dict):
         """Emit WebSocket event that tape change is needed"""
         if self.socketio:
-            self.socketio.emit('restore_tape_needed', {
+            from backend.utils.socketio_auth import emit_authorized_socketio_event
+            emit_authorized_socketio_event(self.socketio, 'restore_tape_needed', {
                 'job_id': restore_job_id,
                 'tape_barcode': tape_barcode,
                 'job_name': job.get('name', 'Restore'),
@@ -443,9 +445,11 @@ class AdvancedRestoreEngine:
                 try:
                     from backend.catalog_security import verify_catalog
                     is_valid, msg = verify_catalog(catalog_data)
-                    logger.info(f"Catalog verification ({cat_name}): {is_valid}, {msg}")
+                    if not is_valid:
+                        continue
                 except Exception as e:
                     logger.warning(f"Catalog verification failed ({cat_name}): {e}")
+                    continue
                 cat_comp = str(catalog_data.get('compression') or '').lower()
                 if cat_comp in ('zstd', 'gzip', 'lz4') and catalog_data.get('job_id') is not None:
                     try:
@@ -478,7 +482,7 @@ class AdvancedRestoreEngine:
                 source_path = os.path.join(mount_point, file_path_on_tape.lstrip('/'))
 
                 # Destination path (safe)
-                dest_path = self._get_safe_destination(destination, file_path_on_tape)
+                dest_path = self._get_safe_destination(destination, logical_path(file_path_on_tape))
 
                 # Copy file
                 try:
@@ -533,7 +537,7 @@ class AdvancedRestoreEngine:
 
                         # Decompress if backup job or rebuilt on-tape catalog used software compression
                         compression = (file_record.get('compression') or '').lower()
-                        if not compression and file_record.get('job_id') is not None:
+                        if (not compression or compression == 'none') and not file_record.get('catalog_run') and file_record.get('job_id') is not None:
                             jid = int(file_record['job_id'])
                             if jid not in job_compression_cache:
                                 src_job = self.db.get_job(jid) or {}
@@ -601,14 +605,10 @@ class AdvancedRestoreEngine:
             return restored_count, failed_count
             
         finally:
-            try:
-                controller.unmount_ltfs()
-            except Exception as e:
-                logger.warning(f"Failed to unmount tape: {e}")
-            try:
-                controller.unload_tape()
-            except Exception as e:
-                logger.warning(f"Failed to unload tape: {e}")
+            if controller.unmount_ltfs() is False:
+                raise RuntimeError("Restore unmount failed")
+            if controller.unload_tape() is False:
+                raise RuntimeError("Restore unload failed")
     
     def _get_safe_destination(self, base_dest: str, file_path: str) -> str:
         """
@@ -694,6 +694,8 @@ class AdvancedRestoreEngine:
             mount_point = controller.mount_ltfs(tape_barcode)
             
             try:
+                from backend.portable_recovery import validate_existing
+                validate_existing(Path(mount_point), tape_barcode)
                 # 1. Load and Verify all Catalogs
                 catalog_entries = self._load_tape_catalogs(mount_point)
                 if not catalog_entries:
@@ -720,6 +722,8 @@ class AdvancedRestoreEngine:
                     if not is_valid:
                         all_valid = False
                         results['errors'].append(f"Catalog Signature Error ({cat_name}): {msg}")
+                    if not is_valid:
+                        continue
                     for file_info in catalog_data.get('files', []):
                         fp = file_info.get('file_path_on_tape') or file_info.get('path')
                         if fp:
@@ -739,7 +743,10 @@ class AdvancedRestoreEngine:
                         continue
                         
                     full_tape_path = os.path.join(mount_point, file_path_on_tape.lstrip('/'))
-                    if not os.path.exists(full_tape_path):
+                    root = Path(mount_point).resolve()
+                    target = root / file_path_on_tape
+                    if (not target.is_relative_to(root) or target.resolve() != target
+                            or not target.is_file()):
                         results['files_failed'] += 1
                         results['errors'].append(f"File missing on tape: {file_path_on_tape}")
                         continue
@@ -785,7 +792,7 @@ class AdvancedRestoreEngine:
                             actual_hash = hasher.hexdigest()
                         expected_hash = file_info.get('checksum')
                         
-                        if expected_hash and actual_hash != expected_hash:
+                        if not expected_hash or actual_hash != expected_hash:
                             results['files_failed'] += 1
                             results['errors'].append(f"Hash mismatch for {file_path_on_tape}")
                         else:
@@ -795,6 +802,8 @@ class AdvancedRestoreEngine:
                         results['files_failed'] += 1
                         results['errors'].append(f"Error verifying {file_path_on_tape}: {e}")
                 
+                if not results['files_verified']:
+                    results['errors'].append('No files verified against a trusted reference')
                 results['status'] = 'completed' if not results['errors'] else 'warning'
                 
                 # Generate text summary for logs

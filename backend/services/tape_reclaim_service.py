@@ -10,7 +10,8 @@ from datetime import datetime, timezone
 
 from backend.config_store import get_data_dir
 from backend.database import Database
-from backend.tape_controller import TapeLibraryController, is_cleaning_barcode
+from backend.tape_controller import TapeLibraryController
+from backend.utils.validation import is_cleaning_media
 from backend.exceptions import ComplianceError
 
 logger = logging.getLogger(__name__)
@@ -59,7 +60,7 @@ class TapeReclaimService:
         """
         for barcode in [dest_barcode] + list(source_barcodes):
             tape = self.db.get_tape(barcode) if self.db else None
-            if (tape and tape.get('is_cleaning_tape') in (1, True)) or is_cleaning_barcode(barcode):
+            if is_cleaning_media(tape, barcode):
                 raise ValueError(f"Tape {barcode} is a cleaning tape and cannot be used for reclaim")
             if self.db and self.db.is_tape_locked(barcode):
                 raise ComplianceError(f"Tape {barcode} is under WORM retention lock")
@@ -223,4 +224,9 @@ class TapeReclaimService:
 
     def _emit_progress(self, job_id, message, percent):
         if self.socketio:
-            self.socketio.emit('job_progress', {'job_id': job_id, 'message': message, 'percent': percent})
+            from backend.utils.socketio_auth import emit_authorized_socketio_event
+            emit_authorized_socketio_event(
+                self.socketio,
+                'job_progress',
+                {'job_id': job_id, 'message': message, 'percent': percent},
+            )

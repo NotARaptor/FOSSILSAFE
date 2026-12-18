@@ -9,11 +9,31 @@ SERVICE_FILE="/etc/systemd/system/fossilsafe.service"
 confirm=0
 for arg in "$@"; do
   case "${arg}" in
+    --help|-h)
+      cat <<EOF
+Usage: $0 [--yes|-y] [--help|-h]
+
+Removes FossilSafe services, binaries, configuration file, and data directory.
+Options:
+  --yes, -y    Skip confirmation prompt
+  --help, -h   Show this help message and exit
+EOF
+      exit 0
+      ;;
     --yes|-y)
       confirm=1
       ;;
+    *)
+      echo "Unknown option: ${arg}" >&2
+      exit 1
+      ;;
   esac
 done
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "Root privileges are required (run with sudo)." >&2
+  exit 1
+fi
 
 if [[ "${confirm}" -ne 1 ]]; then
   echo "This will remove FossilSafe data and configuration:"

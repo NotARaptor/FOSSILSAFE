@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, ReactNode } from 'react'
 import { AuthContext, AuthUser } from './authStore'
+import { api } from '@/lib/api'
 
 export function AuthProvider({ children }: { children: ReactNode }) {
     const [user, setUser] = useState<AuthUser | null>(null)
@@ -11,15 +12,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const [isLoading, setIsLoading] = useState(true)
 
     const checkAuth = useCallback(async (): Promise<boolean> => {
-        let storedToken = localStorage.getItem('token')
-        if (!storedToken) {
-            const cookieMatch = document.cookie.match(/(?:^|;\s*)sso_token=([^;]+)/)
-            if (cookieMatch?.[1]) {
-                storedToken = decodeURIComponent(cookieMatch[1])
-                localStorage.setItem('token', storedToken)
-                document.cookie = 'sso_token=; Max-Age=0; path=/; SameSite=Lax'
-            }
-        }
+        const storedToken = localStorage.getItem('token')
 
         try {
             const res = await fetch('/api/auth/me', {
@@ -44,7 +37,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                     setToken(storedToken)
                 }
                 setIsLoading(false)
-                return true
+                return !data.data.require_2fa
             }
         } catch (e) {
             console.error("Auth check failed (network/parsing error):", e)
@@ -53,6 +46,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setIsLoading(false)
         return false
     }, [])
+
+    const verify2FA = useCallback(async (code: string): Promise<{ success: boolean; error?: string }> => {
+        const trimmed = code.trim()
+        if (!trimmed) {
+            return { success: false, error: '2FA verification code is required' }
+        }
+        const res = await api.verify2FA(trimmed)
+        if (!res.success) {
+            return { success: false, error: res.error || 'Invalid 2FA verification code' }
+        }
+        await checkAuth()
+        return { success: true }
+    }, [checkAuth])
 
     const login = (newToken: string, newUser: AuthUser) => {
         localStorage.setItem('token', newToken)
@@ -109,14 +115,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
     }, [checkAuth])
 
+    const requires2FA = Boolean(user?.require_2fa)
+    const isAuthenticated = Boolean(user) && !requires2FA
+
     return (
         <AuthContext.Provider value={{
             user,
             token,
-            isAuthenticated: !!user,
+            isAuthenticated,
+            requires2FA,
             isLoading,
             login,
             logout,
+            verify2FA,
             checkAuth
         }}>
             {children}

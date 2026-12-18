@@ -455,3 +455,160 @@ def test_packaging_systemd_unit_and_installer_scripts():
         text=True,
     )
     assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize("failure", ["space", "catalog", "release", "staging", "resume"])
+def test_volume_publication_and_retry(isolated_env, monkeypatch, failure):
+    import errno
+    db, tmp = isolated_env["db"], isolated_env["tmp"]
+    src = tmp / "source"
+    src.mkdir()
+    for name in ("a", "b"):
+        (src / name).write_bytes(name.encode() * 128)
+    labels = ["ONE001L6", "TWO002L6"]
+    loaded = []
+
+    class Volumes(FakeTapeController):
+        def load_tape(self, barcode, drive=0):
+            loaded.append(barcode)
+            self.mount_dir = tmp / barcode
+            self.mount_dir.mkdir()
+            return super().load_tape(barcode, drive)
+
+        def unmount_ltfs(self, drive=0):
+            assert not db.get_files_by_job(jid) or len(loaded) > 1
+            return failure != "release"
+
+    for i, label in enumerate(labels):
+        db.add_tape(label, i + 1)
+    engine = BackupEngine(db, Volumes(tmp / "idle"))
+    jid = db.create_job("space", source_path=str(src), tapes=labels, backup_mode="full", verify=True)
+    copy = shutil.copyfileobj
+    writes = []
+
+    def interrupted(source, dest, length=0):
+        if Path(source.name).name.startswith("FOSSILSAFE_"):
+            return copy(source, dest, length)
+        writes.append(dest.name)
+        if len(writes) == 2:
+            dest.write(b"partial")
+            raise OSError(errno.ENOSPC, "disk full")
+        return copy(source, dest, length)
+
+    if failure == "staging":
+        monkeypatch.setattr(shutil, "copy2", MagicMock(side_effect=OSError(errno.ENOSPC, "staging full")))
+    else:
+        monkeypatch.setattr(shutil, "copyfileobj", interrupted)
+    if failure == "catalog":
+        monkeypatch.setattr(engine, "_write_tape_catalog", MagicMock(side_effect=OSError(errno.ENOSPC, "catalog full")))
+    _init_engine_job_state(engine, jid)
+    if failure == "resume":
+        original = engine._save_checkpoint
+
+        def stop_after_release(*args):
+            original(*args)
+            raise RuntimeError("Simulated interruption after volume release")
+
+        monkeypatch.setattr(engine, "_save_checkpoint", stop_after_release)
+        engine._execute_backup(jid, db.get_job(jid))
+        assert loaded == labels[:1] and len(db.get_files_by_job(jid)) == 1
+        checkpoint = db.get_job_checkpoint(jid)
+        assert checkpoint["current_tape"] == labels[1]
+        engine = BackupEngine(db, Volumes(tmp / "idle"))
+        _init_engine_job_state(engine, jid)
+        engine._execute_backup(jid, db.get_job(jid), resume_state=checkpoint)
+    else:
+        engine._execute_backup(jid, db.get_job(jid))
+    rows = db.get_files_by_job(jid)
+    assert all((src / name).read_bytes() == name.encode() * 128 for name in ("a", "b"))
+    if failure != "staging":
+        assert not Path(writes[1]).exists()
+    if failure in ("space", "resume"):
+        assert loaded == labels and db.get_job(jid)["status"] == "completed"
+        assert len(rows) == 2 and {r["tape_barcode"] for r in rows} == set(labels)
+        catalogs = [json.loads((tmp / label / "FOSSILSAFE_CATALOG.json").read_text()) for label in labels]
+        assert catalogs[0]["run_id"] == catalogs[1]["run_id"]
+        for row in rows:
+            path = tmp / row["tape_barcode"] / row["file_path_on_tape"]
+            assert path.read_bytes() == (src / row["file_name"]).read_bytes()
+    else:
+        assert loaded == labels[:1] and not rows
+        assert db.get_job(jid)["status"] == "failed"
+
+
+def test_portable_history_and_integrity(isolated_env):
+    import csv
+    import gzip
+    import hashlib
+    from urllib.parse import unquote
+    from backend.services.verification_service import VerificationService
+    from backend.portable_recovery import validate_existing
+    db, tmp = isolated_env["db"], isolated_env["tmp"]
+    src = tmp / "source"
+    src.mkdir()
+    tape = tmp / "volume"
+    controller = FakeTapeController(tape)
+    db.add_tape("TEST01L6", 1)
+    engine = BackupEngine(db, controller)
+    names = ["=x,one%", "FOSSILSAFE_README.txt", "ß file.txt"]
+    for i, codec in enumerate(["none", "gzip"]):
+        for name in names:
+            (src / name).write_bytes((name + str(i)).encode())
+        jid = db.create_job("copies", source_path=str(src), tapes=["TEST01L6"],
+                            backup_mode="full", compression=codec, verify=True)
+        engine.start_backup_job(jid)
+        assert db.get_job(jid)["status"] == "completed"
+    with (tape / "FOSSILSAFE_MANIFEST.csv").open(newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 6 and len({r["run_id"] for r in rows}) == 2
+    for row in rows:
+        assert not row["original_path"].startswith("=")
+        raw = (tape / unquote(row["stored_path"])).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == row["stored_sha256"]
+        decoded = gzip.decompress(raw) if row["compression"] == "gzip" else raw
+        assert hashlib.sha256(decoded).hexdigest() == row["original_sha256"]
+        assert decoded == (unquote(row["original_path"]) + str(int(row["compression"] == "gzip"))).encode()
+    verify = VerificationService(db, controller)
+    baseline = verify._verify_single_tape(jid, "TEST01L6")
+    assert baseline["files_verified"] == 6 and not baseline["files_unverified"]
+    target = tape / unquote(rows[0]["stored_path"])
+    target.write_bytes(b"bad")
+    assert verify._verify_single_tape(jid, "TEST01L6")["files_failed"] >= 1
+    (tape / "FOSSILSAFE_MANIFEST.csv").write_bytes(b"edited")
+    with pytest.raises(ValueError, match="integrity failure"):
+        validate_existing(tape, "TEST01L6")
+    assert verify._verify_single_tape(jid, "TEST01L6")["files_failed"] >= 1
+
+
+def test_portable_encrypted_hash_and_unowned_recovery_file(isolated_env):
+    import csv
+    import hashlib
+    from backend.portable_recovery import validate_existing
+    db, tmp = isolated_env["db"], isolated_env["tmp"]
+    src = tmp / "source"
+    src.mkdir()
+    original = b"portable encrypted payload"
+    (src / "data.bin").write_bytes(original)
+    tape = tmp / "volume"
+    engine = BackupEngine(db, FakeTapeController(tape))
+    db.add_tape("TEST02L6", 1)
+    guide = tape / "FOSSILSAFE_README.txt"
+    guide.write_text("unowned")
+    with pytest.raises(ValueError):
+        validate_existing(tape, "TEST02L6")
+    assert guide.read_text() == "unowned"
+    guide.unlink()
+    jid = db.create_job("encrypted", source_path=str(src), tapes=["TEST02L6"],
+                        backup_mode="full", encryption="software", compression="gzip", verify=True)
+    password = "temporary-fixture-password"
+    engine.start_backup_job(jid, encryption_password=password)
+    assert db.get_job(jid)["status"] == "completed"
+    with (tape / "FOSSILSAFE_MANIFEST.csv").open(newline="", encoding="utf-8") as f:
+        row, = csv.DictReader(f)
+    encoded = (tape / "data.bin").read_bytes()
+    assert row["encryption"] == "FSLTO02" and row["compression"] == "gzip"
+    assert row["stored_sha256"] == hashlib.sha256(encoded).hexdigest()
+    assert row["original_sha256"] == hashlib.sha256(original).hexdigest()
+    assert row["stored_sha256"] != row["original_sha256"]
+    assert password not in guide.read_text() + str(row)
+    assert (tape / "FOSSILSAFE_CHECKSUMS.sha256").read_text().split()[0] == row["stored_sha256"]

@@ -421,7 +421,8 @@ class TapeDuplicationEngine:
     def _emit_progress(self, job_id: int, message: str, percent: int):
         """Emit progress update via WebSocket"""
         if self.socketio:
-            self.socketio.emit('job_progress', {
+            from backend.utils.socketio_auth import emit_authorized_socketio_event
+            emit_authorized_socketio_event(self.socketio, 'job_progress', {
                 'job_id': job_id,
                 'message': message,
                 'percent': percent

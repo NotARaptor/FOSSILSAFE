@@ -29,6 +29,7 @@ def start_verification():
     if not ok:
         return error_response(err, status_code=400)
     service = get_verification_service()
+    encryption_password = data.get('encryption_password') or None
     
     job_id = db.create_job(
         name=f"Manual Verification: {len(tapes)} tapes",
@@ -37,7 +38,7 @@ def start_verification():
         verify=True
     )
     
-    service.start_verification_job(tapes, job_id)
+    service.start_verification_job(tapes, job_id, encryption_password=encryption_password)
     return success_response(data={'job_id': job_id, 'status': 'started'})
 
 @verification_bp.route('/reports', methods=['GET'])

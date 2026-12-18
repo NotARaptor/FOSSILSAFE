@@ -21,10 +21,93 @@ import { ToastProvider } from "@/contexts/ToastContext"
 
 const queryClient = new QueryClient()
 
-type AppState = 'loading' | 'error' | 'setup' | 'login' | 'authenticated'
+type AppState = 'loading' | 'error' | 'setup' | 'login' | '2fa' | 'authenticated'
+
+function Pending2FAChallenge({
+  username,
+  onVerify,
+  onLogout,
+}: {
+  username: string
+  onVerify: (code: string) => Promise<{ success: boolean; error?: string }>
+  onLogout: () => Promise<void> | void
+}) {
+  const [code, setCode] = useState('')
+  const [error, setError] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!code.trim()) {
+      setError('Enter the 6-digit verification code from your authenticator app')
+      return
+    }
+    setSubmitting(true)
+    setError('')
+    const res = await onVerify(code)
+    if (!res.success) {
+      setError(res.error || '2FA verification failed')
+    }
+    setSubmitting(false)
+  }
+
+  return (
+    <div className="min-h-screen bg-[#09090b] flex items-center justify-center p-8">
+      <div className="w-full max-w-md bg-[#121214] border border-[#27272a] rounded-lg p-8 shadow-2xl space-y-6">
+        <div className="text-center space-y-1">
+          <h1 className="text-lg font-bold text-white uppercase tracking-tight">Two-Factor Verification Required</h1>
+          <p className="text-xs text-[#a1a1aa]">
+            Complete MFA for <span className="font-mono text-white">{username}</span> to finish signing in.
+          </p>
+        </div>
+
+        {error && (
+          <div role="alert" className="p-3 rounded bg-destructive/15 border border-destructive/30 text-destructive-text text-xs font-medium">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="space-y-2">
+            <label htmlFor="pending-2fa-code" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">
+              Authenticator Code
+            </label>
+            <input
+              id="pending-2fa-code"
+              name="totp_code"
+              type="text"
+              inputMode="numeric"
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-3 text-sm font-mono text-white focus:border-primary/50 outline-none text-center tracking-[0.5em]"
+              placeholder="000000"
+              maxLength={6}
+              autoFocus
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={submitting}
+            className="w-full py-3 bg-primary hover:bg-green-400 text-black font-bold rounded text-sm uppercase tracking-widest disabled:opacity-50"
+          >
+            {submitting ? 'Verifying...' : 'Verify 2FA'}
+          </button>
+        </form>
+
+        <button
+          type="button"
+          onClick={() => void onLogout()}
+          className="w-full py-2.5 bg-[#18181b] border border-[#27272a] text-[#a1a1aa] hover:text-white font-bold rounded text-xs uppercase tracking-widest"
+        >
+          Sign Out
+        </button>
+      </div>
+    </div>
+  )
+}
 
 function AppContent() {
-  const { isAuthenticated, isLoading, login, checkAuth } = useAuth()
+  const { user, isAuthenticated, requires2FA, isLoading, login, logout, verify2FA, checkAuth } = useAuth()
   const [appState, setAppState] = useState<AppState>('loading')
   const [setupRequired, setSetupRequired] = useState<boolean | null>(null)
   const [bootError, setBootError] = useState<string | null>(null)
@@ -66,12 +149,14 @@ function AppContent() {
       setAppState('loading')
     } else if (setupRequired) {
       setAppState('setup')
+    } else if (requires2FA) {
+      setAppState('2fa')
     } else if (!isAuthenticated) {
       setAppState('login')
     } else {
       setAppState('authenticated')
     }
-  }, [setupRequired, isAuthenticated, isLoading, bootError])
+  }, [setupRequired, isAuthenticated, requires2FA, isLoading, bootError])
 
   const handleSetupComplete = (token: string, username: string, role: string) => {
     setSetupRequired(false)
@@ -116,6 +201,16 @@ function AppContent() {
 
   if (appState === 'setup') {
     return <SetupWizard onComplete={handleSetupComplete} />
+  }
+
+  if (appState === '2fa') {
+    return (
+      <Pending2FAChallenge
+        username={user?.username || 'operator'}
+        onVerify={verify2FA}
+        onLogout={logout}
+      />
+    )
   }
 
   if (appState === 'login') {

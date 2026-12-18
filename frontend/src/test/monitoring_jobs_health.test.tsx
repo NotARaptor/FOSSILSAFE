@@ -5,6 +5,7 @@ import JobsPage from '../pages/JobsPage'
 import DashboardPage from '../pages/DashboardPage'
 import EquipmentPage from '../pages/EquipmentPage'
 import TapesPage from '../pages/TapesPage'
+import SelfTestPage from '../pages/SelfTestPage'
 import DiagnosticsHistory from '../components/DiagnosticsHistory'
 import { ToastProvider } from '../contexts/ToastContext'
 import { api, Job, Tape } from '../lib/api'
@@ -134,10 +135,35 @@ describe('Monitoring trust across Jobs, Dashboard, Equipment, Tapes, and Diagnos
     expect(screen.queryByText('Loading Dashboard...')).not.toBeInTheDocument()
   })
 
-  it('EquipmentPage displays 30d predictive health instead of hardcoded 100% and removes Connect Device duplicate', async () => {
+  it('EquipmentPage displays 30d predictive health, renders unresolved drive release block banner, and clears via reconcile', async () => {
+    vi.spyOn(api, 'getLibraryReconciliation').mockResolvedValue({
+      success: true,
+      data: {
+        reconciliation: {
+          drive_release_blocks: {
+            '0': {
+              drive: 0,
+              barcode: 'HDA044L6',
+              last_confirmed_step: 'device_release',
+              error: 'LTFS open handle still active',
+              next_action: 'Verify drive is idle and reconcile inventory.',
+            },
+          },
+          needs_reconciliation: true,
+        },
+      },
+    })
+    const clearSpy = vi.spyOn(api, 'clearDriveReleaseBlock').mockResolvedValue({
+      success: true,
+      data: { results: [{ drive: 0, action: 'clear_drive_block', success: true }] },
+    })
+
     wrap(<EquipmentPage />)
     await waitFor(() => expect(screen.getByText(/30d Health: 0% critical · 57 crit \/ 0 warn/i)).toBeInTheDocument())
     expect(screen.queryByRole('button', { name: /Connect Device/i })).not.toBeInTheDocument()
+    expect(screen.getByTestId('drive-release-blocks-banner')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Reconcile & Clear Release Block/i }))
+    await waitFor(() => expect(clearSpy).toHaveBeenCalledWith(0, 'HDA044L6'))
   })
 
   it('TapesPage excludes placeholders, avoids auto-opening drawer, and honors ?barcode=CLN119CU cleanly without rendering worm_lock 0', async () => {
@@ -166,5 +192,26 @@ describe('Monitoring trust across Jobs, Dashboard, Equipment, Tapes, and Diagnos
     wrap(<DiagnosticsHistory />)
     await waitFor(() => expect(screen.getByText('Drive alerts elevated')).toBeInTheDocument())
     expect(screen.getByText('warning')).toBeInTheDocument()
+  })
+
+  it('SelfTestPage provides Refresh button and listens for job_update without dead job_status_change', async () => {
+    Object.keys(socketHandlers).forEach((k) => delete socketHandlers[k])
+    const reportsSpy = vi.spyOn(api, 'getDiagnosticsReports').mockResolvedValue({
+      success: true,
+      data: { reports: [] },
+    })
+    vi.spyOn(api, 'getDiagnosticsHealth').mockResolvedValue({
+      success: true,
+      data: { overall: 'pass', checks: [] },
+    })
+
+    wrap(<SelfTestPage />, ['/self-test'])
+    const refreshBtn = await screen.findByRole('button', { name: /Refresh/i })
+    expect(socketHandlers['job_status_change']).toBeUndefined()
+    expect(socketHandlers['job_update']?.length).toBeGreaterThan(0)
+
+    const initialCalls = reportsSpy.mock.calls.length
+    fireEvent.click(refreshBtn)
+    await waitFor(() => expect(reportsSpy.mock.calls.length).toBeGreaterThan(initialCalls))
   })
 })

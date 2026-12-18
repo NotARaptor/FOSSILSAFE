@@ -58,6 +58,14 @@ EXTERNAL_SYSTEM_PREREQUISITES: list[dict[str, Any]] = [
         "installed_via": "Debian/Ubuntu apt",
     },
     {
+        "name": "psmisc",
+        "role": "Device ownership checks with fuser before tape unload",
+        "license": "GPL-2.0-or-later",
+        "upstream_url": "https://psmisc.sourceforge.net/",
+        "redistributed": False,
+        "installed_via": "Debian/Ubuntu apt",
+    },
+    {
         "name": "sg3-utils",
         "role": "SCSI generic utilities for TapeAlert/drive telemetry",
         "license": "GPL-2.0-or-later AND BSD-3-Clause",

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useCallback, useRef } from "react"
 import { api, type DiagnosticReportRecord } from "@/lib/api"
 import {
     Activity,
@@ -52,20 +52,26 @@ export default function SelfTestPage() {
         reportId: null
     });
 
-    const fetchReports = async () => {
+    const baselineReportIdRef = useRef<number>(0);
+
+    const fetchReports = useCallback(async () => {
         try {
             const res = await api.getDiagnosticsReports(10);
             if (res.success && res.data) {
                 setReports(res.data.reports);
+                const topId = res.data.reports[0]?.id ?? 0;
+                if (running && topId > baselineReportIdRef.current) {
+                    setRunning(false);
+                }
             }
         } catch (err) {
             console.error("Failed to fetch diagnostic reports", err);
         } finally {
             setLoading(false);
         }
-    };
+    }, [running]);
 
-    const fetchHealth = async () => {
+    const fetchHealth = useCallback(async () => {
         try {
             const res = await api.getDiagnosticsHealth();
             if (res.success && res.data) {
@@ -74,12 +80,12 @@ export default function SelfTestPage() {
         } catch (err) {
             console.error("Failed to fetch health check", err);
         }
-    };
+    }, []);
 
     useEffect(() => {
-        fetchReports();
-        fetchHealth();
-    }, []);
+        void fetchReports();
+        void fetchHealth();
+    }, [fetchReports, fetchHealth]);
 
     useEffect(() => {
         if (!socket) return;
@@ -87,22 +93,30 @@ export default function SelfTestPage() {
             if (data?.type === 'diagnostics_run' || data?.job_type === 'diagnostics_run') {
                 if (data.status === 'completed' || data.status === 'error' || data.status === 'failed') {
                     setRunning(false);
-                    fetchReports();
-                    fetchHealth();
+                    void fetchReports();
+                    void fetchHealth();
                 }
             }
         };
-        socket.on('job_status_change', handleUpdate);
         socket.on('job_update', handleUpdate);
         socket.on('job_progress', handleUpdate);
         return () => {
-            socket.off('job_status_change', handleUpdate);
             socket.off('job_update', handleUpdate);
             socket.off('job_progress', handleUpdate);
         };
-    }, [socket]);
+    }, [socket, fetchReports, fetchHealth]);
+
+    useEffect(() => {
+        if (!running) return;
+        const timer = window.setInterval(() => {
+            void fetchReports();
+            void fetchHealth();
+        }, 4000);
+        return () => window.clearInterval(timer);
+    }, [running, fetchReports, fetchHealth]);
 
     const runSelfTest = async () => {
+        baselineReportIdRef.current = reports[0]?.id ?? 0;
         setRunning(true);
         try {
             const res = await api.runDiagnostics();
@@ -169,6 +183,17 @@ export default function SelfTestPage() {
                 </div>
 
                 <div className="flex items-center gap-3 relative z-10">
+                    <button
+                        type="button"
+                        onClick={() => {
+                            void fetchReports();
+                            void fetchHealth();
+                        }}
+                        className="px-4 py-2.5 rounded text-[10px] font-bold uppercase tracking-widest transition-all flex items-center gap-2 border border-[#27272a] bg-[#18181b] text-[#e4e4e7] hover:border-[#3f3f46] hover:text-white"
+                    >
+                        <RefreshCcw className="size-3.5" />
+                        Refresh
+                    </button>
                     <button
                         onClick={runSelfTest}
                         disabled={running}

@@ -47,6 +47,10 @@ dev_data/
 backend/data/
 *.db
 *.db-*
+*.sqlite
+*.sqlite3
+*.audit-head
+.audit-head-*
 .flask_secret
 credential_key.bin
 job_*.json
@@ -54,10 +58,25 @@ support_bundle_*.zip
 SupportBundle_*.zip
 **/backup-snapshots/
 **/diagnostics/reports/
+fossilsafe-*.tar.gz
+fossilsafe-*.tar.gz.sha256
+hardware_acceptance_report.md
+hardware_acceptance_report.json
+.acceptance.lock
+documentation_closure_report.md
+archive_move_implementation_plan.md
+hardware_remediation_closure_report.md
 
 # Local tools & secrets
 admin_tools/
+secrets/
 *.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.pass
+test.pass
 *.bin
 test_venv/
 
@@ -82,6 +101,7 @@ test_venv/
 **/pytest_cache/
 **/*.pyc
 **/*.pyo
+*.tsbuildinfo
 
 # Test databases and temp files
 **/test*.db
@@ -94,8 +114,9 @@ test_venv/
 
 # Environment
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+!.env.*.example
 
 # OS
 Thumbs.db

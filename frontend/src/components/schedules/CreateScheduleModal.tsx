@@ -91,7 +91,7 @@ export default function CreateScheduleModal({ isOpen, onClose, onSuccess }: Crea
             return
         }
         if (jobType === 'archive' && !confirmArchiveDelete) {
-            setError('Please confirm source file deletion after verification for Archive schedules.')
+            setError('Please confirm the Archive policy acknowledgment (automatic source deletion is disabled; source files are retained with warnings for manual cleanup).')
             return
         }
 

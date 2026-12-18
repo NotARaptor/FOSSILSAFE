@@ -239,6 +239,11 @@ class BackupScheduler:
             tapes = schedule.get('tapes', [])
             if isinstance(tapes, str):
                 tapes = json.loads(tapes)
+            from backend.utils.validation import validate_data_tape_eligibility
+            ok, reason = validate_data_tape_eligibility(tapes, self.db, schedule_type)
+            if not ok:
+                logger.error("Blocked schedule %s: %s", schedule_id, reason)
+                return
 
             if schedule_type == 'verification':
                 if not self.verification_service:

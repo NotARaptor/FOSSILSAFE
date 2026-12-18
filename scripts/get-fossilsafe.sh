@@ -127,8 +127,10 @@ fi
 
 info "Launching FossilSafe ${VERSION} installer..."
 cd "${EXTRACT_DIR}"
+install_status=0
 if [[ ! -t 0 && -r /dev/tty ]]; then
-  exec ./install.sh "$@" < /dev/tty
+  ./install.sh "$@" < /dev/tty || install_status=$?
 else
-  exec ./install.sh "$@"
+  ./install.sh "$@" || install_status=$?
 fi
+exit "${install_status}"

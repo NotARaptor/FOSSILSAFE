@@ -12,7 +12,7 @@ from backend.utils.responses import success_response, error_response
 from backend.utils.validation import validate_tape_identifier
 from backend.utils.datetime import now_utc_iso
 from backend.auth import require_role, require_admin
-from backend.tape_controller import is_cleaning_barcode
+from backend.utils.validation import is_cleaning_barcode, is_cleaning_media, validate_data_tape_eligibility
 from typing import Any, cast, Dict
 
 tapes_bp = Blueprint('tapes', __name__)
@@ -96,6 +96,9 @@ def get_tapes():
         # 2. Injecting missing empty drives
         # 3. Synthesizing 'location' strings (Drive 0, Slot 5, etc.)
         tapes = tape_service.apply_active_tape_job_state(inventory, active_jobs)
+        for tape in tapes:
+            if is_cleaning_media(tape):
+                tape['is_cleaning_tape'] = True
         return success_response(data={'tapes': tapes})
     except Exception as e:
 
@@ -267,6 +270,9 @@ def confirm_tape_inserted():
         if not barcode:
             return error_response('Tape barcode/name is required', status_code=400)
         
+        ok, reason = validate_data_tape_eligibility([barcode], getattr(current_app, "db", None), "data")
+        if not ok:
+            return error_response(reason, status_code=400)
         if not tape_controller.is_drive_only():
             return error_response('This endpoint is only for drive-only mode', status_code=400)
         
@@ -318,6 +324,9 @@ def load_tape(barcode):
     if not tape_controller:
         return error_response("Tape hardware unavailable", status_code=503)
 
+    ok, reason = validate_data_tape_eligibility([barcode], getattr(current_app, "db", None), "data")
+    if not ok:
+        return error_response(reason, status_code=400)
     lib_id = _get_library_id()
     try:
         drive = int(request.args.get('drive', 0) or 0)
@@ -664,7 +673,7 @@ def format_tape(barcode=None):
         locked = []
         for b in barcodes:
             tape = db.get_tape(b)
-            if tape and tape.get('is_cleaning_tape'):
+            if is_cleaning_media(tape):
                 cleaning_tapes.append(b)
             elif is_cleaning_barcode(b):
                 cleaning_tapes.append(b)
@@ -774,15 +783,16 @@ def wipe_tape(barcode=None):
         if not barcodes:
             return error_response("No barcodes provided", status_code=400)
             
-        if data.get('confirmation') != "BULK_WIPE" and (barcode and data.get('confirmation') != barcode):
-             return error_response("Type 'BULK_WIPE' (or the barcode for single tape) to confirm", status_code=400)
+        confirmation = data.get('confirmation')
+        if confirmation != "BULK_WIPE" and not (barcode and confirmation == barcode):
+            return error_response("Type 'BULK_WIPE' (or the barcode for single tape) to confirm", status_code=400)
 
         # Check WORM locks and cleaning tapes
         cleaning_tapes: list[Any] = []
         locked: list[Any] = []
         for b in barcodes:
             tape = db.get_tape(b)
-            if tape and tape.get('is_cleaning_tape'):
+            if is_cleaning_media(tape):
                 cleaning_tapes.append(b)
             elif is_cleaning_barcode(b):
                 cleaning_tapes.append(b)
@@ -919,6 +929,9 @@ def lock_tape(barcode):
         
     try:
         data = request.get_json() or {}
+        ok, reason = validate_data_tape_eligibility([barcode], getattr(current_app, "db", None), "data")
+        if not ok:
+            return error_response(reason, status_code=400)
         expires_at = data.get('expires_at') # ISO format timestamp
         
         if not expires_at:
@@ -1102,12 +1115,18 @@ def get_reconciliation_status():
             if t.get('location_type') == 'drive' and t.get('drive_full') and not t.get('barcode')
         ]
         
+        release_blocks = (
+            tape_controller.get_drive_release_blocks()
+            if hasattr(tape_controller, 'get_drive_release_blocks')
+            else {}
+        )
         result: dict = {
             'db_only': cast(Any, []),
             'library_only': cast(Any, []),
             'slot_mismatch': cast(Any, []),
             'matched': cast(Any, []),
             'unknown_drives': unknown_drives,
+            'drive_release_blocks': release_blocks,
         }
         
         all_barcodes = set(db_tapes.keys()) | set(library_tapes.keys())
@@ -1126,7 +1145,13 @@ def get_reconciliation_status():
                 else:
                     result['matched'].append(barcode)
         
-        result['needs_reconciliation'] = bool(result['db_only'] or result['library_only'] or result['slot_mismatch'] or result['unknown_drives'])
+        result['needs_reconciliation'] = bool(
+            result['db_only']
+            or result['library_only']
+            or result['slot_mismatch']
+            or result['unknown_drives']
+            or release_blocks
+        )
         return success_response(data={'reconciliation': result})
     except Exception as e:
         return error_response(str(e))
@@ -1134,16 +1159,22 @@ def get_reconciliation_status():
 @tapes_bp.route('/api/library/reconcile', methods=['POST'])
 @require_admin
 def perform_reconciliation():
-    """Perform reconciliation - update DB to match library"""
+    """Perform reconciliation - update DB to match library and clear verified drive release blocks"""
     db = getattr(current_app, 'db', None)
     if not db:
         return error_response("Database unavailable", status_code=503)
         
     try:
-        data = request.json
+        data = request.get_json(silent=True) or {}
         actions = data.get('actions', [])
+        if not isinstance(actions, list):
+            return error_response("actions must be a list", status_code=400)
+        tape_controller = cast(Any, _get_controller())
         results = []
+        failed_msg = None
         for action in actions:
+            if not isinstance(action, dict):
+                continue
             barcode = action.get('barcode')
             action_type = action.get('type')
             if action_type == 'add_to_db':
@@ -1155,7 +1186,31 @@ def perform_reconciliation():
             elif action_type == 'update_slot':
                 db.update_tape_slot(barcode, action.get('new_slot'))
                 results.append({'barcode': barcode, 'action': 'slot_updated', 'success': True})
+            elif action_type == 'clear_drive_block':
+                if not tape_controller:
+                    return error_response("Tape controller unavailable", status_code=503)
+                try:
+                    drive_idx = int(action.get('drive', 0))
+                except (TypeError, ValueError):
+                    return error_response("Invalid drive index", status_code=400)
+                exp_barcode = action.get('expected_barcode') or barcode
+                ok, msg = tape_controller.reconcile_and_clear_drive_block(
+                    drive=drive_idx,
+                    expected_barcode=exp_barcode,
+                )
+                results.append({
+                    'drive': drive_idx,
+                    'expected_barcode': exp_barcode,
+                    'action': 'clear_drive_block',
+                    'success': ok,
+                    'message': msg,
+                })
+                if not ok and not failed_msg:
+                    failed_msg = msg
         
+        if failed_msg:
+            return error_response(failed_msg, code="drive_reconcile_failed", status_code=409)
+
         current_app.log_info(f"Reconciliation performed: {len(results)} actions", 'tape')
         return success_response(data={'results': results})
     except Exception as e:
@@ -1174,6 +1229,9 @@ def check_tape_capacity():
         data = request.json
         required_bytes = data.get('required_bytes', 0)
         tape_barcodes = data.get('tapes', [])
+        ok, reason = validate_data_tape_eligibility(tape_barcodes, getattr(current_app, "db", None), "data")
+        if not ok:
+            return error_response(reason, status_code=400)
         result: dict = {'sufficient': False, 'total_available': 0, 'tapes': cast(Any, [])}
         
         for barcode in tape_barcodes:
@@ -1254,6 +1312,11 @@ def start_reclaim_job():
         if not source_barcodes or not dest_barcode:
             return error_response("Source barcodes and destination barcode are required", status_code=400)
             
+        if not isinstance(source_barcodes, list):
+            return error_response("Source barcodes must be a list", status_code=400)
+        ok, reason = validate_data_tape_eligibility(source_barcodes + [dest_barcode], getattr(current_app, "db", None), "reclaim")
+        if not ok:
+            return error_response(reason, status_code=400)
         job_id = reclaim_service.start_reclaim_job(source_barcodes, dest_barcode)
         
         return success_response(data={'job_id': job_id}, message="Reclaim job started")
@@ -1300,6 +1363,9 @@ def identify_calibration_drive():
         if mtx_index is None or not barcode:
             return error_response("MTX index and barcode are required")
             
+        ok, reason = validate_data_tape_eligibility([barcode], getattr(current_app, "db", None), "calibration")
+        if not ok:
+            return error_response(reason, status_code=400)
         logical_path = controller.identify_drive_mapping(int(mtx_index), barcode)
         
         if logical_path:

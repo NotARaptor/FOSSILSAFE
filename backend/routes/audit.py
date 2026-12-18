@@ -1,6 +1,6 @@
 """
 Audit log routes for compliance and tamper verification.
-Provides access to immutable audit trail with verification.
+Provides access to signed audit trail with verification.
 """
 from flask import Blueprint, request, g, current_app
 from backend.utils.responses import success_response, error_response
@@ -43,7 +43,7 @@ def get_audit_log():
 def verify_audit_chain():
     """
     Verify the integrity of the audit log hash chain.
-    Detects if any entries have been tampered with.
+    Checks recorded entries and the local checkpoint.
     """
     db = current_app.config.get('db')
     if not db:
@@ -60,7 +60,7 @@ def verify_audit_chain():
             if webhook_service:
                 webhook_service.trigger_event("COMPLIANCE_ALARM", {
                     "reason": "AUDIT_LOG_TAMPERING",
-                    "details": result.get('error_message', 'Chain verification failed'),
+                    "details": result.get('error', 'Chain verification failed'),
                     "first_invalid_id": result.get('first_invalid_id')
                 })
         

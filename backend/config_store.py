@@ -1,6 +1,10 @@
 import json
 import os
+import tempfile
+import threading
 from typing import Dict
+
+_config_lock = threading.RLock()
 
 # Default paths - can be overridden by environment variables
 def get_default_config_path() -> str:
@@ -156,36 +160,56 @@ def load_state(path: str = None) -> Dict:
     return {}
 
 
-def save_config(config: Dict, path: str = None) -> None:
-    config_path = path or get_default_config_path()
-    directory = os.path.dirname(os.path.abspath(config_path))
+def _write_json_atomic(target_path: str, payload: Dict) -> None:
+    directory = os.path.dirname(os.path.abspath(target_path))
     if directory and not os.path.exists(directory):
         os.makedirs(directory, exist_ok=True)
-    with open(config_path, 'w') as handle:
-        json.dump(config, handle, indent=2, sort_keys=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.tmp_cfg_', dir=directory or '.')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.path.exists(target_path):
+            try:
+                os.chmod(tmp_path, os.stat(target_path).st_mode & 0o777)
+            except OSError:
+                pass
+        os.replace(tmp_path, target_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def save_config(config: Dict, path: str = None) -> None:
+    config_path = path or get_default_config_path()
+    with _config_lock:
+        _write_json_atomic(config_path, config)
 
 
 def save_state(state: Dict, path: str = None) -> None:
     state_path = path or get_default_state_path()
-    directory = os.path.dirname(os.path.abspath(state_path))
-    if directory and not os.path.exists(directory):
-        os.makedirs(directory, exist_ok=True)
-    with open(state_path, 'w') as handle:
-        json.dump(state, handle, indent=2, sort_keys=True)
+    with _config_lock:
+        _write_json_atomic(state_path, state)
 
 
 def update_config(updates: Dict, path: str = None) -> Dict:
-    config = load_config(path)
-    config.update(updates)
-    save_config(config, path)
-    return config
+    with _config_lock:
+        config = load_config(path)
+        _recursive_merge(config, updates)
+        save_config(config, path)
+        return config
 
 
 def update_state(updates: Dict, path: str = None) -> Dict:
-    state = load_state(path)
-    state.update(updates)
-    save_state(state, path)
-    return state
+    with _config_lock:
+        state = load_state(path)
+        _recursive_merge(state, updates)
+        save_state(state, path)
+        return state
 
 
 def ensure_state_file(path: str = None) -> None:

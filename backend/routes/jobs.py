@@ -1,6 +1,7 @@
 from flask import Blueprint, current_app, request, jsonify
 from backend.utils.responses import success_response, error_response
 from backend.auth import require_role
+from backend.utils.validation import validate_data_tape_eligibility
 
 jobs_bp = Blueprint('jobs', __name__)
 
@@ -63,6 +64,9 @@ def create_job():
         
     try:
         data = request.get_json() or {}
+        ok, reason = validate_data_tape_eligibility(data.get("tapes", []), getattr(current_app, "db", None), "job")
+        if not ok:
+            return error_response(reason, status_code=400)
         success, result = job_service.create_job(data)
         if not success:
             return error_response(result, status_code=400)
@@ -97,6 +101,9 @@ def run_preflight():
         
     try:
         data = request.get_json() or {}
+        ok, reason = validate_data_tape_eligibility(data.get("tapes", []), getattr(current_app, "db", None), "job")
+        if not ok:
+            return error_response(reason, status_code=400)
         results = job_service.run_preflight(data)
         return success_response(data={'result': results})
     except Exception as e:
@@ -111,6 +118,9 @@ def dry_run():
         
     try:
         data = request.get_json() or {}
+        ok, reason = validate_data_tape_eligibility(data.get("tapes", []), getattr(current_app, "db", None), "job")
+        if not ok:
+            return error_response(reason, status_code=400)
         success, result = job_service.dry_run(data)
         if not success:
             return error_response(result.get("message"), code=result.get("code"), detail=result.get("detail"), status_code=400)

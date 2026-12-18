@@ -1,7 +1,7 @@
 from flask import Blueprint, request, jsonify, current_app
 from backend.utils.responses import success_response, error_response
 from backend.auth import get_auth_manager, require_admin, require_role
-from backend.utils.validation import validate_key_format
+from backend.utils.validation import validate_key_format, is_cleaning_media, cleaning_cartridge
 import hmac
 import time
 import threading
@@ -128,7 +128,8 @@ def get_setup_tape_status():
             return success_response(data={'has_library': False, 'tapes': [], 'count': 0})
         
         inventory = ctrl.inventory()
-        tapes = [t for t in inventory if t.get('barcode') and not t.get('is_cleaning_tape')]
+        tapes = [t for t in inventory if t.get('barcode') and not is_cleaning_media(t)
+                 and not cleaning_cartridge(t['barcode'], getattr(current_app, 'db', None))]
         
         # Check if any tapes are already initialized (rough check)
         db = getattr(current_app, 'db', None)
@@ -164,7 +165,8 @@ def start_tape_init():
             return error_response("No tape library detected")
         
         inventory = ctrl.inventory()
-        tapes = [t for t in inventory if t.get('barcode') and not t.get('is_cleaning_tape')]
+        tapes = [t for t in inventory if t.get('barcode') and not is_cleaning_media(t)
+                 and not cleaning_cartridge(t['barcode'], getattr(current_app, 'db', None))]
         
         if not tapes:
             return error_response("No tapes found in library")

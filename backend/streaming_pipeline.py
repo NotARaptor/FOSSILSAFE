@@ -538,7 +538,11 @@ class StreamingBackupPipeline:
         """Copy staged file to tape and catalog it"""
         # Destination path on tape
         relative_path = file_info['relative_path']
-        dest_path = os.path.join(mount_point, relative_path.lstrip('/'))
+        # Never let a streaming source replace signed LTFS recovery metadata.
+        normalized = os.path.normpath(relative_path.lstrip('/'))
+        if normalized.split('/')[0] in ('..', '.') or normalized.upper().startswith('FOSSILSAFE_'):
+            raise ValueError("Unsafe or reserved path for streaming backup")
+        dest_path = os.path.join(mount_point, normalized)
         
         # Create directories
         os.makedirs(os.path.dirname(dest_path), exist_ok=True)

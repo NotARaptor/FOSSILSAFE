@@ -5,15 +5,19 @@ export interface AuthUser {
     username: string
     role: string
     has_2fa: boolean
+    two_factor_verified?: boolean
+    require_2fa?: boolean
 }
 
 export interface AuthContextType {
     user: AuthUser | null
     token: string | null
     isAuthenticated: boolean
+    requires2FA: boolean
     isLoading: boolean
     login: (token: string, user: AuthUser) => void
-    logout: () => void
+    logout: () => Promise<void> | void
+    verify2FA: (code: string) => Promise<{ success: boolean; error?: string }>
     checkAuth: () => Promise<boolean>
 }
 

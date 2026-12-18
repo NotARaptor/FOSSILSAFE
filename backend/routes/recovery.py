@@ -1,16 +1,35 @@
 """
 Recovery API endpoints for catalog rebuild.
 """
-from flask import Blueprint, request, current_app
+from flask import Blueprint, request, current_app, g
 from backend.utils.responses import success_response, error_response
 from backend.utils.validation import is_cleaning_barcode, validate_data_tape_eligibility
 from backend.auth import require_role
 from backend.catalog_rebuild import CatalogRebuildEngine
+import hashlib
 import logging
+import threading
 
 logger = logging.getLogger(__name__)
 
 recovery_bp = Blueprint('recovery', __name__)
+_recovery_lock = threading.Lock()
+
+
+def _current_session_binding():
+    sess = getattr(g, 'session', None)
+    if not sess:
+        return None
+    raw = f"{getattr(sess, 'user_id', '')}:{getattr(sess, 'token', '')}"
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def _normalize_trusted_keys(raw) -> list:
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    if isinstance(raw, list):
+        return [str(k).strip() for k in raw if isinstance(k, str) and k.strip()]
+    return []
 
 
 @recovery_bp.route('/api/recovery/scan-tape', methods=['POST'])
@@ -42,27 +61,39 @@ def scan_tape():
         if not reserved:
             return error_response(busy_reason or "Drive 0 is busy", status_code=409)
         
-        rebuild_engine = CatalogRebuildEngine(db, tape_controller)
-        current_app.rebuild_engine = rebuild_engine
-        if hasattr(rebuild_engine, 'scan_tape_for_catalogs'):
-            catalogs = rebuild_engine.scan_tape_for_catalogs(tape_barcode)
-            if catalogs:
-                rebuild_engine.discovered_catalogs.extend(catalogs)
-            catalog = catalogs[-1] if catalogs else None
-        else:
-            catalog = rebuild_engine.scan_tape_for_catalog(tape_barcode)
-            catalogs = [catalog] if catalog else []
+        with _recovery_lock:
+            rebuild_engine = CatalogRebuildEngine(
+                db,
+                tape_controller,
+                trusted_public_keys=_normalize_trusted_keys(data.get('trusted_public_keys')),
+            )
+            current_app.rebuild_engine = rebuild_engine
+            current_app.rebuild_engine_session = _current_session_binding()
+            if hasattr(rebuild_engine, 'scan_tape_for_catalogs'):
+                catalogs = rebuild_engine.scan_tape_for_catalogs(tape_barcode)
+                if catalogs:
+                    rebuild_engine.discovered_catalogs.extend(catalogs)
+                if hasattr(rebuild_engine, '_refresh_discovery_token'):
+                    rebuild_engine._refresh_discovery_token()
+                catalog = catalogs[-1] if catalogs else None
+            else:
+                catalog = rebuild_engine.scan_tape_for_catalog(tape_barcode)
+                catalogs = [catalog] if catalog else []
+                if hasattr(rebuild_engine, '_refresh_discovery_token'):
+                    rebuild_engine._refresh_discovery_token()
 
         if not catalog:
             return error_response(f"No catalog found on tape {tape_barcode}", status_code=404)
 
         trust_result = rebuild_engine.trust_results.get(tape_barcode, {})
+        token_val = getattr(rebuild_engine, 'discovery_token', None)
 
         return success_response(data={
             'catalog': catalog,
             'catalogs': catalogs,
             'trust_level': trust_result.get('trust_level'),
-            'verification_message': trust_result.get('message')
+            'verification_message': trust_result.get('message'),
+            **({'discovery_token': token_val} if isinstance(token_val, str) and token_val else {}),
         })
         
     except Exception as e:
@@ -115,9 +146,19 @@ def start_rebuild():
         if not eligible:
             return error_response(err_msg, code="invalid_tape", status_code=400)
         
-        rebuild_engine = CatalogRebuildEngine(db, tape_controller)
-        current_app.rebuild_engine = rebuild_engine
-        summary = rebuild_engine.rebuild_from_tapes(tape_barcodes)
+        with _recovery_lock:
+            rebuild_engine = CatalogRebuildEngine(
+                db,
+                tape_controller,
+                trusted_public_keys=_normalize_trusted_keys(data.get('trusted_public_keys')),
+            )
+            current_app.rebuild_engine = rebuild_engine
+            current_app.rebuild_engine_session = _current_session_binding()
+            summary = rebuild_engine.rebuild_from_tapes(tape_barcodes)
+            if isinstance(summary, dict) and 'discovery_token' not in summary:
+                token_val = getattr(rebuild_engine, 'discovery_token', None)
+                if isinstance(token_val, str) and token_val:
+                    summary = {**summary, 'discovery_token': token_val}
         
         return success_response(data=summary, message="Catalog rebuild complete")
         
@@ -140,14 +181,49 @@ def import_catalog():
         if not db or not tape_controller:
             return error_response("Services unavailable", status_code=503)
 
-        # Assuming rebuild_engine is stored in app context
-        rebuild_engine = getattr(current_app, 'rebuild_engine', None)
-        if not rebuild_engine or not rebuild_engine.discovered_catalogs:
-            return error_response("No catalogs to import. Run rebuild first.", status_code=400)
-        
-        files_imported = rebuild_engine.import_to_database()
-        
-        return success_response(data={'files_imported': files_imported}, message=f"Imported {files_imported} files")
+        data = request.get_json(silent=True) or {}
+        discovery_token = data.get('discovery_token')
+        if not isinstance(discovery_token, str) or not discovery_token.strip():
+            return error_response(
+                "discovery_token is required; scan or rebuild catalogs before importing",
+                code="missing_discovery_token",
+                status_code=400,
+            )
+        discovery_token = discovery_token.strip()
+
+        with _recovery_lock:
+            rebuild_engine = getattr(current_app, 'rebuild_engine', None)
+            if not rebuild_engine or not rebuild_engine.discovered_catalogs:
+                return error_response("No catalogs to import. Run rebuild first.", status_code=400)
+
+            staged_session = getattr(current_app, 'rebuild_engine_session', None)
+            current_session = _current_session_binding()
+            if staged_session is not None and current_session != staged_session:
+                return error_response(
+                    "Staged catalog discovery belongs to another session; re-scan before importing",
+                    code="stale_or_cross_session_discovery",
+                    status_code=409,
+                )
+
+            try:
+                files_imported = rebuild_engine.import_to_database(discovery_token=discovery_token)
+            except ValueError as ve:
+                return error_response(str(ve), code="stale_discovery_token", status_code=409)
+
+            raw_stats = getattr(rebuild_engine, 'last_import_stats', None)
+            stats = dict(raw_stats) if isinstance(raw_stats, dict) else {}
+
+        if files_imported == 0 and (stats.get('rejected', 0) > 0 or stats.get('incomplete', 0) > 0):
+            return error_response(
+                "No catalogs could be imported because discovered runs were rejected or incomplete",
+                code="catalog_import_rejected",
+                status_code=409,
+            )
+
+        return success_response(
+            data={'files_imported': files_imported, **stats},
+            message=f"Imported {files_imported} files",
+        )
         
     except Exception as e:
         logger.exception("Catalog import failed")

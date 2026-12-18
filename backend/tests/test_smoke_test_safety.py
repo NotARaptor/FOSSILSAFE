@@ -53,7 +53,7 @@ def test_smoke_test_offline_changer_never_triggers_recovery_or_media_ops(tmp_pat
     try:
         stub_bin = tmp_path / "bin"
         stub_bin.mkdir()
-        for tool in ("mkltfs", "ltfs", "mtx", "fusermount3"):
+        for tool in ("mkltfs", "ltfs", "mtx", "fusermount3", "sg_turs", "fuser"):
             _write_exec(stub_bin / tool, "#!/usr/bin/env bash\nexit 0\n")
 
         cfg_path = tmp_path / "config.json"

@@ -32,6 +32,7 @@ interface DiscoveredCatalogReview {
     tapeLabel: string
     trustLevel?: string
     verificationMessage?: string
+    discoveryToken?: string
     catalogs: CatalogEntry[]
     librarySummary?: {
         tapes_scanned: number
@@ -125,9 +126,14 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
                     total_bytes: res.data.total_bytes ?? 0,
                     trust_summary: res.data.trust_summary,
                 }
+                const token = res.data.discovery_token ?? (res.data.summary as { discovery_token?: string } | undefined)?.discovery_token
+                if (!token) {
+                    throw new Error('Library rebuild did not return a discovery token')
+                }
                 setScanResult({
                     mode: 'all',
                     tapeLabel: `Library Scan (${summary.tapes_scanned} Tapes)`,
+                    discoveryToken: token,
                     catalogs: [],
                     librarySummary: summary,
                 })
@@ -140,11 +146,16 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
                 const catalogs = res.data.catalogs && res.data.catalogs.length > 0
                     ? res.data.catalogs
                     : (res.data.catalog ? [res.data.catalog] : [])
+                const token = res.data.discovery_token
+                if (!token) {
+                    throw new Error('Tape scan did not return a discovery token')
+                }
                 setScanResult({
                     mode: 'single',
                     tapeLabel: selectedTape,
                     trustLevel: res.data.trust_level,
                     verificationMessage: res.data.verification_message,
+                    discoveryToken: token,
                     catalogs,
                 })
                 setStep('review')
@@ -171,7 +182,10 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
         }
 
         try {
-            const res = await api.importScannedCatalog()
+            if (!scanResult?.discoveryToken) {
+                throw new Error('Missing or stale discovery token; scan again before importing')
+            }
+            const res = await api.importScannedCatalog(scanResult.discoveryToken)
             if (!res.success || !res.data) {
                 throw new Error(res.error || 'Failed to import scanned catalogs')
             }
@@ -189,6 +203,7 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
 
     const canImport = Boolean(
         scanResult &&
+        (isDemoMode || Boolean(scanResult.discoveryToken)) &&
         ((scanResult.mode === 'single' && scanResult.catalogs.length > 0) ||
             (scanResult.mode === 'all' && (scanResult.librarySummary?.catalogs_found ?? 0) > 0))
     )

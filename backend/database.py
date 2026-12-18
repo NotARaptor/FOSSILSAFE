@@ -4,9 +4,12 @@ Database Module - SQLite database for tracking jobs, tapes, and archived files
 """
 
 import sqlite3
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import logging
@@ -46,116 +49,210 @@ class ConnectionPool:
         self.pool_size = pool_size
         self.timeout = timeout
         self._pool = queue.Queue(maxsize=pool_size)
-        self._all_connections = []
-        self._checked_out: Dict[int, tuple] = {}
+        self._all_connections: List[sqlite3.Connection] = []
+        self._retired_connections: List[sqlite3.Connection] = []
+        self._checked_out: Dict[int, Tuple[sqlite3.Connection, int, threading.Thread, int]] = {}
         self._lock = threading.RLock()
         self._local = threading.local()
         self._closed = False
+        self._generation = 0
         
         logger.info(f"Initialized connection pool: size={pool_size}, timeout={timeout}s")
     
     def _create_connection(self) -> sqlite3.Connection:
-        """Create a new database connection with optimal settings."""
+        """Create a new database connection with optimal settings (caller must hold self._lock or register cleanly)."""
         conn = sqlite3.connect(
             self.db_path,
             check_same_thread=False,
             timeout=30.0
         )
         conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA journal_mode=WAL')
-        conn.execute('PRAGMA synchronous=NORMAL')
-        conn.execute('PRAGMA busy_timeout=30000')
+        try:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('PRAGMA synchronous=NORMAL')
+            conn.execute('PRAGMA busy_timeout=30000')
+        except Exception:
+            conn.close()
+            raise
 
         with self._lock:
             self._all_connections.append(conn)
 
         return conn
-    
+
+    @staticmethod
+    def _close_quietly(conn: Optional[sqlite3.Connection]) -> None:
+        if conn is None:
+            return
+        try:
+            if getattr(conn, 'in_transaction', False):
+                conn.rollback()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _get_local_conn(self) -> Tuple[Optional[sqlite3.Connection], int]:
+        entry = getattr(self._local, 'conn_entry', None)
+        if isinstance(entry, tuple) and len(entry) == 2:
+            return entry
+        legacy = getattr(self._local, 'conn', None)
+        if legacy is not None:
+            return legacy, self._generation
+        return None, -1
+
+    def _set_local_conn(self, conn: Optional[sqlite3.Connection], generation: int) -> None:
+        if conn is None:
+            self._local.conn_entry = None
+            self._local.conn = None
+        else:
+            self._local.conn_entry = (conn, generation)
+            self._local.conn = conn
+
+    def _discard_connection_locked(self, conn: sqlite3.Connection) -> None:
+        self._checked_out.pop(id(conn), None)
+        if conn in self._all_connections:
+            self._all_connections.remove(conn)
+        local_conn, _ = self._get_local_conn()
+        if local_conn is conn:
+            self._set_local_conn(None, -1)
+
+    def _reclaim_dead_threads(self) -> bool:
+        reclaimed = []
+        reclaimed_any = False
+        with self._lock:
+            for cid, (c_obj, _tid, owner_thread, c_gen) in list(self._checked_out.items()):
+                if owner_thread is not None and not owner_thread.is_alive():
+                    reclaimed.append((c_obj, c_gen))
+                    del self._checked_out[cid]
+        for c_obj, c_gen in reclaimed:
+            with self._lock:
+                stale = self._closed or c_gen != self._generation
+            if stale:
+                with self._lock:
+                    if c_obj in self._all_connections:
+                        self._all_connections.remove(c_obj)
+                    if c_obj in self._retired_connections:
+                        self._retired_connections.remove(c_obj)
+                self._close_quietly(c_obj)
+                reclaimed_any = True
+                continue
+            try:
+                if c_obj.in_transaction:
+                    c_obj.rollback()
+                c_obj.execute('SELECT 1')
+                self._pool.put(c_obj, block=False)
+                reclaimed_any = True
+            except Exception:
+                with self._lock:
+                    if c_obj in self._all_connections:
+                        self._all_connections.remove(c_obj)
+                self._close_quietly(c_obj)
+                reclaimed_any = True
+        return reclaimed_any
+
     def get_connection(self) -> sqlite3.Connection:
         """
         Get a connection for the current thread.
         Uses thread-local storage to cache one connection per thread/request.
         MUST call return_connection() to clear this cache and return to pool.
         """
-        if self._closed:
-            raise RuntimeError("Connection pool is closed")
-
-        # Reuse existing connection if this thread already has one
-        if hasattr(self._local, 'conn') and self._local.conn is not None:
-            try:
-                self._local.conn.execute('SELECT 1')
-                return self._local.conn
-            except sqlite3.Error:
-                # Dead — remove from pool tracking and clear local
-                conn = self._local.conn
-                with self._lock:
-                    if conn in self._all_connections:
-                        self._all_connections.remove(conn)
-                self._local.conn = None
-
-        # Check out from pool queue
-        conn = None
-        try:
-            conn = self._pool.get(block=False)
-            try:
-                conn.execute('SELECT 1')
-            except sqlite3.Error:
-                # Dead
-                with self._lock:
-                    if conn in self._all_connections:
-                        self._all_connections.remove(conn)
-                conn = None
-        except queue.Empty:
-            pass
-
-        # Create new if needed and possible (atomic under RLock so pool_size and WAL init cannot race)
-        if conn is None:
-            with self._lock:
-                if len(self._all_connections) < self.pool_size:
-                    conn = self._create_connection()
-
-        # Reclaim connections leaked by dead background threads before blocking
-        if conn is None:
-            reclaimed = []
-            with self._lock:
-                for cid, (c_obj, owner_thread) in list(self._checked_out.items()):
-                    if owner_thread is not None and not owner_thread.is_alive():
-                        reclaimed.append(c_obj)
-                        del self._checked_out[cid]
-            for c_obj in reclaimed:
-                try:
-                    c_obj.rollback()
-                    self._pool.put(c_obj, block=False)
-                except Exception:
-                    try:
-                        c_obj.close()
-                    except Exception:
-                        pass
-                    with self._lock:
-                        if c_obj in self._all_connections:
-                            self._all_connections.remove(c_obj)
-
-        # Wait if still no connection
-        if conn is None:
-            try:
-                conn = self._pool.get(timeout=self.timeout)
-                try:
-                    conn.execute('SELECT 1')
-                except sqlite3.Error:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    with self._lock:
-                        if conn in self._all_connections:
-                            self._all_connections.remove(conn)
-                    conn = self._create_connection()
-            except queue.Empty:
-                raise TimeoutError(f"Could not get database connection within {self.timeout}s")
-
         with self._lock:
-            self._checked_out[id(conn)] = (conn, threading.current_thread())
-        self._local.conn = conn
+            if self._closed:
+                raise RuntimeError("Connection pool is closed")
+            gen = self._generation
+            local_conn, local_gen = self._get_local_conn()
+            if local_conn is not None and local_gen == gen and id(local_conn) in self._checked_out:
+                try:
+                    local_conn.execute('SELECT 1')
+                    return local_conn
+                except sqlite3.Error:
+                    self._discard_connection_locked(local_conn)
+                    self._close_quietly(local_conn)
+            elif local_conn is not None:
+                # Stale thread-local from closed/reset generation
+                self._set_local_conn(None, -1)
+
+        deadline = time.monotonic() + float(self.timeout)
+        conn: Optional[sqlite3.Connection] = None
+
+        while conn is None:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("Connection pool is closed")
+                gen = self._generation
+
+            # 1. Try non-blocking checkout from idle pool
+            try:
+                candidate = self._pool.get(block=False)
+            except queue.Empty:
+                candidate = None
+
+            if candidate is not None:
+                try:
+                    candidate.execute('SELECT 1')
+                    conn = candidate
+                except sqlite3.Error:
+                    with self._lock:
+                        self._discard_connection_locked(candidate)
+                    self._close_quietly(candidate)
+                    continue
+            else:
+                # 2. Create new connection under _lock if capacity remains
+                with self._lock:
+                    if self._closed:
+                        raise RuntimeError("Connection pool is closed")
+                    if len(self._all_connections) < self.pool_size:
+                        conn = self._create_connection()
+                        gen = self._generation
+
+                if conn is None:
+                    # 3. Reclaim any connections orphaned by terminated threads
+                    if self._reclaim_dead_threads():
+                        continue
+
+                    # 4. Block on pool queue for remaining timeout budget
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"Could not get database connection within {self.timeout}s")
+
+                    try:
+                        candidate = self._pool.get(timeout=min(remaining, 0.25))
+                    except queue.Empty:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"Could not get database connection within {self.timeout}s")
+                        continue
+
+                    try:
+                        candidate.execute('SELECT 1')
+                        conn = candidate
+                    except sqlite3.Error:
+                        with self._lock:
+                            self._discard_connection_locked(candidate)
+                        self._close_quietly(candidate)
+                        continue
+
+            cur_thread = threading.current_thread()
+            cur_tid = threading.get_ident()
+            with self._lock:
+                if self._closed:
+                    if conn in self._all_connections:
+                        self._all_connections.remove(conn)
+                    self._close_quietly(conn)
+                    raise RuntimeError("Connection pool was closed during checkout")
+                if gen != self._generation:
+                    if conn in self._all_connections:
+                        self._all_connections.remove(conn)
+                    if conn in self._retired_connections:
+                        self._retired_connections.remove(conn)
+                    self._close_quietly(conn)
+                    conn = None
+                    continue
+                self._checked_out[id(conn)] = (conn, cur_tid, cur_thread, gen)
+
+        self._set_local_conn(conn, gen)
         return conn
     
     def _migrate_logs_schema(self, conn):
@@ -177,79 +274,111 @@ class ConnectionPool:
         except Exception as e:
             logger.error(f"Failed to migrate logs schema: {e}")
 
-    def return_connection(self, conn: sqlite3.Connection):
-        """Return a connection to the pool."""
-        if self._closed or conn is None:
+    def return_connection(self, conn: Optional[sqlite3.Connection]):
+        """Return a connection to the pool with ownership, duplicate, and transaction guards."""
+        if conn is None:
             return
+
+        cur_tid = threading.get_ident()
         with self._lock:
-            self._checked_out.pop(id(conn), None)
-        # Clear any stale thread-local reference
-        if hasattr(self._local, 'conn') and self._local.conn is conn:
-            self._local.conn = None
+            entry = self._checked_out.get(id(conn))
+            if entry is None:
+                # Ignore duplicate returns or connections not belonging to active checkouts
+                return
+            _c_obj, owner_tid, _owner_thread, c_gen = entry
+            if owner_tid != cur_tid:
+                raise RuntimeError("Connection returned by a thread that did not check it out")
+            del self._checked_out[id(conn)]
+            local_conn, _ = self._get_local_conn()
+            if local_conn is conn:
+                self._set_local_conn(None, -1)
+            stale_or_closed = self._closed or (c_gen != self._generation)
+            if stale_or_closed:
+                if conn in self._all_connections:
+                    self._all_connections.remove(conn)
+                if conn in self._retired_connections:
+                    self._retired_connections.remove(conn)
+
+        if stale_or_closed:
+            self._close_quietly(conn)
+            return
+
         try:
             if conn.in_transaction:
                 conn.rollback()
+            conn.execute('SELECT 1')
         except sqlite3.Error:
-            try:
-                conn.close()
-            except Exception:
-                pass
             with self._lock:
                 if conn in self._all_connections:
                     self._all_connections.remove(conn)
+            self._close_quietly(conn)
             return
-        # Return to the queue; if somehow full, close the excess connection
-        try:
-            self._pool.put(conn, block=False)
-        except queue.Full:
+
+        # Re-check pool state atomically before publishing to _pool
+        with self._lock:
+            if self._closed or c_gen != self._generation:
+                if conn in self._all_connections:
+                    self._all_connections.remove(conn)
+                if conn in self._retired_connections:
+                    self._retired_connections.remove(conn)
+                self._close_quietly(conn)
+                return
             try:
-                conn.close()
-                with self._lock:
-                    if conn in self._all_connections:
-                        self._all_connections.remove(conn)
-            except Exception:
-                pass
+                self._pool.put(conn, block=False)
+                return
+            except queue.Full:
+                if conn in self._all_connections:
+                    self._all_connections.remove(conn)
+
+        self._close_quietly(conn)
     
     def close_all(self):
-        """Close all connections in the pool."""
-        self._closed = True
-
+        """Close all connections in the pool safely."""
         with self._lock:
-            for conn in self._all_connections:
-                try:
-                    conn.close()
-                except Exception as e:
-                    logger.warning(f"Error closing connection: {e}")
-            self._all_connections.clear()
-            self._checked_out.clear()
-
-        # Clear thread-local reference for caller thread and queue
-        self._local = threading.local()
-        while not self._pool.empty():
-            try:
-                self._pool.get(block=False)
-            except queue.Empty:
-                break
-
-    def reset_pool(self):
-        """Close all pooled connections and reopen a clean pool (e.g. after WAL reset)."""
-        with self._lock:
-            for conn in list(self._all_connections):
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-            self._all_connections.clear()
-            self._checked_out.clear()
+            self._closed = True
+            self._generation += 1
             while not self._pool.empty():
                 try:
                     self._pool.get(block=False)
                 except queue.Empty:
                     break
-            self._local = threading.local()
+            conns = list(self._all_connections) + list(self._retired_connections)
+            self._all_connections.clear()
+            self._retired_connections.clear()
+            self._checked_out.clear()
+            self._set_local_conn(None, -1)
+
+        for conn in conns:
+            self._close_quietly(conn)
+
+    def reset_pool(self):
+        """Invalidate current generation and close idle connections; in-flight connections close on return."""
+        conns_to_close = []
+        with self._lock:
+            self._generation += 1
+            while not self._pool.empty():
+                try:
+                    idle_conn = self._pool.get(block=False)
+                    if idle_conn in self._all_connections:
+                        self._all_connections.remove(idle_conn)
+                    conns_to_close.append(idle_conn)
+                except queue.Empty:
+                    break
+            checked_ids = set(self._checked_out.keys())
+            for conn in list(self._all_connections):
+                self._all_connections.remove(conn)
+                if id(conn) in checked_ids:
+                    if conn not in self._retired_connections:
+                        self._retired_connections.append(conn)
+                else:
+                    conns_to_close.append(conn)
+            self._set_local_conn(None, -1)
             self._closed = False
-        
-        logger.info("Connection pool closed")
+
+        for conn in conns_to_close:
+            self._close_quietly(conn)
+
+        logger.info("Connection pool reset")
 
 
 class Database:
@@ -279,9 +408,9 @@ class Database:
         Return the current thread's connection to the pool.
         Should be called at the end of a request or task.
         """
-        # Get current connection from thread local storage without creating new one
-        if hasattr(self.pool._local, 'conn') and self.pool._local.conn:
-            self.pool.return_connection(self.pool._local.conn)
+        local_conn, _ = self.pool._get_local_conn()
+        if local_conn is not None:
+            self.pool.return_connection(local_conn)
 
     def execute(self, sql: str, parameters: tuple = ()):
         """Execute a SQL query and return the cursor."""
@@ -291,6 +420,10 @@ class Database:
         except sqlite3.OperationalError as exc:
             if 'disk i/o error' in str(exc).lower():
                 logger.warning("SQLite disk I/O error on execute; resetting connection pool")
+                try:
+                    self.pool.return_connection(conn)
+                except Exception:
+                    pass
                 self.pool.reset_pool()
                 conn = self._get_conn()
                 return conn.execute(sql, parameters)
@@ -314,16 +447,19 @@ class Database:
         """Safely replace the active SQLite database file from a verified backup."""
         if self.db_path == ':memory:':
             raise ValueError("Cannot replace an in-memory database from file")
+        if not source_db_path or not os.path.isfile(source_db_path):
+            raise FileNotFoundError(f"Backup database not found: {source_db_path}")
+
+        # Validate backup integrity before closing active pool or touching WAL/SHM sidecars
+        check_conn = sqlite3.connect(f"file:{os.path.abspath(source_db_path)}?mode=ro", uri=True)
+        try:
+            row = check_conn.execute("PRAGMA integrity_check").fetchone()
+            if not row or str(row[0]).lower() != "ok":
+                raise ValueError(f"Backup database failed PRAGMA integrity_check: {row}")
+        finally:
+            check_conn.close()
+
         with self._lock:
-            pool_size = self.pool.pool_size
-            pool_timeout = self.pool.timeout
-            self.pool.close_all()
-
-            for suffix in ('-wal', '-shm'):
-                sidecar = f"{self.db_path}{suffix}"
-                if os.path.exists(sidecar):
-                    os.unlink(sidecar)
-
             db_dir = os.path.dirname(os.path.abspath(self.db_path)) or '.'
             os.makedirs(db_dir, exist_ok=True)
             fd, tmp_path = tempfile.mkstemp(prefix='.dr_restore_', suffix='.db', dir=db_dir)
@@ -331,12 +467,52 @@ class Database:
             try:
                 shutil.copy2(source_db_path, tmp_path)
                 os.chmod(tmp_path, 0o600)
-                os.replace(tmp_path, self.db_path)
+                with open(tmp_path, 'rb') as staged_fp:
+                    os.fsync(staged_fp.fileno())
             except Exception:
                 if os.path.exists(tmp_path):
                     os.unlink(tmp_path)
                 raise
+
+            pool_size = self.pool.pool_size
+            pool_timeout = self.pool.timeout
+            self.pool.close_all()
+
+            moved_sidecars: List[Tuple[str, str]] = []
+            replace_succeeded = False
+            try:
+                for suffix in ('-wal', '-shm'):
+                    sidecar = f"{self.db_path}{suffix}"
+                    if os.path.exists(sidecar):
+                        backup_sidecar = f"{sidecar}.pre_replace.{os.getpid()}"
+                        if os.path.exists(backup_sidecar):
+                            os.unlink(backup_sidecar)
+                        os.replace(sidecar, backup_sidecar)
+                        moved_sidecars.append((sidecar, backup_sidecar))
+
+                os.replace(tmp_path, self.db_path)
+                replace_succeeded = True
+            except Exception:
+                for orig_sidecar, backup_sidecar in reversed(moved_sidecars):
+                    if os.path.exists(backup_sidecar) and not os.path.exists(orig_sidecar):
+                        try:
+                            os.replace(backup_sidecar, orig_sidecar)
+                        except OSError as restore_err:
+                            logger.error(f"Failed to restore sidecar {orig_sidecar} after DB replace failure: {restore_err}")
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                raise
             finally:
+                if replace_succeeded:
+                    for _orig_sidecar, backup_sidecar in moved_sidecars:
+                        if os.path.exists(backup_sidecar):
+                            try:
+                                os.unlink(backup_sidecar)
+                            except OSError:
+                                pass
                 self.pool = ConnectionPool(self.db_path, pool_size, pool_timeout)
 
             self._initialize_database()
@@ -584,6 +760,16 @@ class Database:
             cursor.execute("ALTER TABLE jobs ADD COLUMN post_job_hook TEXT")
         except sqlite3.Error:
             pass
+        for col_def in (
+            'is_imported BOOLEAN DEFAULT 0',
+            'imported_signer_key_id TEXT',
+            'imported_run_id TEXT',
+            'imported_fingerprint TEXT',
+        ):
+            try:
+                cursor.execute(f"ALTER TABLE jobs ADD COLUMN {col_def}")
+            except sqlite3.Error:
+                pass
         try:
             cursor.execute("ALTER TABLE schedules ADD COLUMN encryption TEXT DEFAULT 'none'")
         except sqlite3.Error:
@@ -685,6 +871,17 @@ class Database:
             pass
         
         # Create comprehensive indexes for fast searching
+        existing_columns = {r[1] for r in cursor.execute('PRAGMA table_info(archived_files)')}
+        for field, col_type in (
+            ('compression', "TEXT DEFAULT 'none'"),
+            ('catalog_run', 'TEXT'),
+            ('source_job_id', 'INTEGER'),
+            ('encryption_algorithm', "TEXT DEFAULT 'none'"),
+        ):
+            if field not in existing_columns:
+                cursor.execute(f'ALTER TABLE archived_files ADD COLUMN {field} {col_type}')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_archived_files_run ON archived_files(catalog_run)')
+
         cursor.execute('''
             CREATE INDEX IF NOT EXISTS idx_archived_files_path 
             ON archived_files(file_path)
@@ -756,6 +953,28 @@ class Database:
                 sources TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
+        ''')
+
+        # Recovered catalog runs (maps verified external catalog runs to local jobs safely)
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS recovered_catalog_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                signer_key_id TEXT NOT NULL,
+                backup_set_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                content_fingerprint TEXT NOT NULL,
+                local_job_id INTEGER NOT NULL,
+                source_job_id INTEGER,
+                legacy_mode BOOLEAN DEFAULT 0,
+                imported_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(signer_key_id, backup_set_id, run_id),
+                FOREIGN KEY (backup_set_id) REFERENCES backup_sets(id),
+                FOREIGN KEY (local_job_id) REFERENCES jobs(id)
+            )
+        ''')
+        cursor.execute('''
+            CREATE INDEX IF NOT EXISTS idx_recovered_runs_lookup
+            ON recovered_catalog_runs(signer_key_id, backup_set_id, run_id)
         ''')
         
         # Diagnostics reports table
@@ -875,6 +1094,9 @@ class Database:
                 job_id INTEGER,
                 tape_barcode TEXT,
                 files_checked INTEGER DEFAULT 0,
+                files_verified INTEGER DEFAULT 0,
+                files_unverified INTEGER DEFAULT 0,
+                files_missing INTEGER DEFAULT 0,
                 files_failed INTEGER DEFAULT 0,
                 bytes_checked INTEGER DEFAULT 0,
                 duration_seconds INTEGER DEFAULT 0,
@@ -883,6 +1105,15 @@ class Database:
                 FOREIGN KEY (job_id) REFERENCES jobs(id)
             )
         ''')
+        for col_def in (
+            "files_verified INTEGER DEFAULT 0",
+            "files_unverified INTEGER DEFAULT 0",
+            "files_missing INTEGER DEFAULT 0",
+        ):
+            try:
+                cursor.execute(f"ALTER TABLE verification_reports ADD COLUMN {col_def}")
+            except sqlite3.Error:
+                pass
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_verification_reports_job ON verification_reports(job_id)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_verification_reports_tape ON verification_reports(tape_barcode)')
         
@@ -1345,7 +1576,8 @@ class Database:
             ltfs_verified_at = tape.get("ltfs_verified_at")
             volume_name = tape.get("volume_name")
 
-            is_cleaning = 1 if tape.get('type') == 'cleaning' else 0
+            from backend.utils.validation import is_cleaning_media
+            is_cleaning = int(is_cleaning_media(tape))
             # Default to 50 uses for new cleaning tapes if not specified
             initial_cleaning_uses = 50 if is_cleaning else None
 
@@ -1370,7 +1602,7 @@ class Database:
                     volume_name = COALESCE(tapes.volume_name, excluded.volume_name),
                     ltfs_present = COALESCE(tapes.ltfs_present, excluded.ltfs_present),
                     initialized = COALESCE(tapes.initialized, excluded.initialized),
-                    is_cleaning_tape = excluded.is_cleaning_tape,
+                    is_cleaning_tape = MAX(COALESCE(tapes.is_cleaning_tape, 0), excluded.is_cleaning_tape),
                     cleaning_remaining_uses = COALESCE(tapes.cleaning_remaining_uses, excluded.cleaning_remaining_uses),
                     library_id = excluded.library_id,
                     drive_index = excluded.drive_index,
@@ -2128,29 +2360,44 @@ class Database:
         conn.commit()
         return len(updates)
     
-    def batch_transaction(self):
+    def batch_transaction(self, enforce_foreign_keys: bool = False):
         """
         Context manager for batched database operations.
-        
-        Usage:
-            with db.batch_transaction() as conn:
-                # Perform multiple operations
-                conn.execute(...)
-                conn.execute(...)
-                # Automatic commit on success, rollback on error
+
+        When ``enforce_foreign_keys=True``, enables and verifies
+        ``PRAGMA foreign_keys = ON`` for the transaction and runs
+        ``PRAGMA foreign_key_check`` before committing.
         """
         from contextlib import contextmanager
-        
+
         @contextmanager
         def _transaction():
             conn = self._get_conn()
+            prev_fk = None
+            if enforce_foreign_keys:
+                prev_fk = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+                conn.execute("PRAGMA foreign_keys = ON")
+                if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+                    raise RuntimeError("Failed to enable SQLite foreign key enforcement")
             try:
                 yield conn
+                if enforce_foreign_keys:
+                    fk_rows = [tuple(r) for r in conn.execute("PRAGMA foreign_key_check").fetchall()]
+                    if fk_rows:
+                        raise sqlite3.IntegrityError(
+                            f"Foreign key violations detected before commit: {len(fk_rows)} violation(s)"
+                        )
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
-        
+            finally:
+                if enforce_foreign_keys and prev_fk is not None:
+                    try:
+                        conn.execute(f"PRAGMA foreign_keys = {int(bool(prev_fk))}")
+                    except sqlite3.Error:
+                        pass
+
         return _transaction()
 
     
@@ -2342,11 +2589,13 @@ class Database:
         cursor.execute('''
             UPDATE tapes 
             SET status = ?, reserved_by_job = ?
-            WHERE barcode = ?
-        ''', ('reserved', job_id, barcode))
+            WHERE barcode = ? AND (reserved_by_job IS NULL OR reserved_by_job = ?)
+        ''', ('reserved', job_id, barcode, job_id))
         conn.commit()
+        if cursor.rowcount != 1:
+            raise RuntimeError(f"Unable to reserve tape {barcode}")
     
-    def release_tape(self, barcode: str):
+    def release_tape(self, barcode: str, job_id: Optional[int] = None):
         """Release a tape from reservation"""
         conn = self._get_conn()
         cursor = conn.cursor()
@@ -2354,9 +2603,11 @@ class Database:
         cursor.execute('''
             UPDATE tapes 
             SET status = ?, reserved_by_job = NULL
-            WHERE barcode = ?
-        ''', ('available', barcode))
+            WHERE barcode = ? AND (? IS NULL OR reserved_by_job = ?)
+        ''', ('available', barcode, job_id, job_id))
         conn.commit()
+        if job_id is not None and cursor.rowcount != 1:
+            raise RuntimeError(f"Tape {barcode} reservation owner changed")
     
     def update_tape_usage(self, barcode: str, used_bytes: int):
         """Update tape usage information"""
@@ -2431,7 +2682,8 @@ class Database:
             LIMIT ?
         ''', (threshold_percent, limit))
         
-        return [dict(row) for row in cursor.fetchall()]
+        from backend.utils.validation import is_cleaning_media
+        return [dict(row) for row in cursor.fetchall() if not is_cleaning_media(dict(row))]
 
     
     def update_job_tapes(self, job_id: int, tapes: List[str]):
@@ -3078,7 +3330,8 @@ class Database:
             ('ip', 'TEXT'),
             ('previous_hash', 'TEXT'),
             ('entry_hash', 'TEXT'),
-            ('signature', 'TEXT')
+            ('signature', 'TEXT'),
+            ('hash_version', 'INTEGER NOT NULL DEFAULT 1')
         ]
         for col_name, col_type in columns:
             try:
@@ -3104,14 +3357,63 @@ class Database:
         }, sort_keys=True)
         return hashlib.sha256(hash_input.encode()).hexdigest()
     
-    def _get_last_audit_hash(self) -> str:
-        """Get the hash of the last audit log entry."""
-        conn = self._get_conn()
-        cursor = conn.cursor()
-        cursor.execute('SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1')
-        row = cursor.fetchone()
-        return row['entry_hash'] if row and row['entry_hash'] else ''
-    
+    @staticmethod
+    def _audit_v2_hash(row):
+        fields = ("id", "hash_version", "timestamp", "username", "action", "message",
+                  "details", "level", "category", "ip", "previous_hash")
+        payload = json.dumps({k: row[k] for k in fields}, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(("FossilSafe/audit/v2:" + payload).encode()).hexdigest()
+
+    def _audit_head_path(self):
+        return os.path.abspath(self.db_path) + ".audit-head"
+
+    def _check_audit_head(self, conn, last, signer):
+        seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='audit_log'").fetchone()
+        if (seq[0] if seq else 0) != (last["id"] if last else 0):
+            raise ValueError("Audit sequence mismatch")
+        if self.db_path == ":memory:":
+            head = getattr(self, "_memory_audit_head", None)
+        else:
+            try:
+                with open(self._audit_head_path(), encoding="utf-8") as f:
+                    head = f.read(1024)
+            except FileNotFoundError:
+                head = None
+        if head is None:
+            if last and last["hash_version"] != 1:
+                raise ValueError("Missing audit checkpoint")
+            return
+        if not last or last["hash_version"] != 2:
+            raise ValueError("Audit history missing or rolled back")
+        expected = f"FossilSafe/head/v2:{last['id']}:{last['entry_hash']}"
+        if not signer.verify(expected, head):
+            raise ValueError("Audit checkpoint mismatch")
+
+    def _publish_audit_head(self, row, signer):
+        head = signer.sign(f"FossilSafe/head/v2:{row['id']}:{row['entry_hash']}")
+        if not head:
+            raise ValueError("Audit checkpoint signing failed")
+        if self.db_path == ":memory:":
+            self._memory_audit_head = head
+            return
+        path = self._audit_head_path()
+        directory = os.path.dirname(path)
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".audit-head-")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(head)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            dfd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
     def add_audit_log(self, action: str, username: str = 'system', message: str = '', 
                       level: str = 'info', category: str = 'system', detail: Dict = None) -> str:
         """Add an audit log entry with hash chain integrity."""
@@ -3157,31 +3459,32 @@ class Database:
                     conn.execute('BEGIN IMMEDIATE')
                 cursor = conn.cursor()
 
-                # Get previous hash for chain atomically inside IMMEDIATE transaction
-                previous_hash = self._get_last_audit_hash()
-
-                # Compute entry hash
-                entry_hash = self._compute_audit_hash(entry, previous_hash)
-
-                # Sign audit entry for tamper detection
-                signature = None
-                try:
-                    from .utils.hashing import AuditSigner
-                    signer = AuditSigner()
-                    signature = signer.sign(entry_hash)
-                except (ImportError, AttributeError):
-                    pass
-
-                cursor.execute('''
-                    INSERT INTO audit_log (
-                        action, details, username, message, level, category, ip, 
-                        timestamp, previous_hash, entry_hash, signature
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (
-                    action_str, details_json, user, msg, lvl, cat, ip,
-                    timestamp, previous_hash, entry_hash, signature
-                ))
+                from .utils.hashing import AuditSigner
+                last = cursor.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+                signer = AuditSigner(create=last is None and
+                                     (self.db_path == ":memory:" or not os.path.lexists(self._audit_head_path())))
+                self._check_audit_head(conn, last, signer)
+                if last and (not last["entry_hash"] or not last["signature"] or
+                             not signer.verify(last["entry_hash"], last["signature"])):
+                    raise ValueError("Cannot extend an unauthenticated audit head")
+                if last and last["hash_version"] == 2 and self._audit_v2_hash(last) != last["entry_hash"]:
+                    raise ValueError("Audit head contents changed")
+                previous_hash = last["entry_hash"] if last else ""
+                cursor.execute("""
+                    INSERT INTO audit_log
+                    (action, details, username, message, level, category, ip, timestamp, previous_hash, hash_version)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 2)
+                """, (action_str, details_json, user, msg, lvl, cat, ip, timestamp, previous_hash))
+                row = cursor.execute("SELECT * FROM audit_log WHERE id=?", (cursor.lastrowid,)).fetchone()
+                entry_hash = self._audit_v2_hash(row)
+                signature = signer.sign(entry_hash)
+                if not signature:
+                    raise ValueError("Audit signing key unavailable")
+                cursor.execute("UPDATE audit_log SET entry_hash=?, signature=? WHERE id=?",
+                               (entry_hash, signature, row["id"]))
+                # Serialize publication with SQLite writers. A crash before commit
+                # leaves a detectable mismatch rather than a silently shortened chain.
+                self._publish_audit_head({"id": row["id"], "entry_hash": entry_hash}, signer)
                 conn.commit()
                 return entry_hash
             except Exception:
@@ -3200,84 +3503,44 @@ class Database:
         return [dict(row) for row in cursor.fetchall()]
     
     def verify_audit_chain(self) -> Dict:
-        """
-        Verify the integrity of the audit log hash chain.
-        
-        Returns:
-            Dict with 'valid', 'total_entries', 'first_invalid_id', 'error'
-        """
-        self._ensure_audit_table()
-        conn = self._get_conn()
-        cursor = conn.cursor()
-        cursor.execute('SELECT * FROM audit_log ORDER BY id ASC')
-        
-        entries = [dict(row) for row in cursor.fetchall()]
-        
-        if not entries:
-            return {'valid': True, 'empty': True, 'total_entries': 0, 'verified': 0}
-        
-        previous_hash = ''
-        verified_count = 0
-        
-        for entry in entries:
-            # Reconstruct the entry dict for hashing to match _compute_audit_hash
-            entry_data = {
-                'action': entry.get('action'),
-                'message': entry.get('message'),
-                'username': entry.get('username') or entry.get('user'),
-                'details': entry.get('details'),
-                'level': entry.get('level', 'info'),
-                'category': entry.get('category', 'system'),
-                'timestamp': entry.get('timestamp')
-            }
-            
-            # Verify previous hash matches
-            stored_previous = entry.get('previous_hash') or ''
-            if stored_previous != previous_hash:
-                return {
-                    'valid': False,
-                    'total_entries': len(entries),
-                    'verified': verified_count,
-                    'first_invalid_id': entry.get('id'),
-                    'error': f"Previous hash mismatch at ID {entry.get('id')}: expected {previous_hash[:8]}, got {stored_previous[:8]}"
-                }
-            
-            # Verify entry hash
-            expected_hash = self._compute_audit_hash(entry_data, previous_hash)
-            stored_hash = entry.get('entry_hash') or ''
-            
-            if stored_hash and stored_hash != expected_hash:
-                return {
-                    'valid': False,
-                    'total_entries': len(entries),
-                    'verified': verified_count,
-                    'first_invalid_id': entry.get('id'),
-                    'error': f"Entry hash mismatch at ID {entry.get('id')}: data tampered"
-                }
+        """Check signatures and checkpoint from one stable database snapshot."""
+        from .utils.hashing import AuditSigner
+        with self._audit_lock:
+            conn = self._get_conn()
+            own_transaction = not conn.in_transaction
+            if own_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                entries = [dict(r) for r in conn.execute("SELECT * FROM audit_log ORDER BY id")]
+                signer = AuditSigner(create=False)
+                result = dict(valid=False, total_entries=len(entries), verified=0, legacy_entries=0)
+                previous = ""
+                modern = False
+                for row in entries:
+                    version = row["hash_version"]
+                    stored = row["entry_hash"]
+                    if version == 1 and not modern:
+                        result["legacy_entries"] += 1
+                        expected = self._compute_audit_hash(row, previous)
+                    elif version == 2:
+                        modern = True
+                        expected = self._audit_v2_hash(row)
+                    else:
+                        return dict(result, first_invalid_id=row["id"], error="Invalid audit version")
+                    if (row["previous_hash"] != previous or stored != expected or
+                            not row["signature"] or not signer.verify(expected, row["signature"])):
+                        return dict(result, first_invalid_id=row["id"], error="Audit hash, link or signature mismatch")
+                    previous = stored
+                    result["verified"] += 1
+                try:
+                    self._check_audit_head(conn, entries[-1] if entries else None, signer)
+                except (ValueError, OSError) as exc:
+                    return dict(result, error=str(exc))
+                return dict(result, valid=True, empty=not entries, checkpoint_verified=modern)
+            finally:
+                if own_transaction:
+                    conn.rollback()
 
-            # Verify signature if present
-            signature_hex = entry.get('signature')
-            if signature_hex:
-                from .utils.hashing import AuditSigner
-                signer = AuditSigner()
-                if not signer.verify(stored_hash, signature_hex):
-                    return {
-                        'valid': False,
-                        'total_entries': len(entries),
-                        'verified': verified_count,
-                        'first_invalid_id': entry.get('id'),
-                        'error': f'Signature verification failed for entry {entry.get("id")}'
-                    }
-            
-            previous_hash = stored_hash or expected_hash
-            verified_count += 1
-        
-        return {
-            'valid': True,
-            'total_entries': len(entries),
-            'verified': verified_count
-        }
-    
     def export_audit_log(self, start_date: str = None, end_date: str = None) -> Dict:
         """
         Export audit log with verification signature.
@@ -3351,6 +3614,54 @@ class Database:
             'system_timestamp': now_utc_iso()
         }
 
+    def _get_or_create_compliance_secret(self) -> str:
+        """Return a per-appliance compliance HMAC secret without any hardcoded fallback."""
+        env_secret = os.environ.get('FOSSILSAFE_COMPLIANCE_SECRET') or os.environ.get('FOSSIL_SAFE_SECRET')
+        if env_secret:
+            return env_secret
+
+        data_dir = os.environ.get('FOSSILSAFE_DATA_DIR')
+        if data_dir:
+            key_path = os.path.join(data_dir, 'compliance_hmac.key')
+        elif self.db_path and self.db_path != ':memory:':
+            key_path = os.path.join(os.path.dirname(os.path.abspath(self.db_path)), 'compliance_hmac.key')
+        else:
+            if not getattr(self, '_ephemeral_compliance_secret', None):
+                self._ephemeral_compliance_secret = secrets.token_hex(32)
+            return self._ephemeral_compliance_secret
+
+        if os.path.exists(key_path):
+            with open(key_path, 'r', encoding='utf-8') as f:
+                existing = f.read().strip()
+                if existing:
+                    return existing
+
+        key_dir = os.path.dirname(os.path.abspath(key_path))
+        os.makedirs(key_dir, exist_ok=True)
+        secret_val = secrets.token_hex(32)
+        fd, tmp_path = tempfile.mkstemp(prefix='.compliance_hmac_', suffix='.tmp', dir=key_dir)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(secret_val)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_path, 0o600)
+            try:
+                os.link(tmp_path, key_path)
+                return secret_val
+            except FileExistsError:
+                with open(key_path, 'r', encoding='utf-8') as f:
+                    existing = f.read().strip()
+                    if existing:
+                        return existing
+                return secret_val
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
     def generate_compliance_report(self) -> Dict:
         """Generate a comprehensive, signed compliance report."""
         stats = self.get_compliance_stats()
@@ -3368,20 +3679,114 @@ class Database:
             'status': 'COMPLIANT' if verification.get('valid') and stats['worm_locked_tapes'] > 0 else 'WARNING'
         }
         
-        # Sign the report
+        report_str = json.dumps(report, sort_keys=True, default=str)
+        sig = ""
         try:
             from .utils.hashing import AuditSigner
-            signer = AuditSigner()
-            report_str = json.dumps(report, sort_keys=True, default=str)
-            report['signature'] = signer.sign(report_str)
-        except (ImportError, AttributeError):
-            import hmac
-            secret = os.getenv('FOSSIL_SAFE_SECRET', 'SYSTEM_INTERNAL_KEY_ROOT_TRUST')
-            content = json.dumps(report, sort_keys=True, default=str)
-            signature = hmac.new(secret.encode(), content.encode(), hashlib.sha256).hexdigest()
-            report['signature'] = f"v1:{signature}"
+            signer = AuditSigner(create=not verification.get("total_entries"))
+            sig = signer.sign(report_str)
+        except (ImportError, AttributeError, OSError):
+            sig = ""
+
+        if sig:
+            report['signature'] = sig
+        else:
+            secret = self._get_or_create_compliance_secret()
+            signature = hmac.new(secret.encode('utf-8'), report_str.encode('utf-8'), hashlib.sha256).hexdigest()
+            report['signature'] = f"v2:{signature}"
         
         return report
+
+    def verify_compliance_report_details(self, report: Dict) -> Dict:
+        """Verify compliance report signatures with explicit classification; hardcoded legacy secrets never establish authenticity."""
+        if not isinstance(report, dict) or not report.get('signature'):
+            return {
+                'valid': False,
+                'authentic': False,
+                'classification': 'invalid',
+                'version': 'unknown',
+                'reason': 'Missing report payload or signature',
+            }
+
+        sig = str(report['signature'])
+        payload = {k: v for k, v in report.items() if k != 'signature'}
+        content = json.dumps(payload, sort_keys=True, default=str)
+
+        if sig.startswith('v2:'):
+            secret = self._get_or_create_compliance_secret()
+            expected = 'v2:' + hmac.new(secret.encode('utf-8'), content.encode('utf-8'), hashlib.sha256).hexdigest()
+            if hmac.compare_digest(sig, expected):
+                return {
+                    'valid': True,
+                    'authentic': True,
+                    'classification': 'trusted_v2',
+                    'version': 'v2',
+                    'reason': 'Verified with persistent per-appliance v2 secret',
+                }
+            return {
+                'valid': False,
+                'authentic': False,
+                'classification': 'invalid',
+                'version': 'v2',
+                'reason': 'v2 HMAC signature mismatch',
+            }
+
+        if sig.startswith('v1:'):
+            legacy_hardcoded = 'v1:' + hmac.new(
+                b'SYSTEM_INTERNAL_KEY_ROOT_TRUST', content.encode('utf-8'), hashlib.sha256
+            ).hexdigest()
+            env_legacy = os.environ.get('FOSSIL_SAFE_SECRET')
+            if env_legacy and env_legacy != 'SYSTEM_INTERNAL_KEY_ROOT_TRUST':
+                expected_env = 'v1:' + hmac.new(
+                    env_legacy.encode('utf-8'), content.encode('utf-8'), hashlib.sha256
+                ).hexdigest()
+                if hmac.compare_digest(sig, expected_env):
+                    return {
+                        'valid': True,
+                        'authentic': True,
+                        'classification': 'legacy_env_v1',
+                        'version': 'v1',
+                        'reason': 'Verified with configured FOSSIL_SAFE_SECRET',
+                    }
+            if hmac.compare_digest(sig, legacy_hardcoded):
+                return {
+                    'valid': False,
+                    'authentic': False,
+                    'classification': 'untrusted_legacy_hardcoded',
+                    'version': 'v1',
+                    'reason': 'Legacy v1 signature uses publicly known hardcoded fallback secret and is untrusted',
+                }
+            return {
+                'valid': False,
+                'authentic': False,
+                'classification': 'invalid',
+                'version': 'v1',
+                'reason': 'v1 signature mismatch',
+            }
+
+        try:
+            from .utils.hashing import AuditSigner
+            if AuditSigner(create=False).verify(content, sig):
+                return {
+                    'valid': True,
+                    'authentic': True,
+                    'classification': 'trusted_ed25519',
+                    'version': 'ed25519',
+                    'reason': 'Verified with appliance Ed25519 audit key',
+                }
+        except Exception:
+            pass
+        return {
+            'valid': False,
+            'authentic': False,
+            'classification': 'invalid',
+            'version': 'unknown',
+            'reason': 'Signature verification failed',
+        }
+
+    def verify_compliance_report(self, report: Dict) -> bool:
+        """Verify Ed25519, v2 per-appliance HMAC, or explicit env v1 compliance report signatures."""
+        return bool(self.verify_compliance_report_details(report).get('authentic'))
 
     
     # =========================================================================
@@ -3600,7 +4005,8 @@ class Database:
             AND barcode NOT LIKE '%CU%'
             ORDER BY used_bytes ASC
         ''')
-        return [dict(row) for row in cursor.fetchall()]
+        from backend.utils.validation import is_cleaning_media
+        return [dict(row) for row in cursor.fetchall() if not is_cleaning_media(dict(row))]
     
     def get_tapes_below_threshold(self, percent_free: int) -> List[Dict]:
         """Get tapes with less than X% free space"""
@@ -3612,7 +4018,8 @@ class Database:
             WHERE CAST(used_bytes AS REAL) / CAST(capacity_bytes AS REAL) > ?
             AND barcode NOT LIKE '%CLN%'
         ''', (threshold,))
-        return [dict(row) for row in cursor.fetchall()]
+        from backend.utils.validation import is_cleaning_media
+        return [dict(row) for row in cursor.fetchall() if not is_cleaning_media(dict(row))]
     
     # =========================================================================
     # Job Timeline (Section K1.3)
@@ -4472,13 +4879,16 @@ class Database:
         
         cursor.execute('''
             INSERT INTO verification_reports 
-            (job_id, tape_barcode, files_checked, files_failed, bytes_checked, 
-             duration_seconds, failure_details, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (job_id, tape_barcode, files_checked, files_verified, files_unverified, files_missing,
+             files_failed, bytes_checked, duration_seconds, failure_details, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             report.get('job_id'),
             report.get('tape_barcode'),
             report.get('files_checked', 0),
+            report.get('files_verified', 0),
+            report.get('files_unverified', 0),
+            report.get('files_missing', 0),
             report.get('files_failed', 0),
             report.get('bytes_checked', 0),
             report.get('duration_seconds', 0),
@@ -4697,3 +5107,479 @@ class Database:
         cursor.execute('SELECT * FROM diagnostics_reports WHERE id = ?', (report_id,))
         row = cursor.fetchone()
         return dict(row) if row else None
+
+    # =========================================================================
+    # Catalog Relational Integrity Audit & Safe Repair
+    # =========================================================================
+
+    def audit_catalog_integrity(self) -> Dict:
+        """Read-only relational and checksum provenance audit of the database."""
+        conn = self._get_conn()
+        ic_row = conn.execute("PRAGMA integrity_check").fetchone()
+        integrity_check = ic_row[0] if ic_row else "unknown"
+        fk_rows = [
+            {"table": r[0], "rowid": r[1], "parent": r[2], "fkid": r[3]}
+            for r in conn.execute("PRAGMA foreign_key_check").fetchall()
+        ]
+
+        missing_jobs = []
+        misassociated_files = []
+        rows = conn.execute(
+            """
+            SELECT af.id, af.job_id, af.tape_barcode, af.backup_set_id, af.catalog_run,
+                   af.source_job_id, j.id AS parent_job_id, j.backup_set_id AS job_set,
+                   j.imported_run_id AS job_run
+            FROM archived_files af
+            LEFT JOIN jobs j ON j.id = af.job_id
+            """
+        ).fetchall()
+        for r in rows:
+            if r["parent_job_id"] is None:
+                missing_jobs.append({
+                    "file_id": r["id"],
+                    "job_id": r["job_id"],
+                    "tape_barcode": r["tape_barcode"],
+                    "backup_set_id": r["backup_set_id"],
+                    "catalog_run": r["catalog_run"],
+                })
+            else:
+                set_mismatch = (
+                    bool(r["backup_set_id"])
+                    and bool(r["job_set"])
+                    and r["backup_set_id"] != r["job_set"]
+                )
+                run_mismatch = (
+                    bool(r["catalog_run"])
+                    and r["catalog_run"] != r["job_run"]
+                )
+                if set_mismatch or run_mismatch:
+                    misassociated_files.append({
+                        "file_id": r["id"],
+                        "job_id": r["job_id"],
+                        "file_backup_set_id": r["backup_set_id"],
+                        "job_backup_set_id": r["job_set"],
+                        "catalog_run": r["catalog_run"],
+                        "job_run": r["job_run"],
+                    })
+
+        missing_tapes = [
+            {"file_id": r["id"], "tape_barcode": r["tape_barcode"]}
+            for r in conn.execute(
+                """
+                SELECT af.id, af.tape_barcode
+                FROM archived_files af
+                LEFT JOIN tapes t ON t.barcode = af.tape_barcode
+                WHERE af.tape_barcode IS NOT NULL AND t.barcode IS NULL
+                """
+            ).fetchall()
+        ]
+
+        ok = (
+            str(integrity_check).lower() == "ok"
+            and len(fk_rows) == 0
+            and len(missing_jobs) == 0
+            and len(misassociated_files) == 0
+            and len(missing_tapes) == 0
+        )
+        return {
+            "ok": ok,
+            "integrity_check": integrity_check,
+            "foreign_key_violations": fk_rows,
+            "foreign_key_violation_count": len(fk_rows),
+            "missing_jobs": missing_jobs,
+            "misassociated_files": misassociated_files,
+            "missing_tapes": missing_tapes,
+        }
+
+    def repair_catalog_references(
+        self,
+        dry_run: bool = True,
+        backup_path: Optional[str] = None,
+        verified_catalogs: Optional[List[Dict]] = None,
+        trusted_public_keys: Optional[List[str]] = None,
+    ) -> Dict:
+        """
+        Safely repair missing parent references or misassociations only when backed
+        by trustworthy provenance (verified recovered_catalog_runs / jobs rows or
+        cryptographically verified catalog manifests). Rejects conflicting mappings,
+        backs up via sqlite3.backup first, and runs inside one FK-enforced transaction.
+        """
+        from backend.catalog_security import verify_catalog, compute_catalog_hash
+
+        audit_before = self.audit_catalog_integrity()
+        unresolved: List[Dict] = []
+        conflicts: List[Dict] = []
+        repairable_runs: Dict[str, Dict] = {}
+
+        conn = self._get_conn()
+        # Index caller-provided verified catalogs by (backup_set_id, run_id)
+        verified_by_run: Dict[Tuple[str, str], List[Dict]] = {}
+        for raw_cat in (verified_catalogs or []):
+            if not isinstance(raw_cat, dict):
+                continue
+            ok, msg = verify_catalog(raw_cat, trusted_public_keys=trusted_public_keys)
+            if not ok:
+                conflicts.append({
+                    "reason": f"Supplied catalog failed signature verification: {msg}",
+                    "tape_barcode": raw_cat.get("tape_barcode"),
+                    "backup_set_id": raw_cat.get("backup_set_id"),
+                    "run_id": raw_cat.get("run_id"),
+                })
+                continue
+            c_set = str(raw_cat.get("backup_set_id") or "")
+            c_run = str(raw_cat.get("run_id") or "")
+            if not c_set or not c_run:
+                conflicts.append({
+                    "reason": "Supplied signed catalog lacks backup_set_id or run_id",
+                    "tape_barcode": raw_cat.get("tape_barcode"),
+                })
+                continue
+            verified_by_run.setdefault((c_set, c_run), []).append(raw_cat)
+
+        candidates_by_id: Dict[int, Dict] = {}
+        for entry in audit_before["missing_jobs"]:
+            candidates_by_id[int(entry["file_id"])] = dict(entry)
+        for m in audit_before["misassociated_files"]:
+            fid = int(m["file_id"])
+            if fid not in candidates_by_id:
+                row = conn.execute(
+                    "SELECT id, job_id, tape_barcode, backup_set_id, catalog_run, source_job_id, checksum, file_path, file_path_on_tape "
+                    "FROM archived_files WHERE id = ?",
+                    (fid,),
+                ).fetchone()
+                candidates_by_id[fid] = {
+                    "file_id": fid,
+                    "job_id": m["job_id"],
+                    "tape_barcode": row["tape_barcode"] if row else None,
+                    "backup_set_id": m["file_backup_set_id"],
+                    "catalog_run": m["catalog_run"],
+                    "source_job_id": row["source_job_id"] if row else None,
+                }
+
+        grouped_candidates: Dict[str, List[Dict]] = {}
+        for entry in candidates_by_id.values():
+            run_id = entry.get("catalog_run")
+            set_id = entry.get("backup_set_id")
+            if not run_id or not set_id:
+                unresolved.append({
+                    "file_id": entry["file_id"],
+                    "reason": "Missing catalog_run or backup_set_id provenance",
+                })
+                continue
+            grouped_candidates.setdefault(f"{set_id}::{run_id}", []).append(entry)
+
+        def _is_trusted_signer(val: Optional[str]) -> bool:
+            s = str(val or "").strip()
+            return bool(s) and s not in ("repaired", "unsigned")
+
+        def _is_trusted_fingerprint(val: Optional[str]) -> bool:
+            s = str(val or "").strip()
+            return bool(s) and not s.startswith("repaired:")
+
+        planned_tapes_set = set()
+        for group_key, items in grouped_candidates.items():
+            set_id, run_id = group_key.split("::", 1)
+            run_rows = conn.execute(
+                """
+                SELECT local_job_id, signer_key_id, content_fingerprint, source_job_id
+                FROM recovered_catalog_runs
+                WHERE backup_set_id = ? AND run_id = ?
+                """,
+                (set_id, run_id),
+            ).fetchall()
+            job_rows = conn.execute(
+                """
+                SELECT id, backup_set_id, imported_run_id, imported_signer_key_id, imported_fingerprint, source_job_id
+                FROM jobs
+                WHERE backup_set_id = ? AND imported_run_id = ?
+                """,
+                (set_id, run_id),
+            ).fetchall()
+
+            distinct_job_ids = {int(r["local_job_id"]) for r in run_rows if r["local_job_id"] is not None} | {
+                int(j["id"]) for j in job_rows
+            }
+            if len(distinct_job_ids) > 1:
+                c_entry = {
+                    "backup_set_id": set_id,
+                    "run_id": run_id,
+                    "reason": f"Conflicting parent job mappings detected: {sorted(distinct_job_ids)}",
+                    "file_ids": [it["file_id"] for it in items],
+                }
+                conflicts.append(c_entry)
+                unresolved.append(c_entry)
+                continue
+
+            trusted_target_job_id: Optional[int] = None
+            signer_id_for_create: Optional[str] = None
+            fingerprint_for_create: Optional[str] = None
+            source_job_id_for_create: Optional[int] = None
+            compression_for_create = "none"
+            encryption_for_create = "none"
+
+            if run_rows:
+                rr = run_rows[0]
+                if not (_is_trusted_signer(rr["signer_key_id"]) and _is_trusted_fingerprint(rr["content_fingerprint"])):
+                    unresolved.append({
+                        "backup_set_id": set_id,
+                        "run_id": run_id,
+                        "reason": "Existing recovered_catalog_runs row lacks verified signer provenance",
+                        "file_ids": [it["file_id"] for it in items],
+                    })
+                    continue
+                parent_job = conn.execute(
+                    "SELECT id, backup_set_id, imported_run_id FROM jobs WHERE id = ?",
+                    (rr["local_job_id"],),
+                ).fetchone()
+                if not parent_job or parent_job["backup_set_id"] != set_id or parent_job["imported_run_id"] != run_id:
+                    c_entry = {
+                        "backup_set_id": set_id,
+                        "run_id": run_id,
+                        "reason": "recovered_catalog_runs local_job_id disagrees with parent job metadata",
+                        "file_ids": [it["file_id"] for it in items],
+                    }
+                    conflicts.append(c_entry)
+                    unresolved.append(c_entry)
+                    continue
+                trusted_target_job_id = int(parent_job["id"])
+            elif job_rows:
+                jr = job_rows[0]
+                if not (_is_trusted_signer(jr["imported_signer_key_id"]) and _is_trusted_fingerprint(jr["imported_fingerprint"])):
+                    unresolved.append({
+                        "backup_set_id": set_id,
+                        "run_id": run_id,
+                        "reason": "Existing job row lacks verified signer or fingerprint provenance",
+                        "file_ids": [it["file_id"] for it in items],
+                    })
+                    continue
+                trusted_target_job_id = int(jr["id"])
+            else:
+                cats = verified_by_run.get((set_id, run_id)) or []
+                if not cats:
+                    unresolved.append({
+                        "backup_set_id": set_id,
+                        "run_id": run_id,
+                        "reason": "No verified signer, recovered run mapping, or signed catalog matches this group",
+                        "file_ids": [it["file_id"] for it in items],
+                    })
+                    continue
+
+                # Validate consistency across supplied signed catalogs and orphan rows
+                pub_keys = {((c.get("security") or {}).get("public_key") or "").strip() for c in cats}
+                cat_job_ids = {c.get("job_id") for c in cats if c.get("job_id") is not None}
+                if len(pub_keys) > 1 or len(cat_job_ids) > 1:
+                    c_entry = {
+                        "backup_set_id": set_id,
+                        "run_id": run_id,
+                        "reason": "Conflicting signer keys or source job IDs in verified catalogs",
+                        "file_ids": [it["file_id"] for it in items],
+                    }
+                    conflicts.append(c_entry)
+                    unresolved.append(c_entry)
+                    continue
+
+                cat_files_by_key: Dict[Tuple[str, str], Dict] = {}
+                for c in cats:
+                    bc = str(c.get("tape_barcode") or "")
+                    for cf in (c.get("files") or []):
+                        on_tape = str(cf.get("file_path_on_tape") or cf.get("path") or "").lstrip("/")
+                        if on_tape:
+                            cat_files_by_key[(bc, on_tape)] = cf
+
+                row_ids = [int(it["file_id"]) for it in items]
+                placeholders = ",".join("?" for _ in row_ids)
+                db_rows = conn.execute(
+                    f"SELECT id, tape_barcode, file_path, file_path_on_tape, checksum, source_job_id FROM archived_files WHERE id IN ({placeholders})",
+                    row_ids,
+                ).fetchall()
+                row_conflict = None
+                for dr in db_rows:
+                    on_tape = str(dr["file_path_on_tape"] or "").lstrip("/")
+                    cf = cat_files_by_key.get((str(dr["tape_barcode"] or ""), on_tape))
+                    if not cf or str(cf.get("checksum") or "") != str(dr["checksum"] or ""):
+                        row_conflict = f"File {dr['id']} ({on_tape}) does not match verified signed catalog checksum"
+                        break
+                    if cat_job_ids and dr["source_job_id"] is not None and int(dr["source_job_id"]) not in cat_job_ids:
+                        row_conflict = f"File {dr['id']} source_job_id={dr['source_job_id']} conflicts with verified catalog job_id={list(cat_job_ids)}"
+                        break
+                if row_conflict:
+                    c_entry = {
+                        "backup_set_id": set_id,
+                        "run_id": run_id,
+                        "reason": row_conflict,
+                        "file_ids": row_ids,
+                    }
+                    conflicts.append(c_entry)
+                    unresolved.append(c_entry)
+                    continue
+
+                sec0 = cats[0].get("security") or {}
+                signer_id_for_create = str(
+                    sec0.get("signing_key_id")
+                    or f"appliance_key_{hashlib.sha256((sec0.get('public_key') or '').encode('utf-8')).hexdigest()[:12]}"
+                )
+                fingerprint_for_create = hashlib.sha256(
+                    json.dumps(
+                        sorted(sec0.get("catalog_hash") or compute_catalog_hash(c) for c in cats),
+                        sort_keys=True,
+                    ).encode("utf-8")
+                ).hexdigest()
+                source_job_id_for_create = int(next(iter(cat_job_ids))) if cat_job_ids else None
+                compression_for_create = str(cats[0].get("compression") or "none")
+                enc_meta = cats[0].get("encryption") or {}
+                encryption_for_create = "software" if (isinstance(enc_meta, dict) and enc_meta.get("enabled")) else "none"
+
+            # Verify no conflicting source_job_id across items when target job exists
+            existing_src_ids = {
+                int(it["source_job_id"]) for it in items if it.get("source_job_id") is not None
+            }
+            if source_job_id_for_create is None and len(existing_src_ids) > 1:
+                c_entry = {
+                    "backup_set_id": set_id,
+                    "run_id": run_id,
+                    "reason": f"Conflicting source_job_id values in orphan group: {sorted(existing_src_ids)}",
+                    "file_ids": [it["file_id"] for it in items],
+                }
+                conflicts.append(c_entry)
+                unresolved.append(c_entry)
+                continue
+
+            for it in items:
+                if it.get("tape_barcode"):
+                    planned_tapes_set.add(str(it["tape_barcode"]))
+
+            repairable_runs[group_key] = {
+                "set_id": set_id,
+                "run_id": run_id,
+                "items": items,
+                "target_job_id": trusted_target_job_id,
+                "signer_id": signer_id_for_create,
+                "fingerprint": fingerprint_for_create,
+                "source_job_id": source_job_id_for_create,
+                "compression": compression_for_create,
+                "encryption": encryption_for_create,
+            }
+
+        planned_tapes = sorted(
+            bc for bc in {m["tape_barcode"] for m in audit_before["missing_tapes"] if m["tape_barcode"]}
+            if bc in planned_tapes_set
+        )
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "audit_before": audit_before,
+                "planned_offline_tapes": planned_tapes,
+                "planned_run_groups": list(repairable_runs.keys()),
+                "conflicts": conflicts,
+                "unresolved": unresolved,
+            }
+
+        created_backup_path = None
+        if self.db_path and self.db_path != ":memory:":
+            created_backup_path = backup_path or f"{self.db_path}.pre_repair.{int(time.time())}.db"
+            src_conn = sqlite3.connect(self.db_path, timeout=30.0)
+            dst_conn = sqlite3.connect(created_backup_path, timeout=30.0)
+            try:
+                src_conn.backup(dst_conn)
+                dst_conn.commit()
+                chk = dst_conn.execute("PRAGMA integrity_check").fetchone()
+                if not chk or str(chk[0]).lower() != "ok":
+                    raise RuntimeError(f"Pre-repair backup failed integrity check: {chk}")
+            finally:
+                dst_conn.close()
+                src_conn.close()
+
+        repaired_files = 0
+        created_jobs = 0
+        created_tapes = 0
+        with self.batch_transaction(enforce_foreign_keys=True) as tx:
+            for barcode in planned_tapes:
+                cur_t = tx.execute(
+                    """
+                    INSERT OR IGNORE INTO tapes (barcode, slot, status, trust_status, alias)
+                    VALUES (?, NULL, 'offline', 'unknown', ?)
+                    """,
+                    (barcode, self._generate_tape_alias(barcode)),
+                )
+                created_tapes += cur_t.rowcount
+
+            for group_info in repairable_runs.values():
+                set_id = group_info["set_id"]
+                run_id = group_info["run_id"]
+                items = group_info["items"]
+                tx.execute(
+                    "INSERT OR IGNORE INTO backup_sets (id, sources) VALUES (?, ?)",
+                    (set_id, json.dumps([])),
+                )
+                local_job_id = group_info["target_job_id"]
+                if local_job_id is None:
+                    file_ids = [it["file_id"] for it in items]
+                    placeholders = ",".join("?" for _ in file_ids)
+                    meta_rows = tx.execute(
+                        f"SELECT tape_barcode, file_size FROM archived_files WHERE id IN ({placeholders})",
+                        file_ids,
+                    ).fetchall()
+                    barcodes = sorted({r["tape_barcode"] for r in meta_rows if r["tape_barcode"]})
+                    total_bytes = sum(int(r["file_size"] or 0) for r in meta_rows)
+                    src_jid = group_info["source_job_id"]
+                    cur = tx.execute(
+                        """
+                        INSERT INTO jobs
+                        (name, job_type, source_job_id, tapes, verify, compression, encryption,
+                         backup_mode, backup_set_id, status, status_message, total_files, total_size,
+                         files_written, bytes_written, is_imported, imported_signer_key_id,
+                         imported_run_id, imported_fingerprint)
+                        VALUES (?, 'backup', ?, ?, 1, ?, ?, 'full', ?, 'completed', ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                        """,
+                        (
+                            f"Recovered import: {set_id}",
+                            src_jid,
+                            json.dumps(barcodes),
+                            group_info["compression"],
+                            group_info["encryption"],
+                            set_id,
+                            f"Recovered catalog provenance for run {run_id}",
+                            len(meta_rows),
+                            total_bytes,
+                            len(meta_rows),
+                            total_bytes,
+                            group_info["signer_id"],
+                            run_id,
+                            group_info["fingerprint"],
+                        ),
+                    )
+                    local_job_id = cur.lastrowid
+                    created_jobs += 1
+                    tx.execute(
+                        """
+                        INSERT OR IGNORE INTO recovered_catalog_runs
+                        (signer_key_id, backup_set_id, run_id, content_fingerprint, local_job_id, source_job_id, legacy_mode)
+                        VALUES (?, ?, ?, ?, ?, ?, 0)
+                        """,
+                        (group_info["signer_id"], set_id, run_id, group_info["fingerprint"], local_job_id, src_jid),
+                    )
+
+                for it in items:
+                    tx.execute(
+                        """
+                        UPDATE archived_files
+                        SET job_id = ?, source_job_id = COALESCE(source_job_id, ?)
+                        WHERE id = ?
+                        """,
+                        (local_job_id, it.get("source_job_id") or group_info["source_job_id"] or it.get("job_id"), it["file_id"]),
+                    )
+                    repaired_files += 1
+
+        audit_after = self.audit_catalog_integrity()
+        return {
+            "dry_run": False,
+            "backup_path": created_backup_path,
+            "audit_before": audit_before,
+            "audit_after": audit_after,
+            "repaired_files": repaired_files,
+            "created_jobs": created_jobs,
+            "created_tapes": created_tapes,
+            "conflicts": conflicts,
+            "unresolved": unresolved,
+        }

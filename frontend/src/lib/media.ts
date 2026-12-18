@@ -4,17 +4,22 @@ export type TapeCandidate = Omit<Partial<Tape>, 'status'> & {
     status?: string;
     is_placeholder?: boolean;
     is_cleaning?: boolean;
+    type?: string;
+    media_type?: string;
+    is_cleaning_media?: boolean;
 };
 
 export function isCleaningBarcode(barcode: string | null | undefined): boolean {
     const clean = String(barcode || '').trim().toUpperCase();
     if (!clean) return false;
-    return clean.startsWith('CLN') || clean.endsWith('CU');
+    return clean.startsWith('CLN') || /CU$|CLN$|CLEAN$/.test(clean);
 }
 
 export function isCleaningTape(tape: TapeCandidate | null | undefined): boolean {
     if (!tape) return false;
-    return Boolean(tape.is_cleaning_tape || tape.is_cleaning || isCleaningBarcode(tape.barcode));
+    return Boolean(tape.is_cleaning_tape || tape.is_cleaning || tape.is_cleaning_media || isCleaningBarcode(tape.barcode)
+        || [tape.type, tape.media_type, tape.status].some(value =>
+            ['cleaning', 'cleaning tape', 'cleaning cartridge', 'cleaner'].includes(String(value).trim().toLowerCase())));
 }
 
 export function isPlaceholderTape(tape: TapeCandidate | null | undefined): boolean {

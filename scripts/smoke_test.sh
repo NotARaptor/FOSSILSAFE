@@ -89,7 +89,7 @@ sleep_backoff() {
   sleep "${delay}"
 }
 
-ltfs_required=(mkltfs ltfs)
+ltfs_required=(mkltfs ltfs sg_turs fuser)
 ltfs_optional=(ltfsck)
 ltfs_check_result="$("${PYTHON_BIN}" "${SCRIPT_DIR}/smoke_test_helpers.py" check-tools \
   --required "${ltfs_required[@]}" \
@@ -97,7 +97,7 @@ ltfs_check_result="$("${PYTHON_BIN}" "${SCRIPT_DIR}/smoke_test_helpers.py" check
   --strict-optional "${FOSSILSAFE_STRICT_LTFS_TOOLS:-0}")"
 IFS='|' read -r ltfs_ok ltfs_missing_required ltfs_missing_optional <<<"${ltfs_check_result}"
 if [[ "${ltfs_ok}" != "1" ]]; then
-  fail_with "${EXIT_UNEXPECTED}" "missing ltfs tools" "LTFS missing — required for core operation. Missing: ${ltfs_missing_required}. Install vendor LTFS packages or build from source."
+  fail_with "${EXIT_UNEXPECTED}" "missing ltfs tools" "LTFS missing — required for core operation. Missing: ${ltfs_missing_required}. Check vendor LTFS, sg3-utils and psmisc."
 fi
 if [[ -n "${ltfs_missing_optional}" ]]; then
   echo "Warning: optional LTFS tools missing: ${ltfs_missing_optional}. Some verification checks will be skipped." >&2

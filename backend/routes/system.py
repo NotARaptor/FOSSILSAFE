@@ -1,5 +1,6 @@
 from flask import Blueprint, jsonify
 from backend.auth import require_role
+from backend.version import appliance_version
 from backend.utils.validation import is_cleaning_barcode
 import os
 import time
@@ -20,7 +21,7 @@ def get_system_info():
     from flask import current_app
     avail = getattr(current_app, 'hardware_availability', {}) or {}
     return jsonify({
-        'version': '1.0.0',
+        'version': appliance_version(),
         'hostname': os.uname().nodename,
         'uptime': _get_uptime(),
         'load_avg': os.getloadavg(),
@@ -293,7 +294,7 @@ def update_streaming_config():
     """Update streaming pipeline configuration."""
     from flask import request, current_app
     
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     db = current_app.db
     
     try:
@@ -311,7 +312,7 @@ def update_streaming_config():
             
         return jsonify({'success': True, 'message': 'Streaming configuration updated'})
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e)})
+        return jsonify({'success': False, 'error': str(e)}), 500
 
 @system_bp.route('/api/system/health/drives')
 @require_role('viewer')
@@ -323,7 +324,7 @@ def get_drives_health():
     db = getattr(current_app, 'db', None)
     
     if not health_service or not tape_controller:
-        return jsonify({'success': False, 'error': 'Health service unavailable'})
+        return jsonify({'success': False, 'error': 'Health service unavailable'}), 503
         
     try:
         # Check for active hardware-locking jobs
@@ -353,4 +354,4 @@ def get_drives_health():
             'drives': list(mapped_health.values()),
         })
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e)})
+        return jsonify({'success': False, 'error': str(e)}), 500

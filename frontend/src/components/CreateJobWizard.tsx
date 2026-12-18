@@ -21,14 +21,14 @@ interface CreateJobWizardProps {
     tapes?: Tape[]
 }
 
-const JOB_TYPES: Array<{ id: JobType; label: string; icon: string; description: string; detail: string; risk: 'low' | 'high' | 'neutral' }> = [
+const JOB_TYPES: Array<{ id: JobType; label: string; icon: string; description: string; detail: string; risk: 'low' | 'retention' | 'neutral' }> = [
     {
         id: 'archive',
         label: 'Archive (Verified Retention)',
         icon: 'inventory_2',
         description: 'Archive & verify on tape (Source retained)',
-        detail: 'Archives data to tape with mandatory verification. Under current fail-closed safety, automatic source deletion is disabled for local and SMB sources; verified files are retained on disk and logged with retention warnings for manual cleanup.',
-        risk: 'high'
+        detail: 'Copies data to tape with mandatory post-write verification. Unlike a Move operation (not active in this release), automatic source deletion is disabled for safety because concurrent writes or file replacements cannot be ruled out; verified files remain on source storage with retention warnings for manual cleanup.',
+        risk: 'retention'
     },
     {
         id: 'backup',
@@ -584,13 +584,15 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                 : "bg-[#09090b] border-[#27272a] hover:border-[#3f3f46]"
                                         )}
                                     >
-                                        {/* Risk Badge */}
+                                        {/* Risk / Retention Badge */}
                                         {type.risk !== 'neutral' && (
                                             <div className={cn(
                                                 "absolute top-2 right-2 px-1.5 py-0.5 rounded text-[7px] font-bold uppercase tracking-widest border",
-                                                type.risk === 'high' ? "bg-destructive/15 border-destructive/30 text-destructive-text" : "bg-primary/10 border-primary/20 text-primary"
+                                                type.risk === 'retention'
+                                                    ? "bg-amber-500/15 border-amber-500/30 text-amber-300"
+                                                    : "bg-primary/10 border-primary/20 text-primary"
                                             )}>
-                                                {type.risk === 'high' ? 'Destructive' : 'Safe'}
+                                                {type.risk === 'retention' ? 'Source Retained' : 'Safe'}
                                             </div>
                                         )}
 
@@ -599,7 +601,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                             className={cn(
                                                 "text-2xl mb-2 block",
                                                 jobType === type.id
-                                                    ? (type.risk === 'high' ? 'text-destructive-text' : 'text-primary')
+                                                    ? (type.risk === 'retention' ? 'text-amber-300' : 'text-primary')
                                                     : "text-[#a1a1aa] group-hover:text-white"
                                             )}
                                         />
@@ -609,7 +611,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                         {jobType === type.id && (
                                             <div className={cn(
                                                 "text-[10px] leading-relaxed border-t pt-2 animate-in fade-in slide-in-from-top-1 font-medium",
-                                                type.risk === 'high' ? "text-destructive/90 border-destructive/10" : "text-primary/90 border-primary/10"
+                                                type.risk === 'retention' ? "text-amber-200/90 border-amber-500/20" : "text-primary/90 border-primary/10"
                                             )}>
                                                 {type.detail}
                                             </div>
@@ -1223,7 +1225,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                         <div>
                                             <div className="text-[10px] font-bold text-amber-300 uppercase tracking-widest mb-1">Archive Policy Confirmation</div>
                                             <p className="text-[10px] text-amber-200/90 leading-relaxed font-medium">
-                                                I authorize the Archive policy and record operator acknowledgment. Automatic source deletion is currently disabled under fail-closed safety (source files are retained with audit warnings after verification; manual cleanup is required).
+                                                I authorize the Archive policy and acknowledge that automatic source deletion is currently disabled for safety (to prevent deleting files modified or replaced during backup). Unlike a Move workflow, verified source files remain on disk with audit retention warnings until manually cleaned up.
                                             </p>
                                         </div>
                                     </label>

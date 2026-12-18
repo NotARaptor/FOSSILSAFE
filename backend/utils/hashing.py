@@ -10,34 +10,35 @@ class AuditSigner:
     """
     Handles Ed25519 signing and verification for audit logs.
     """
-    def __init__(self, key_path: str = None):
-        self.key_path = key_path or os.getenv('FOSSIL_SAFE_AUDIT_KEY_PATH', "/etc/fossilsafe/audit_key.pem")
+    def __init__(self, key_path: str = None, *, create=True):
+        config = os.getenv("FOSSILSAFE_CONFIG_PATH", "/etc/fossilsafe/config.json")
+        self.key_path = key_path or os.getenv("FOSSIL_SAFE_AUDIT_KEY_PATH") or os.path.join(
+            os.path.dirname(config), "audit_key.pem")
         self._private_key = None
         self._public_key = None
-        self._load_keys()
+        self._load_keys(create)
 
-    def _load_keys(self):
+    def _load_keys(self, create):
         """Load or generate Ed25519 keys for signing."""
         try:
             if os.path.exists(self.key_path):
                 with open(self.key_path, "rb") as f:
                     self._private_key = serialization.load_pem_private_key(f.read(), password=None)
                 self._public_key = self._private_key.public_key()
-            else:
-                # Generate new key if it doesn't exist
-                os.makedirs(os.path.dirname(self.key_path), exist_ok=True)
-                self._private_key = ed25519.Ed25519PrivateKey.generate()
-                self._public_key = self._private_key.public_key()
-                
-                with open(self.key_path, "wb") as f:
-                    f.write(self._private_key.private_bytes(
-                        encoding=serialization.Encoding.PEM,
-                        format=serialization.PrivateFormat.PKCS8,
-                        encryption_algorithm=serialization.NoEncryption()
-                    ))
-                os.chmod(self.key_path, 0o600)
-        except Exception as e:
-            print(f"Failed to load/generate audit keys: {e}")
+            elif create:
+                directory = os.path.dirname(self.key_path) or "."
+                os.makedirs(directory, exist_ok=True)
+                key = ed25519.Ed25519PrivateKey.generate()
+                with open(self.key_path, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+                    f.write(key.private_bytes(
+                        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                        serialization.NoEncryption()))
+                    f.flush()
+                    os.fsync(f.fileno())
+                self._private_key = key
+                self._public_key = key.public_key()
+        except (OSError, ValueError, TypeError):
+            self._private_key = self._public_key = None
 
     def sign(self, data: str) -> str:
         """Sign data and return hex signature."""

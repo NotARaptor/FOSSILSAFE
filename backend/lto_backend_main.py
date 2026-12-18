@@ -49,6 +49,7 @@ import base64
 import sqlite3
 import sys
 from backend.library_manager import LibraryManager
+from backend.version import appliance_version
 import importlib.util
 import stat
 import jinja2
@@ -215,7 +216,7 @@ def api_status_compat():
     return jsonify({
         "success": True,
         "setup_complete": setup_complete,
-        "version": "1.0.0",
+        "version": appliance_version(),
         "status": "online",
         "library_online": library_online,
         "library_error": library_error,
@@ -244,10 +245,13 @@ else:
         app.secret_key = secrets.token_bytes(32)
 
 # Components will be initialized later by initialize_app() or initialize_controllers()
+from backend.utils.socketio_auth import (
+    authorized_socketio_sids as _authorized_socketio_sids,
+    auth_lock as _auth_lock,
+    emit_authorized_socketio_event as _shared_emit_socketio,
+)
 socketio = None
 _socketio_handlers_registered = False
-_authorized_socketio_sids = set()
-_auth_lock = threading.Lock()
 db = None
 db_unavailable_reason = None
 source_manager = None
@@ -1101,7 +1105,7 @@ def validate_smb_path(path: str) -> tuple:
         return False, "SMB path contains invalid characters"
     return True, None
 
-from backend.utils.validation import validate_job_name, validate_barcode, validate_tape_identifier
+from backend.utils.validation import validate_job_name, validate_barcode, validate_tape_identifier, validate_data_tape_eligibility
 
 def is_verification_enabled() -> bool:
     """Global verify-after-write toggle (default enabled)."""
@@ -1555,7 +1559,9 @@ def _is_authorized_request(req, auth_payload=None) -> bool:
 
 
 def _socketio_auth_required() -> bool:
-    return os.environ.get('FOSSILSAFE_REQUIRE_API_KEY', 'true').lower() not in ('0', 'false', 'no')
+    if bool(app.config.get('TESTING')):
+        return os.environ.get('FOSSILSAFE_REQUIRE_API_KEY', 'true').lower() not in ('0', 'false', 'no')
+    return True
 
 
 def _is_socketio_authorized(auth_payload=None) -> bool:
@@ -1599,25 +1605,7 @@ def _emit_socketio_event(event: str, payload) -> None:
     Safely emit Socket.IO events.
     If auth is required, ONLY emit to authorized SIDs individually.
     """
-    if not socketio:
-        return
-        
-    if _socketio_auth_required():
-        # NEVER call global emit if auth is required
-        # Iterate over authorized SIDs and emit to them individually
-        with _auth_lock: # Assuming there might be a lock for this set, but let's check
-            authorized_sids = list(_authorized_socketio_sids)
-            
-        for sid in authorized_sids:
-            try:
-                socketio.emit(event, payload, to=sid)
-            except Exception as e:
-                # If a SID is stale or disconnected, it might fail; we can remove it
-                # but let's be safe and just log it minimally or ignore
-                pass
-    else:
-        # Public broadcast allowed only if auth disabled (e.g. dev mode)
-        socketio.emit(event, payload)
+    _shared_emit_socketio(socketio, event, payload, auth_required=_socketio_auth_required())
 
 
 @app.before_request
@@ -1666,6 +1654,20 @@ def _require_api_key():
             # Valid session found - allow request
             g.session = current_session
             return None
+        pending_session = auth_manager.validate_session(token, allow_pending_2fa=True)
+        if pending_session and not pending_session.has_2fa:
+            g.session = pending_session
+            g.pending_2fa = True
+            if request.path in ('/api/auth/2fa/verify', '/api/auth/me', '/api/auth/logout'):
+                return None
+            return jsonify({
+                'success': False,
+                'require_2fa': True,
+                'error': {
+                    'code': '2FA_REQUIRED',
+                    'message': 'Two-factor authentication verification required',
+                },
+            }), 403
 
 
     if not request.path.startswith('/api/'):
@@ -1856,6 +1858,9 @@ def get_schedules():
 def create_schedule():
     try:
         data = request.json
+        ok, reason = validate_data_tape_eligibility(data.get("tapes", []), db, "schedule")
+        if not ok:
+            return error_response(message=reason, status_code=400)
         valid, error = validate_job_name(data.get('name'))
         if not valid:
             return jsonify({'success': False, 'error': error}), 400
@@ -1947,6 +1952,11 @@ def create_schedule():
 @require_role('operator')
 def toggle_schedule(schedule_id):
     try:
+        schedule = db.get_schedule(schedule_id)
+        if schedule and not schedule.get("enabled"):
+            ok, reason = validate_data_tape_eligibility(schedule.get("tapes", []), db, "schedule")
+            if not ok:
+                return error_response(message=reason, status_code=400)
         db.toggle_schedule(schedule_id)
         scheduler.reload_schedules()
         return success_response(message="Schedule toggled")
@@ -2002,6 +2012,11 @@ def update_schedule_route(schedule_id):
         existing_schedule = db.get_schedule(schedule_id)
         if not existing_schedule:
             return error_response(message="Schedule not found", status_code=404)
+
+        if "tapes" in data or data.get("enabled"):
+            ok, reason = validate_data_tape_eligibility(data.get("tapes", existing_schedule.get("tapes", [])), db, "schedule")
+            if not ok:
+                return error_response(message=reason, status_code=400)
 
         if 'job_type' in data:
             jt = str(data['job_type'] or 'backup').strip().lower()
@@ -2417,6 +2432,8 @@ def rescan_tape_catalog():
             return error_response(message="barcode is required", code="missing_parameter", status_code=400)
 
         valid, error = validate_tape_identifier(barcode)
+        if valid:
+            valid, error = validate_data_tape_eligibility([barcode], db, "data")
         if not valid:
             return error_response(message=error, code="invalid_barcode", status_code=400)
 
@@ -4591,6 +4608,8 @@ def initialize_single_tape(barcode):
         )
         
         valid, error = validate_tape_identifier(barcode)
+        if valid:
+            valid, error = validate_data_tape_eligibility([barcode], db, "data")
         if not valid:
             return jsonify({'success': False, 'error': error}), 400
 
@@ -4701,6 +4720,8 @@ def initialize_all_tapes():
 
         for barcode in tapes:
             valid, error = validate_tape_identifier(barcode)
+            if valid:
+                valid, error = validate_data_tape_eligibility([barcode], db, "data")
             if not valid:
                 return jsonify({'success': False, 'error': error}), 400
             active_job = _tape_in_active_job(barcode)
@@ -4816,8 +4837,9 @@ def initialize_app(config=None):
             app.config['SECRET_KEY'] = os.environ.get('FLASK_SECRET_KEY', os.urandom(32).hex())
         app.config['WTF_CSRF_TIME_LIMIT'] = None  # Consistent with audit recommendation
         
-        # Use ProxyFix to handle X-Forwarded-For correctly behind Nginx
-        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
+        # Use ProxyFix outermost to handle X-Forwarded-* headers behind Nginx
+        if not isinstance(app.wsgi_app, ProxyFix):
+            app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
         
         # Disable SSL strictness for dev/test to allow HTTP
         app.config['WTF_CSRF_SSL_STRICT'] = True
@@ -5047,8 +5069,15 @@ def initialize_socketio():
     global socketio, _socketio_handlers_registered
     
     if socketio is None:
+        if isinstance(app.wsgi_app, ProxyFix):
+            app.wsgi_app = app.wsgi_app.app
         socketio = SocketIO(app, cors_allowed_origins=_get_cors_origins(), async_mode='threading')
+        socketio._fossilsafe_scoped = True
         app.socketio = socketio
+        if not isinstance(app.wsgi_app, ProxyFix):
+            app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
+        if spanning_manager is not None:
+            spanning_manager.socketio = socketio
 
     if not _socketio_handlers_registered:
         register_socketio_handlers(socketio)
@@ -5080,6 +5109,7 @@ def _initialize_dependent_services(tape_ctrl):
     tape_controller = tape_ctrl
     if spanning_manager:
         spanning_manager.tape_controller = tape_ctrl
+        spanning_manager.socketio = socketio
     
     duplication_engine = TapeDuplicationEngine(db, tape_controller, smb_client, socketio, library_manager=library_manager)
     streaming_pipeline = StreamingBackupPipeline(

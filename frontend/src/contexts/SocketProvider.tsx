@@ -12,28 +12,33 @@ interface AuthPingResponse {
 }
 
 export const SocketProvider: React.FC<SocketProviderProps> = ({ children }) => {
-    const { token } = useAuth();
-    const [socketEntry, setSocketEntry] = useState<{ token: string; socket: Socket } | null>(null);
+    const { token, user, isAuthenticated } = useAuth();
+    const [socketEntry, setSocketEntry] = useState<{ sessionKey: string; socket: Socket } | null>(null);
     const [isConnected, setIsConnected] = useState(false);
 
+    const sessionKey = isAuthenticated && user
+        ? (token ? `token:${token}` : `cookie:${user.id}`)
+        : null;
+
     useEffect(() => {
-        if (!token) {
+        if (!sessionKey) {
             return;
         }
 
         let cancelled = false;
         // In production, Nginx proxies /socket.io/ on the same origin.
-        // Include polling fallback for Gunicorn gthread deployments and send the token during handshake.
+        // Send credentials for cookie-only SSO sessions and optional Bearer token when present.
         const socketInstance = io({
             path: '/socket.io/',
             transports: ['polling', 'websocket'],
-            auth: { token },
+            withCredentials: true,
+            ...(token ? { auth: { token } } : {}),
             autoConnect: true,
             reconnectionAttempts: 5,
         });
 
         socketInstance.on('connect', () => {
-            socketInstance.emit('auth_ping', { token }, (response: AuthPingResponse | undefined) => {
+            socketInstance.emit('auth_ping', token ? { token } : {}, (response: AuthPingResponse | undefined) => {
                 if (!cancelled) {
                     setIsConnected(Boolean(response?.ok));
                 }
@@ -54,7 +59,7 @@ export const SocketProvider: React.FC<SocketProviderProps> = ({ children }) => {
 
         queueMicrotask(() => {
             if (!cancelled) {
-                setSocketEntry({ token, socket: socketInstance });
+                setSocketEntry({ sessionKey, socket: socketInstance });
             }
         });
 
@@ -63,9 +68,9 @@ export const SocketProvider: React.FC<SocketProviderProps> = ({ children }) => {
             socketInstance.disconnect();
             setIsConnected(false);
         };
-    }, [token]);
+    }, [sessionKey, token]);
 
-    const activeSocket = token && socketEntry?.token === token ? socketEntry.socket : null;
+    const activeSocket = sessionKey && socketEntry?.sessionKey === sessionKey ? socketEntry.socket : null;
 
     return (
         <SocketContext.Provider value={{ socket: activeSocket, isConnected: Boolean(activeSocket) && isConnected }}>

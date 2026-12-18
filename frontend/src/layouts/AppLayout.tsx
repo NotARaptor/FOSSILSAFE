@@ -1,5 +1,6 @@
 import { Link, Outlet, useLocation, useNavigate } from "react-router-dom"
-import React, { useState, useEffect } from "react"
+import React, { useState, useEffect, useCallback, useId } from "react"
+import { createPortal } from "react-dom"
 import { cn } from "@/lib/utils"
 import { api, ApiResponse, SystemInfo, Tape, Job, Drive } from "@/lib/api"
 import HelpSystem from "@/components/HelpSystem"
@@ -11,17 +12,63 @@ import { formatStorageBytes, isActiveJobStatus } from "@/lib/format"
 import { isCleaningTape, isPlaceholderTape } from "@/lib/media"
 import { AppIcon } from "@/components/ui/AppIcon"
 
-const NavLink = ({ to, icon, label, onNavigate }: { to: string; icon: string; label: string; onNavigate?: () => void }) => {
+const ROUTE_TO_HELP_SECTION: Record<string, string> = {
+    '/': 'dashboard',
+    '/jobs': 'jobs',
+    '/schedules': 'schedules',
+    '/tapes': 'tapes',
+    '/restore': 'restore',
+    '/recovery': 'recovery',
+    '/equipment': 'equipment',
+    '/self-test': 'diagnostics',
+    '/backup-sets': 'backup-sets',
+    '/settings': 'settings',
+};
+
+interface RailTooltipState {
+    id: string;
+    label: string;
+    top: number;
+    left: number;
+}
+
+const NavLink = ({
+    to,
+    icon,
+    label,
+    onNavigate,
+    onShowTooltip,
+    onHideTooltip,
+    activeTooltipId,
+}: {
+    to: string;
+    icon: string;
+    label: string;
+    onNavigate?: () => void;
+    onShowTooltip: (id: string, label: string, el: HTMLElement) => void;
+    onHideTooltip: (id: string) => void;
+    activeTooltipId?: string;
+}) => {
     const location = useLocation();
     const isActive = location.pathname === to;
+    const tooltipId = useId();
+    const describedBy = activeTooltipId === tooltipId ? tooltipId : undefined;
 
     return (
         <Link
             to={to}
             aria-label={label}
-            onClick={onNavigate}
+            aria-describedby={describedBy}
+            onClick={() => {
+                onHideTooltip(tooltipId);
+                onNavigate?.();
+            }}
+            onMouseEnter={(e) => onShowTooltip(tooltipId, label, e.currentTarget)}
+            onMouseLeave={() => onHideTooltip(tooltipId)}
+            onFocus={(e) => onShowTooltip(tooltipId, label, e.currentTarget)}
+            onBlur={() => onHideTooltip(tooltipId)}
             className={cn(
-                "h-10 w-full flex items-center justify-start md:justify-center gap-3 md:gap-0 px-3 md:px-0 rounded-md transition-all relative group",
+                "h-10 shrink-0 w-full flex items-center justify-start md:justify-center gap-3 md:gap-0 px-3 md:px-0 rounded-md transition-all relative focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60",
                 isActive
                     ? "bg-primary/10 text-primary border border-primary/20"
                     : "text-muted-foreground hover:text-foreground hover:bg-white/5"
@@ -29,9 +76,6 @@ const NavLink = ({ to, icon, label, onNavigate }: { to: string; icon: string; la
         >
             <AppIcon name={icon} className="text-[20px]" />
             <span className="md:hidden text-xs font-semibold tracking-wide">{label}</span>
-            <div className="hidden md:block absolute left-14 ml-2 px-2 py-1 bg-[#121214] border border-[#27272a] rounded text-[10px] uppercase font-bold text-white opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none whitespace-nowrap z-50 shadow-xl">
-                {label}
-            </div>
         </Link>
     )
 }
@@ -97,6 +141,7 @@ const SystemTicker = React.memo(({ stats, paused }: { stats: TickerStatItem[]; p
 
 export default function AppLayout() {
     const navigate = useNavigate();
+    const location = useLocation();
     const { isDemoMode } = useDemoMode();
     const { socket } = useSocket();
     const { showToast } = useToast();
@@ -108,6 +153,59 @@ export default function AppLayout() {
     const [tickerPaused, setTickerPaused] = useState(false);
     const [tapeChangeAlert, setTapeChangeAlert] = useState<{ barcode?: string; message?: string } | null>(null);
     const [stats, setStats] = useState<TickerStatItem[]>(Array(7).fill({ label: 'LOADING', value: '---', icon: 'refresh' }));
+    const [railTooltip, setRailTooltip] = useState<RailTooltipState | null>(null);
+    const manualTooltipId = useId();
+    const contextualHelpSection = ROUTE_TO_HELP_SECTION[location.pathname] ?? 'getting-started';
+
+    const showRailTooltip = useCallback((id: string, label: string, el: HTMLElement) => {
+        if (typeof window !== 'undefined' && window.innerWidth < 768) {
+            return;
+        }
+        const rect = el.getBoundingClientRect();
+        setRailTooltip({
+            id,
+            label,
+            top: rect.top + rect.height / 2,
+            left: rect.right + 10,
+        });
+    }, []);
+
+    const hideRailTooltip = useCallback((id?: string) => {
+        setRailTooltip((prev) => {
+            if (!prev) return null;
+            if (id && prev.id !== id) return prev;
+            return null;
+        });
+    }, []);
+
+    useEffect(() => {
+        const handleWindowKey = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') {
+                setRailTooltip(null);
+                return;
+            }
+            if (e.key === '?' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+                const target = e.target as HTMLElement | null;
+                const tag = target?.tagName?.toLowerCase();
+                if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+                    return;
+                }
+                if (document.querySelector('[role="dialog"]')) {
+                    return;
+                }
+                e.preventDefault();
+                setRailTooltip(null);
+                setShowHelp(true);
+            }
+        };
+        const handleResize = () => setRailTooltip(null);
+        window.addEventListener('keydown', handleWindowKey);
+        window.addEventListener('resize', handleResize);
+        return () => {
+            window.removeEventListener('keydown', handleWindowKey);
+            window.removeEventListener('resize', handleResize);
+        };
+    }, []);
 
     useEffect(() => {
         if (!socket) return;
@@ -290,28 +388,37 @@ export default function AppLayout() {
                 </div>
 
                 {/* Navigation */}
-                <nav className="flex flex-col gap-1.5 w-full px-2 overflow-y-auto custom-scrollbar">
-                    <NavLink to="/" icon="grid_view" label="Dashboard" onNavigate={() => setMobileMenuOpen(false)} />
-                    <NavLink to="/jobs" icon="list_alt" label="Jobs" onNavigate={() => setMobileMenuOpen(false)} />
-                    <NavLink to="/schedules" icon="calendar_month" label="Schedules" onNavigate={() => setMobileMenuOpen(false)} />
-                    <NavLink to="/tapes" icon="hard_drive" label="Tapes" onNavigate={() => setMobileMenuOpen(false)} />
-                    <NavLink to="/restore" icon="settings_backup_restore" label="Restore" onNavigate={() => setMobileMenuOpen(false)} />
-                    <NavLink to="/recovery" icon="medical_services" label="Disaster Recovery" onNavigate={() => setMobileMenuOpen(false)} />
-                    <NavLink to="/equipment" icon="inventory_2" label="Equipment" onNavigate={() => setMobileMenuOpen(false)} />
-                    <NavLink to="/self-test" icon="content_paste_search" label="Self-Test" onNavigate={() => setMobileMenuOpen(false)} />
-                    <NavLink to="/backup-sets" icon="account_tree" label="Backup Sets" onNavigate={() => setMobileMenuOpen(false)} />
-                    <NavLink to="/settings" icon="settings" label="Settings" onNavigate={() => setMobileMenuOpen(false)} />
+                <nav
+                    onScroll={() => setRailTooltip(null)}
+                    className="flex flex-col gap-1.5 w-full px-2 overflow-y-auto custom-scrollbar"
+                >
+                    <NavLink to="/" icon="grid_view" label="Dashboard" onNavigate={() => setMobileMenuOpen(false)} onShowTooltip={showRailTooltip} onHideTooltip={hideRailTooltip} activeTooltipId={railTooltip?.id} />
+                    <NavLink to="/jobs" icon="list_alt" label="Jobs" onNavigate={() => setMobileMenuOpen(false)} onShowTooltip={showRailTooltip} onHideTooltip={hideRailTooltip} activeTooltipId={railTooltip?.id} />
+                    <NavLink to="/schedules" icon="calendar_month" label="Schedules" onNavigate={() => setMobileMenuOpen(false)} onShowTooltip={showRailTooltip} onHideTooltip={hideRailTooltip} activeTooltipId={railTooltip?.id} />
+                    <NavLink to="/tapes" icon="hard_drive" label="Tapes" onNavigate={() => setMobileMenuOpen(false)} onShowTooltip={showRailTooltip} onHideTooltip={hideRailTooltip} activeTooltipId={railTooltip?.id} />
+                    <NavLink to="/restore" icon="settings_backup_restore" label="Restore" onNavigate={() => setMobileMenuOpen(false)} onShowTooltip={showRailTooltip} onHideTooltip={hideRailTooltip} activeTooltipId={railTooltip?.id} />
+                    <NavLink to="/recovery" icon="medical_services" label="Disaster Recovery" onNavigate={() => setMobileMenuOpen(false)} onShowTooltip={showRailTooltip} onHideTooltip={hideRailTooltip} activeTooltipId={railTooltip?.id} />
+                    <NavLink to="/equipment" icon="inventory_2" label="Equipment" onNavigate={() => setMobileMenuOpen(false)} onShowTooltip={showRailTooltip} onHideTooltip={hideRailTooltip} activeTooltipId={railTooltip?.id} />
+                    <NavLink to="/self-test" icon="content_paste_search" label="Self-Test" onNavigate={() => setMobileMenuOpen(false)} onShowTooltip={showRailTooltip} onHideTooltip={hideRailTooltip} activeTooltipId={railTooltip?.id} />
+                    <NavLink to="/backup-sets" icon="account_tree" label="Backup Sets" onNavigate={() => setMobileMenuOpen(false)} onShowTooltip={showRailTooltip} onHideTooltip={hideRailTooltip} activeTooltipId={railTooltip?.id} />
+                    <NavLink to="/settings" icon="settings" label="Settings" onNavigate={() => setMobileMenuOpen(false)} onShowTooltip={showRailTooltip} onHideTooltip={hideRailTooltip} activeTooltipId={railTooltip?.id} />
                     <button
                         type="button"
                         aria-label="Operator Manual"
-                        onClick={() => { setMobileMenuOpen(false); setShowHelp(true); }}
-                        className="h-10 w-full flex items-center justify-start md:justify-center gap-3 md:gap-0 px-3 md:px-0 rounded-md transition-all relative group text-muted-foreground hover:text-foreground hover:bg-white/5"
+                        aria-describedby={railTooltip?.id === manualTooltipId ? manualTooltipId : undefined}
+                        onClick={() => {
+                            hideRailTooltip(manualTooltipId);
+                            setMobileMenuOpen(false);
+                            setShowHelp(true);
+                        }}
+                        onMouseEnter={(e) => showRailTooltip(manualTooltipId, 'Operator Manual', e.currentTarget)}
+                        onMouseLeave={() => hideRailTooltip(manualTooltipId)}
+                        onFocus={(e) => showRailTooltip(manualTooltipId, 'Operator Manual', e.currentTarget)}
+                        onBlur={() => hideRailTooltip(manualTooltipId)}
+                        className="h-10 shrink-0 w-full flex items-center justify-start md:justify-center gap-3 md:gap-0 px-3 md:px-0 rounded-md transition-all relative text-muted-foreground hover:text-foreground hover:bg-white/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
                     >
                         <AppIcon name="menu_book" className="text-[20px]" />
                         <span className="md:hidden text-xs font-semibold tracking-wide">Operator Manual</span>
-                        <div className="hidden md:block absolute left-14 ml-2 px-2 py-1 bg-[#121214] border border-[#27272a] rounded text-[10px] uppercase font-bold text-white opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none whitespace-nowrap z-50 shadow-xl">
-                            MANUAL
-                        </div>
                     </button>
                 </nav>
 
@@ -378,7 +485,20 @@ export default function AppLayout() {
                         </h1>
                     </div>
 
-                    <div className="flex items-center gap-4 shrink-0">
+                    <div className="flex items-center gap-3 sm:gap-4 shrink-0">
+                        <button
+                            type="button"
+                            aria-label="Open contextual operator manual"
+                            title="Open Operator Manual for this page (?)"
+                            onClick={() => {
+                                setRailTooltip(null);
+                                setShowHelp(true);
+                            }}
+                            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#27272a] bg-[#121214] text-[#a1a1aa] hover:text-white hover:border-[#3f3f46] transition-colors text-[10px] font-bold uppercase tracking-wider focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+                        >
+                            <AppIcon name="help" className="text-sm text-primary" />
+                            <span className="hidden sm:inline">Manual</span>
+                        </button>
                         {/* Status Pill - Dynamic based on actual system health */}
                         <div className={cn("flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full border shrink-0", getStatusConfig(systemStatus).bgClass)}>
                             <div className={cn("size-2 rounded-full animate-pulse", getStatusConfig(systemStatus).dotClass)}></div>
@@ -445,9 +565,26 @@ export default function AppLayout() {
                     onClick={() => setShowUserMenu(false)}
                 />
             )}
+            {railTooltip && typeof document !== 'undefined' && createPortal(
+                <div
+                    id={railTooltip.id}
+                    role="tooltip"
+                    style={{
+                        top: `${railTooltip.top}px`,
+                        left: `${railTooltip.left}px`,
+                        transform: 'translateY(-50%)',
+                    }}
+                    className="hidden md:block fixed px-2.5 py-1 bg-[#121214] border border-[#27272a] rounded text-[10px] uppercase font-bold tracking-wider text-white pointer-events-none whitespace-nowrap z-[60] shadow-xl"
+                >
+                    {railTooltip.label}
+                </div>,
+                document.body
+            )}
             <HelpSystem
                 isOpen={showHelp}
                 onClose={() => setShowHelp(false)}
+                initialSection={contextualHelpSection}
+                currentRoute={location.pathname}
             />
         </div>
     )

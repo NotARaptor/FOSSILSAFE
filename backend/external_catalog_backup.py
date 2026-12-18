@@ -466,7 +466,7 @@ class ExternalCatalogBackup:
             is_valid, message = verify_catalog(catalog_data, allow_external=allow_external)
             trust_level = get_trust_level(catalog_data, allow_external=allow_external)
 
-            if trust_level == 'untrusted' and not allow_untrusted:
+            if not is_valid and not (allow_untrusted and trust_level == 'unsigned'):
                 logger.error(f"Refusing DR restore from untrusted catalog on {tape_barcode}: {message}")
                 return False, f"Catalog signature verification failed: {message}", None
 

@@ -1,0 +1,22 @@
+[Unit]
+Description=FossilSafe supervised offline media acceptance %i
+After=fossilsafe.service
+ConditionPathExists=/run/fossilsafe-acceptance/%i.json
+
+[Service]
+Type=exec
+UMask=0077
+Environment=PYTHONNOUSERSITE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WorkingDirectory=/opt/fossilsafe-acceptance
+ExecStart=/opt/fossilsafe/venv/bin/python -B /opt/fossilsafe-acceptance/run.py /var/lib/fossilsafe-acceptance/%i --physical-approval /run/fossilsafe-acceptance/%i.json
+Restart=no
+KillMode=mixed
+KillSignal=SIGTERM
+FinalKillSignal=SIGKILL
+RuntimeMaxSec=8h
+TimeoutStopSec=1800
+StandardOutput=journal
+StandardError=journal
+

@@ -193,7 +193,31 @@ def is_cleaning_barcode(barcode: str) -> bool:
     cleaned = str(barcode or "").strip().upper()
     if not cleaned:
         return False
-    return cleaned.startswith("CLN") or cleaned.endswith("CU")
+    return cleaned.startswith("CLN") or cleaned.endswith(("CU", "CLN", "CLEAN"))
+
+
+def is_cleaning_media(tape, barcode=None):
+    """Treat any positive label or inventory signal as maintenance-only."""
+    if is_cleaning_barcode(barcode):
+        return True
+    if not isinstance(tape, Mapping):
+        return False
+    return (is_cleaning_barcode(tape.get("barcode"))
+            or any(tape.get(k) in (True, 1, "1", "true", "True")
+                   for k in ("is_cleaning_tape", "is_cleaning", "is_cleaning_media"))
+            or any(str(tape.get(k, "")).strip().lower() in ("cleaning", "cleaning tape", "cleaning cartridge", "cleaner")
+                   for k in ("type", "media_type", "status")))
+
+
+def cleaning_cartridge(barcode, db=None):
+    if is_cleaning_barcode(barcode):
+        return True
+    if db is None or not barcode:
+        return False
+    code = str(barcode).strip()
+    if is_cleaning_media(db.get_tape(code)):
+        return True
+    return code != code.upper() and is_cleaning_media(db.get_tape(code.upper()))
 
 
 def validate_data_tape_eligibility(
@@ -209,17 +233,26 @@ def validate_data_tape_eligibility(
         barcode = str(raw or "").strip()
         if not barcode:
             return False, "Empty tape barcode or drive placeholder is not eligible"
+        if not isinstance(raw, str):
+            return False, "Tape barcodes must be strings"
         if is_cleaning_barcode(barcode):
             return False, f"Cleaning cartridge {barcode} is not eligible for {operation} operations"
         if db is not None:
             try:
                 tape = db.get_tape(barcode)
+                if barcode != barcode.upper() and is_cleaning_media(db.get_tape(barcode.upper())):
+                    return False, f"Cleaning cartridge {barcode} is not eligible for {operation} operations"
             except Exception:
-                tape = None
+                return False, "Unable to verify tape eligibility"
             if isinstance(tape, Mapping):
-                if tape.get("is_cleaning_tape"):
+                if is_cleaning_media(tape):
                     return False, f"Cleaning cartridge {barcode} is not eligible for {operation} operations"
                 if tape.get("is_placeholder") or tape.get("status") in ("empty", "error", "offline"):
                     return False, f"Tape {barcode} is in ineligible status '{tape.get('status')}'"
+                if operation in ("backup", "archive"):
+                    if tape.get("status") == "reserved" and tape.get("reserved_by_job") is not None:
+                        return False, f"Tape {barcode} is currently reserved by job {tape.get('reserved_by_job')}"
+                    if tape.get("status") == "full":
+                        return False, f"Tape {barcode} is marked full and cannot accept new {operation} writes"
 
     return True, None

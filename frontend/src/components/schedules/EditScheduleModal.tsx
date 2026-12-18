@@ -100,7 +100,7 @@ export default function EditScheduleModal({ isOpen, onClose, onSuccess, schedule
             return
         }
         if (jobType === 'archive' && !confirmArchiveDelete) {
-            setError('Please confirm source file deletion after verification for Archive schedules.')
+            setError('Please confirm the Archive policy acknowledgment (automatic source deletion is disabled; source files are retained with warnings for manual cleanup).')
             return
         }
 

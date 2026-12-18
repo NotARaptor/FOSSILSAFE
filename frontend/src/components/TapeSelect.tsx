@@ -1,7 +1,7 @@
 import { useState, useMemo } from "react"
 import { cn } from "@/lib/utils"
 import { Tape } from "@/lib/api"
-import { isPlaceholderTape } from "@/lib/media"
+import { isCleaningTape, isPlaceholderTape } from "@/lib/media"
 import { Search, Inbox, Check, Disc, CassetteTape, ShieldAlert } from "lucide-react"
 
 interface TapeSelectProps {
@@ -16,7 +16,7 @@ export function TapeSelect({ tapes, selectedBarcode, onSelect, filter, className
     const [search, setSearch] = useState("")
 
     const filteredTapes = useMemo(() => {
-        let result = (tapes || []).filter(t => !isPlaceholderTape(t))
+        let result = (tapes || []).filter(t => !isPlaceholderTape(t) && !isCleaningTape(t))
 
         if (filter) {
             result = result.filter(filter)

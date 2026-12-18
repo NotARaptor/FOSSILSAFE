@@ -82,6 +82,7 @@ class FossilSafeAPI:
                     return {"text": body}
                     
         except urllib.error.HTTPError as e:
+            err_json = {}
             msg = e.reason
             try:
                 err_body = e.read().decode('utf-8')
@@ -89,17 +90,49 @@ class FossilSafeAPI:
                 msg = err_json.get('error') or err_json.get('message') or msg
             except: pass
             
+            if path == "/api/auth/login":
+                if e.code == 401 and isinstance(err_json, dict) and err_json.get("require_2fa"):
+                    return {"require_2fa": True}
+                raise click.ClickException(f"FossilSafe login failed (HTTP {e.code}). Check your web account and 2FA code.")
+            if getattr(self, "interactive", False):
+                if e.code == 401:
+                    raise click.ClickException("Authentication failed or session expired. Sign in again.")
+                raise ValueError(f"HTTP {e.code} • {msg}")
             if e.code == 401:
                 click.secho("Error: Unauthorized. Check FOSSILSAFE_API_KEY.", fg="red", err=True)
             else:
                 click.secho(f"Error ({e.code}): {msg}", fg="red", err=True)
             sys.exit(1)
         except urllib.error.URLError as e:
+            if getattr(self, "interactive", False):
+                raise click.ClickException(f"Cannot reach the appliance: {e.reason}")
             click.secho(f"Error: Could not connect to {self.base_url}. Is the backend running? Reason: {e.reason}", fg="red", err=True)
             sys.exit(1)
         except Exception as e:
             click.secho(f"Error: {e}", fg="red", err=True)
             sys.exit(1)
+
+    def download(self, path, params, file):
+        url = self.base_url + "/api" + path + "?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(url, headers=self.headers)
+        with self._opener.open(req, timeout=60) as response:
+            with open(file, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
+                import shutil
+                shutil.copyfileobj(response, out)
+
+    def upload_chunk(self, session, offset, chunk):
+        import secrets
+        boundary = secrets.token_hex(24)
+        data = (f'--{boundary}\r\nContent-Disposition: form-data; name="offset"\r\n\r\n{offset}\r\n'
+                f'--{boundary}\r\nContent-Disposition: form-data; name="chunk"; filename="part"\r\n'
+                'Content-Type: application/octet-stream\r\n\r\n').encode() + chunk + f"\r\n--{boundary}--\r\n".encode()
+        headers = dict(self.headers)
+        headers["Content-Type"] = "multipart/form-data; boundary=" + boundary
+        req = urllib.request.Request(f"{self.base_url}/api/uploads/chunk/{session}", headers=headers, data=data)
+        with self._opener.open(req, timeout=60) as response:
+            result = json.load(response)
+            if not result.get("success") or result["data"]["uploaded_size"] != offset + len(chunk):
+                raise ValueError("Staging offset mismatch")
 
 class FossilSafeTUI:
     def __init__(self, api: 'FossilSafeAPI'):
@@ -117,6 +150,7 @@ class FossilSafeTUI:
             Layout(name="left", ratio=2),
             Layout(name="right", ratio=1)
         )
+        layout["right"].split(Layout(name="health"), Layout(name="hardware"))
         return layout
 
     def render_header(self) -> Panel:
@@ -124,32 +158,45 @@ class FossilSafeTUI:
         grid.add_column(justify="left", ratio=1)
         grid.add_column(justify="right")
         grid.add_row(
-            "[b]FOSSILSAFE[/b] | [dim]Unified Control Dashboard[/dim]",
+            Text(" FOSSILSAFE   /   Live dashboard", "bold bright_green"),
             datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         )
-        return Panel(grid, style="white on blue", box=ROUNDED)
+        return Panel(grid, border_style="green", box=ROUNDED)
 
     def render_system_health(self) -> Panel:
         try:
-            # We use a shorter timeout for the TUI to keep it responsive
-            res = self.api.request("GET", "/api/healthz")
-            data = res.get('data') or res
-            ok = (res.get('status') == 'healthy') or (res.get('success') is True) or bool(data.get('ok'))
-            status_text = "[bold green]HEALTHY[/bold green]" if ok else "[bold red]UNHEALTHY[/bold red]"
-            
+            health_res = self.api.request("GET", "/api/healthz")
+            status_res = self.api.request("GET", "/api/status")
+            ok = health_res.get("status") == "healthy"
+            status_text = Text("HEALTHY" if ok else "UNHEALTHY", "bold bright_green" if ok else "bold red")
+            uptime_val = status_res.get("uptime")
+            if uptime_val is None:
+                try:
+                    uptime_val = self.api.request("GET", "/api/system/info").get("uptime")
+                except (Exception, SystemExit):
+                    uptime_val = None
+            uptime_str = "Unavailable"
+            if isinstance(uptime_val, (int, float)) and 0 <= uptime_val < 10**12:
+                days, rest = divmod(int(uptime_val), 86400)
+                hours, rest = divmod(rest, 3600)
+                minutes, seconds = divmod(rest, 60)
+                uptime_str = (f"{days}d " if days else "") + f"{hours:02}:{minutes:02}:{seconds:02}"
+            version = (status_res.get('version') if isinstance(status_res, dict) else None) or 'unknown'
+
             table = Table.grid(padding=(0, 1))
             table.add_row("Status:", status_text)
-            table.add_row("Uptime:", f"{data.get('uptime', 0):.1f}s")
-            table.add_row("API Version:", data.get('version', 'unknown'))
-            return Panel(table, title="[b]System Health[/b]", border_style="cyan", box=ROUNDED)
-        except:
-            return Panel("Backend Connection Lost", title="[b]System Health[/b]", border_style="red", box=ROUNDED)
+            table.add_row("App uptime:", Text(uptime_str, "bold"))
+            table.add_row("API Version:", Text(str(version)))
+            return Panel(table, title=Text("System Health", "bold"), title_align="left", border_style="green", box=ROUNDED)
+        except Exception:
+            return Panel("Backend Connection Lost", title=Text("System Health", "bold"), title_align="left", border_style="red", box=ROUNDED)
 
     def render_active_jobs(self) -> Panel:
         try:
-            jobs = self.api.request("GET", "/api/jobs").get('jobs', [])
+            res = self.api.request("GET", "/api/jobs", params={"status":"active"})
+            jobs = res.get('data', {}).get('jobs', res.get('jobs', []))
             if not jobs:
-                return Panel(Align.center("\n[grey50]No active jobs in queue[/grey50]"), title="[b]Active Workflows[/b]", border_style="green", box=ROUNDED)
+                return Panel(Text("No active jobs in queue", "bright_black"), title=Text("Active Workflows", "bold"), title_align="left", border_style="green", box=ROUNDED)
             
             table = Table(box=None, expand=True)
             table.add_column("ID", style="dim")
@@ -160,77 +207,156 @@ class FossilSafeTUI:
             for j in jobs[:5]:
                 progress = j.get('progress', 0)
                 color = "green" if progress > 50 else "yellow"
+                job_type = (j.get('job_type') or j.get('type') or 'unknown').upper()
                 table.add_row(
                     str(j.get('id')),
-                    j.get('type', 'unknown').upper(),
-                    j.get('status', 'unknown'),
-                    f"[{color}]{progress}%[/{color}]"
+                    Text(job_type),
+                    Text(str(j.get('status', 'unknown'))),
+                    Text(f"{progress}%", color)
                 )
-            return Panel(table, title="[b]Active Workflows[/b]", border_style="green", box=ROUNDED)
-        except:
-            return Panel("Error fetching job list", title="[b]Active Workflows[/b]", border_style="red", box=ROUNDED)
+            return Panel(table, title=Text("Active Workflows", "bold"), title_align="left", border_style="green", box=ROUNDED)
+        except Exception:
+            return Panel("Error fetching job list", title=Text("Active Workflows", "bold"), title_align="left", border_style="red", box=ROUNDED)
+
+    def render_recent(self, count=6):
+        table = Table(box=None, expand=True, header_style="bright_cyan", padding=(0, 1))
+        for column in ("ID", "Job", "Result", "Started"):
+            table.add_column(column, no_wrap=True)
+        try:
+            response = self.api.request("GET", "/api/jobs", params={"status":"history", "limit":count})
+            jobs = response["data"]["jobs"]
+            for job in jobs[:count]:
+                result = str(job.get("status") or "unknown")
+                style = {"completed":"bright_green", "success":"bright_green", "failed":"bright_red",
+                         "warning":"yellow"}.get(result.lower(), "white")
+                start = job.get("start_time") or job.get("created_at") or "—"
+                table.add_row(Text(str(job.get("id", "—"))), Text(str(job.get("name") or job.get("job_type") or "—")),
+                              Text(result, style), Text(str(start).replace("T", " ")[:19]))
+            body = table if jobs else Text("No previous jobs", "bright_black")
+        except (Exception, SystemExit):
+            body = Text("History unavailable", "yellow")
+        return Panel(body, title=Text("Recent jobs", "bold"), title_align="left", border_style="green", box=ROUNDED)
 
     def render_hardware_summary(self) -> Panel:
         try:
-            data = self.api.request("GET", "/api/status").get('data', {})
-            drives = data.get('drives', [])
-            changers = data.get('changers', [])
+            drives_res = self.api.request("GET", "/api/drive/health")
+            libs_res = self.api.request("GET", "/api/system/libraries")
+            if drives_res.get("success") is False or libs_res.get("success") is False:
+                raise ValueError("Hardware unavailable")
+            drives_data = drives_res.get('data', drives_res)
+            drives = drives_data.get('drives', []) if isinstance(drives_data, dict) else (drives_data or [])
+            libs_raw = libs_res.get('data', [])
+            changers = libs_raw if isinstance(libs_raw, list) else (libs_raw.get('data', []) if isinstance(libs_raw, dict) else [])
             
             table = Table.grid(padding=(0, 1))
-            table.add_row("Libraries:", f"[bold]{len(changers)}[/bold]")
-            table.add_row("Drives:", f"[bold]{len(drives)}[/bold]")
-            table.add_row("", "")
+            table.add_row("Libraries:", Text(str(len(changers)), "bold"))
+            table.add_row("Drives:", Text(str(len(drives)), "bold"))
+
             
             for d in drives[:3]:
-                status = d.get('status', 'unknown')
+                status = str(d.get('status', 'unknown'))
                 color = "green" if status == "idle" else "yellow"
-                table.add_row(f"  {d.get('id', 'drive')[:10]}:", f"[{color}]{status.upper()}[/{color}]")
+                label = str(d.get('display_name') or d.get('device') or f"Drive {d.get('id', '?')}")
+                table.add_row(Text(f"{str(label)[:18]}:"), Text(status.upper(), style=color))
                 
-            return Panel(table, title="[b]Hardware Topology[/b]", border_style="magenta", box=ROUNDED)
-        except:
-            return Panel("Hardware interface offline", title="[b]Hardware Topology[/b]", border_style="red", box=ROUNDED)
+            return Panel(table, title=Text("Hardware Topology", "bold"), title_align="left", border_style="green", box=ROUNDED)
+        except (Exception, SystemExit):
+            return Panel("Hardware interface offline", title=Text("Hardware Topology", "bold"), title_align="left", border_style="red", box=ROUNDED)
 
     def render_footer(self) -> Panel:
         return Panel(
-            Align.center("[b]CTRL+C[/b] to Exit | Unified CLI Appliance Console"),
+            Align.center(Text("Ctrl+C  Exit     •     Live dashboard", "bold")),
             style="white on grey11", box=ROUNDED
         )
 
-@click.group()
+@click.group(invoke_without_command=True, no_args_is_help=False)
 @click.pass_context
 def cli(ctx):
     """FossilSafe appliance management utility."""
     base_url = os.environ.get("FOSSILSAFE_API_URL", "http://127.0.0.1:5000")
     api_key = os.environ.get("FOSSILSAFE_API_KEY")
     ctx.obj = FossilSafeAPI(base_url, api_key)
+    if ctx.invoked_subcommand is None:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise click.ClickException("Open fsafe-cli in a terminal, or use --help for script commands.")
+        run_dashboard(ctx.obj, interactive=True)
 
 @cli.command(name="dashboard")
 @click.pass_obj
 def dashboard(api):
     """Interactive real-time appliance dashboard."""
+    run_dashboard(api)
+
+
+def run_dashboard(api, interactive=False):
     if not RICH_AVAILABLE:
         click.secho("Error: 'rich' library is required for dashboard mode.", fg="red")
         click.echo("Install it with: pip install rich")
         return
 
-    tui = FossilSafeTUI(api)
-    layout = tui.get_layout()
-    
-    with Live(layout, refresh_per_second=2, screen=True):
-        try:
+    if interactive:
+        from pathlib import Path
+        root = Path(__file__).resolve().parent
+        if not (root / "backend" / "terminal_console.py").is_file():
+            root = root.parent
+        sys.path.insert(0, str(root))
+        from backend import terminal_console
+        api.interactive = True
+        terminal_console.splash(api)
+    if not api.headers.get("X-API-Key"):
+        if not sys.stdin.isatty():
+            raise click.ClickException("Set FOSSILSAFE_API_KEY or run dashboard in a terminal.")
+        target = urllib.parse.urlsplit(api.base_url)
+        if target.scheme != "https" and not (target.scheme == "http" and target.hostname in ("127.0.0.1", "::1", "localhost")):
+            raise click.ClickException("Interactive login requires HTTPS or loopback.")
+        click.echo(f"Sign in to FossilSafe at {api.base_url}")
+        username = click.prompt("Web username (Enter for API key)", default="", show_default=False)
+        if username:
+            credentials = {"username": username, "password": click.prompt("Password", hide_input=True)}
+            try:
+                reply = api.request("POST", "/api/auth/login", json_data=credentials)
+                if reply.get("require_2fa"):
+                    credentials["totp_code"] = click.prompt("Authenticator code", hide_input=True)
+                    reply = api.request("POST", "/api/auth/login", json_data=credentials)
+            finally:
+                credentials.clear()
+            token = (reply.get("data") or {}).get("token") or reply.get("token")
+            if not token:
+                raise click.ClickException("Login did not return a session.")
+            api.headers["Authorization"] = f"Bearer {token}"
+        else:
+            api.headers["X-API-Key"] = click.prompt("API key", hide_input=True)
+
+    try:
+        tui = FossilSafeTUI(api)
+        if interactive:
+            terminal_console.launch(api, tui)
+            return
+        layout = tui.get_layout()
+
+        def refresh():
+            layout["header"].update(tui.render_header())
+            layout["left"].update(tui.render_active_jobs())
+            layout["health"].update(tui.render_system_health())
+            layout["hardware"].update(tui.render_hardware_summary())
+            layout["footer"].update(tui.render_footer())
+
+        refresh()
+        with Live(layout, auto_refresh=False, screen=True) as live:
             while True:
-                layout["header"].update(tui.render_header())
-                layout["left"].update(tui.render_active_jobs())
-                layout["right"].update(
-                    Layout().split(
-                        Layout(tui.render_system_health()),
-                        Layout(tui.render_hardware_summary())
-                    )
-                )
-                layout["footer"].update(tui.render_footer())
                 time.sleep(0.5)
-        except KeyboardInterrupt:
-            pass
+                refresh()
+                live.refresh()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if "Authorization" in api.headers:
+            try:
+                api.request("POST", "/api/auth/logout")
+            except (SystemExit, ValueError, click.ClickException):
+                click.echo("Could not confirm session logout.", err=True)
+            finally:
+                api.headers.pop("Authorization", None)
 
 # --- System Commands ---
 @cli.group()
@@ -267,7 +393,9 @@ def system_diag():
 def system_diag_run(api, diag_type):
     """Initiate a new hardware diagnostic check."""
     res = api.request("POST", "/api/diagnostics/run", json_data={"type": diag_type})
-    click.echo(f"Diagnostic started. Report ID: {res.get('data', {}).get('id')}")
+    data = res.get('data', {})
+    job_id = data.get('job_id') or data.get('id')
+    click.echo(f"Diagnostic started. Job ID: {job_id}")
 
 @system_diag.command(name="history")
 @click.option("--limit", default=10, help="Number of reports to show")
@@ -337,6 +465,29 @@ def tape_unload(api, drive):
     res = api.request("POST", "/api/library/unload", json_data={"drive": drive})
     click.echo(res.get('message', 'Unload command sent'))
 
+
+@tape.command(name="reconcile")
+@click.pass_obj
+def tape_reconcile(api):
+    """Inspect library inventory reconciliation and unresolved drive release blocks."""
+    res = api.request("GET", "/api/library/reconcile")
+    rec = res.get('data', {}).get('reconciliation', {})
+    click.echo(json.dumps(rec, indent=2))
+
+
+@tape.command(name="clear-drive-block")
+@click.option("--drive", type=int, default=0, help="Blocked drive index")
+@click.option("--expected-barcode", default=None, help="Optional expected cartridge barcode")
+@click.pass_obj
+def tape_clear_drive_block(api, drive, expected_barcode):
+    """Verify device release + inventory and clear an unresolved drive release block (admin)."""
+    action = {"type": "clear_drive_block", "drive": drive}
+    if expected_barcode:
+        action["expected_barcode"] = expected_barcode
+    res = api.request("POST", "/api/library/reconcile", json_data={"actions": [action]})
+    results = res.get('data', {}).get('results', [])
+    click.echo(json.dumps(results or res, indent=2))
+
 # --- KMS Commands ---
 @cli.group()
 def kms():
@@ -358,6 +509,9 @@ def kms_rotate(api, yes):
     if not yes:
         click.confirm("Are you sure you want to rotate the master encryption key?", abort=True)
     res = api.request("POST", "/api/kms/rotate")
+    if res.get('success') is False:
+        click.echo(f"KMS key rotation failed: {res.get('error') or 'Unknown error'}", err=True)
+        sys.exit(1)
     click.echo(res.get('message', 'Rotation initiated'))
 
 # --- Audit Commands ---
@@ -372,10 +526,13 @@ def audit_verify(api):
     """Trigger a cryptographic integrity audit."""
     res = api.request("GET", "/api/audit/verify")
     data = res.get('data') or {}
-    if res.get('success') and data.get('valid', True):
-        click.secho("Integrity Verified: Sound", fg="green")
-    else:
-        click.secho(f"Integrity Failed: {res.get('message') or data.get('error_message')}", fg="red")
+    if not res.get("success") or data.get("valid") is not True:
+        raise click.ClickException(data.get("error") or res.get("message") or "Audit verification failed")
+    click.echo(f"Verified {data.get('verified', 0)} audit entries")
+    if data.get("legacy_entries"):
+        click.echo("Legacy entries lack IP and row identity protection.")
+    if not data.get("checkpoint_verified"):
+        click.echo("No verified audit checkpoint.")
 
 @audit.command(name="history")
 @click.option("--limit", default=10, help="Number of records to show")

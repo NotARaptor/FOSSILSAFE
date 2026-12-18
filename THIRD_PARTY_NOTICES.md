@@ -105,19 +105,24 @@ Machine-readable `SBOM.cdx.json` (CycloneDX 1.5) and `DEPENDENCY_INVENTORY.json`
 
 ## 3. External Host / OS Prerequisites (Not Redistributed)
 
-The FossilSafe installer (`install.sh`) expects or installs standard Linux host utilities on the target Debian/Ubuntu appliance via the OS package manager or vendor LTFS build. These tools remain independent external executables invoked via subprocess and are **not** bundled into the FossilSafe release archive:
+The FossilSafe installer (`install.sh`) expects or installs standard Linux host utilities on the target Debian/Ubuntu appliance via the OS package manager (`apt`), vendor packages, or optional LTFS source build. Tools marked as installed by `install.sh` are added automatically unless `FOSSILSAFE_SKIP_APT=1` is set; other tools remain external host prerequisites when their corresponding features are used. All remain independent external executables invoked via subprocess and are **not** bundled into the FossilSafe release archive:
 
 | Component | Upstream URL | License | Purpose |
 |---|---|---|---|
-| **LTFS (`LinearTapeFileSystem/ltfs`)** | https://github.com/LinearTapeFileSystem/ltfs | BSD-3-Clause | LTFS tape formatting (`mkltfs`) & mounting (`ltfs`) |
-| `mtx` | https://sourceforge.net/projects/mtx/ | GPL-2.0-or-later | SCSI autoloader / changer movement |
-| `mt-st` | https://github.com/iustin/mt-st | GPL-2.0-or-later | Tape drive positioning & status |
-| `sg3-utils` | https://sg.danny.cz/sg/sg3_utils.html | GPL-2.0-or-later AND BSD-3-Clause | SCSI TapeAlert log sense telemetry |
-| `samba` / `smbclient` / `cifs-utils` | https://www.samba.org/ | GPL-3.0-or-later | SMB/CIFS share streaming & browsing |
-| `nginx` | https://nginx.org/ | BSD-2-Clause | TLS termination (`443`) & UI/API reverse proxy |
-| `openssl` | https://www.openssl.org/ | Apache-2.0 | Self-signed TLS certificate generation |
-| `gnupg` | https://gnupg.org/ | GPL-3.0-or-later | OpenPGP AES-256 backup encryption |
-| `python3` (`3.11+`) | https://www.python.org/ | PSF-2.0 | Python interpreter and virtual environment |
+| **LTFS (`LinearTapeFileSystem/ltfs`)** | https://github.com/LinearTapeFileSystem/ltfs | BSD-3-Clause | LTFS tape formatting (`mkltfs`) & mounting (`ltfs`) (vendor or source-built by `install.sh`) |
+| Zstandard CLI | https://github.com/facebook/zstd | See the installed package copyright file | External compression and decompression |
+| LZ4 CLI | https://github.com/lz4/lz4 | See the installed package copyright file | External compression and decompression |
+| `mtx` | https://sourceforge.net/projects/mtx/ | GPL-2.0-or-later | SCSI autoloader / changer movement (installed by `install.sh` when changer detected) |
+| `mt-st` | https://github.com/iustin/mt-st | GPL-2.0-or-later | Tape drive positioning & status (installed by `install.sh`) |
+| `psmisc` | https://psmisc.sourceforge.net/ | GPL-2.0-or-later | Device ownership checks with fuser (installed by `install.sh`) |
+| `sg3-utils` | https://sg.danny.cz/sg/sg3_utils.html | GPL-2.0-or-later AND BSD-3-Clause | SCSI TapeAlert log sense telemetry (installed by `install.sh`) |
+| `samba` / `smbclient` / `cifs-utils` | https://www.samba.org/ | GPL-3.0-or-later | SMB/CIFS share streaming & browsing (installed by `install.sh`) |
+| `nginx` | https://nginx.org/ | BSD-2-Clause | TLS termination (`443`) & UI/API reverse proxy (installed by `install.sh` in UI mode) |
+| `openssl` | https://www.openssl.org/ | Apache-2.0 | Host prerequisite for self-signed TLS certificate generation (`generate-cert.sh`; installed by `install.sh` in UI mode) |
+| `gnupg` | https://gnupg.org/ | GPL-3.0-or-later | External GPG utility referenced by legacy `backend/encryption.py` (optional host prerequisite; active software encryption uses Python `cryptography` AES-256-GCM) |
+| `stenc` | https://github.com/scsitape/stenc | GPL-2.0-or-later | Optional host prerequisite for LTO native hardware encryption |
+| `rclone` / `nfs-common` | https://rclone.org/ | MIT / GPL-2.0-or-later | Optional host prerequisites for rclone/S3 remotes and NFS mounts |
+| `python3` (`3.11+`) | https://www.python.org/ | PSF-2.0 | Python interpreter and virtual environment (installed by `install.sh`) |
 | `sqlite3` | https://www.sqlite.org/ | Public Domain (SQLite Blessing) | Embedded catalog, job & audit database |
 
 ---
@@ -126,7 +131,7 @@ The FossilSafe installer (`install.sh`) expects or installs standard Linux host 
 
 Used only on developer workstations and maintainer release-build hosts:
 
-- **Python (`requirements-dev.txt`):** `pytest` (`9.0.3`, MIT), `pytest-asyncio` (`1.3.0`, Apache-2.0), `hypothesis` (`6.177.0`, MPL-2.0), `pip-audit` (`2.10.1`, Apache-2.0), plus their dev transitives (`iniconfig` MIT, `pluggy` MIT, etc.).
+- **Python (`requirements-dev.txt` — 12 dev-only packages):** `pytest` (`9.0.3`, MIT), `pytest-asyncio` (`1.3.0`, Apache-2.0), `hypothesis` (`6.177.0`, MPL-2.0), `pip-audit` (`2.10.1`, Apache-2.0), `cyclonedx-python-lib[json-validation]` (`11.14.0`, Apache-2.0), `jsonschema` (`4.26.0`, MIT), `attrs` (`26.1.0`, MIT), `iniconfig` (`2.3.0`, MIT), `jsonschema-specifications` (`2025.9.1`, MIT), `pluggy` (`1.6.0`, MIT), `referencing` (`0.37.0`, MIT), and `rpds-py` (`2026.9.1`, MIT).
 - **Frontend (`frontend/package-lock.json` `dev: true`, 351 packages):** Vite (`7.3.8`, MIT), TypeScript (`5.9.3`, Apache-2.0), ESLint (`9.39.4`, MIT), Vitest (`4.1.12`, MIT), Tailwind CSS (`4.1.18`, MIT), `@testing-library/react` (`16.3.2`, MIT), `jsdom` (`29.0.2`, MIT), `@vitejs/plugin-react` (`5.1.4`, MIT), and their build/lint/test transitive dependencies.
 
 ---
@@ -399,3 +404,5 @@ For maintainer and legal compliance review:
    - `scripts/generate-sbom.py` explicitly maps these verified cases so generated CycloneDX SBOMs (`SBOM.cdx.json`) contain zero unresolved `UNKNOWN` runtime licenses.
 3. **External Copyleft System Tools (`mtx`, `mt-st`, `sg3-utils`, `samba`/`smbclient`, `gnupg`):**
    - These remain standalone OS executables invoked via `subprocess` over standard CLI/OS process boundaries rather than statically/dynamically linked into FossilSafe's Python codebase, and are **not** redistributed inside FossilSafe release tarballs.
+4. **Development-Only OpenAPI 3.0.x Meta-Schema (`scripts/schemas/openapi-3.0.json`):**
+   - Official OpenAPI Specification v3.0 JSON Schema (`https://spec.openapis.org/oas/3.0/schema/2021-09-28`, Apache License 2.0, Copyright The Linux Foundation / OpenAPI Initiative), used exclusively by local verification tooling (`scripts/check_docs.py`, `backend/tests/test_documentation_parity.py`) and **excluded** from appliance release tarballs.

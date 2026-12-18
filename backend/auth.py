@@ -622,6 +622,17 @@ class AuthManager:
         totp = pyotp.TOTP(user.totp_secret)
         return totp.verify(code)
 
+    def complete_session_2fa(self, token: str) -> bool:
+        """Promote a pending session to 2FA-verified after TOTP confirmation."""
+        if not token:
+            return False
+        cur = self.db.execute(
+            "UPDATE sessions SET has_2fa = 1 WHERE token = ?",
+            (token,),
+        )
+        self.db.commit()
+        return cur.rowcount > 0
+
     def enable_2fa(self, user_id: int, secret: str, code: str) -> bool:
         """Verify code and save secret to enable 2FA."""
         totp = pyotp.TOTP(secret)
@@ -661,6 +672,39 @@ def init_auth(db) -> AuthManager:
 def get_auth_manager() -> Optional[AuthManager]:
     """Get the auth manager instance."""
     return _auth_manager
+
+
+def require_auth_allow_pending_2fa(f):
+    """Decorator to require an active session even when native 2FA completion is still pending."""
+    @functools.wraps(f)
+    def decorated(*args, **kwargs):
+        if hasattr(g, 'session') and g.session:
+            return f(*args, **kwargs)
+
+        if not _auth_manager:
+            return jsonify({'success': False, 'error': 'Authentication system unavailable'}), 503
+
+        auth_header = request.headers.get('Authorization', '')
+        if auth_header.startswith('Bearer '):
+            token = auth_header[7:]
+        else:
+            token = request.cookies.get('session_token')
+
+        if not token:
+            return jsonify({'success': False, 'error': 'Authentication required'}), 401
+
+        session = _auth_manager.validate_session(token, allow_pending_2fa=True)
+        if not session:
+            return jsonify({'success': False, 'error': 'Invalid or expired session'}), 401
+
+        user = _auth_manager.get_user_by_id(session.user_id)
+        if not user or not getattr(user, 'is_active', True):
+            return jsonify({'success': False, 'error': 'Account disabled'}), 401
+
+        g.session = session
+        return f(*args, **kwargs)
+
+    return decorated
 
 
 def require_auth(f):

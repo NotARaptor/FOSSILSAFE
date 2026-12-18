@@ -34,6 +34,7 @@ def _build_app(db, tape_controller=None, restore_service=None, job_service=None)
     app.register_blueprint(restore_bp)
     app.register_blueprint(external_catalog_bp)
     app.register_blueprint(backup_sets_bp)
+    app.auth = auth
     return app.test_client(), headers
 
 
@@ -151,9 +152,31 @@ def test_simulated_catalog_rebuild_import_and_checksummed_restore(tmp_path, monk
 
     res_scan = client.post("/api/recovery/scan-tape", json={"tape_barcode": "TAPE01L6"}, headers=headers)
     assert res_scan.status_code == 200
-    assert res_scan.get_json()["data"]["trust_level"] == "trusted"
+    scan_data = res_scan.get_json()["data"]
+    assert scan_data["trust_level"] == "trusted"
+    discovery_token = scan_data.get("discovery_token")
+    assert isinstance(discovery_token, str) and len(discovery_token) >= 32
 
-    res_import = client.post("/api/recovery/import", json={}, headers=headers)
+    # Omitted or stale discovery_token must be rejected
+    res_missing = client.post("/api/recovery/import", json={}, headers=headers)
+    assert res_missing.status_code == 400
+    assert res_missing.get_json()["error"]["code"] == "missing_discovery_token"
+
+    res_stale = client.post("/api/recovery/import", json={"discovery_token": "wrong-token"}, headers=headers)
+    assert res_stale.status_code == 409
+    assert res_stale.get_json()["error"]["code"] == "stale_discovery_token"
+
+    # Cross-session admin token must not consume another session's staged discovery
+    other_token = client.application.auth.login("admin", "adminpass123")
+    res_other = client.post(
+        "/api/recovery/import",
+        json={"discovery_token": discovery_token},
+        headers={"Authorization": f"Bearer {other_token}"},
+    )
+    assert res_other.status_code == 409
+    assert res_other.get_json()["error"]["code"] == "stale_or_cross_session_discovery"
+
+    res_import = client.post("/api/recovery/import", json={"discovery_token": discovery_token}, headers=headers)
     assert res_import.status_code == 200
     assert res_import.get_json()["data"]["files_imported"] == 1
 

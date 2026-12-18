@@ -1,3 +1,4 @@
+import { isCleaningTape } from "@/lib/media"
 import { useState } from "react"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
@@ -80,7 +81,7 @@ export default function CatalogExportModal({ isOpen, onClose, tapes }: CatalogEx
                                 className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-3 text-sm font-mono text-white focus:border-primary/50 outline-none transition-all"
                             >
                                 <option value="">Select a tape...</option>
-                                {tapes.filter(t => t.status === 'available' || t.status === 'Online').map(t => (
+                                {tapes.filter(t => !isCleaningTape(t) && (t.status === 'available' || t.status === 'Online')).map(t => (
                                     <option key={t.barcode} value={t.barcode}>{t.barcode} {t.alias ? `(${t.alias})` : ''}</option>
                                 ))}
                                 {isDemoMode && tapes.length === 0 && <option value="TAPE_001">TAPE_001 (Demo)</option>}

@@ -280,6 +280,7 @@ def test_recovery_scan_import_wiring_and_emergency_dump_blocked_paths(tmp_path):
             eng.scan_tape_for_catalogs.return_value = [{"job_id": 1, "files": []}]
             eng.discovered_catalogs = []
             eng.trust_results = {"TAPE01": {"trust_level": "trusted", "message": "ok"}}
+            eng.discovery_token = "tok-mock-1"
             eng.import_to_database.return_value = 3
             mock_eng_cls.return_value = eng
 
@@ -288,7 +289,7 @@ def test_recovery_scan_import_wiring_and_emergency_dump_blocked_paths(tmp_path):
             assert app.rebuild_engine is eng
             assert len(eng.discovered_catalogs) == 1
 
-            r_imp = client.post("/api/recovery/import", headers=hdrs)
+            r_imp = client.post("/api/recovery/import", json={"discovery_token": "tok-mock-1"}, headers=hdrs)
             assert r_imp.status_code == 200
             assert r_imp.get_json()["data"]["files_imported"] == 3
     finally:
@@ -445,10 +446,14 @@ def test_backup_engine_write_to_tape_sequential_verify_and_archival(tmp_path):
         assert dest.read_bytes() == b"readonly payload"
         assert (dest.stat().st_mode & 0o200) != 0
 
-        # Repeating full overwrite on existing tape file must succeed
+        # Preserve the earlier version even if another writer creates a file after planning
         src2 = tmp_path / "ro_src2.txt"
         src2.write_bytes(b"updated payload")
         os.chmod(src2, 0o444)
+        with pytest.raises(FileExistsError):
+            eng._write_to_tape(str(src2), str(dest))
+        assert dest.read_bytes() == b"readonly payload"
+        dest = mnt / "ro_src2.txt"
         eng._write_to_tape(str(src2), str(dest))
         assert dest.read_bytes() == b"updated payload"
 
@@ -459,7 +464,7 @@ def test_backup_engine_write_to_tape_sequential_verify_and_archival(tmp_path):
             job_id=jid,
             tape_barcode="T1",
             mount_point=str(mnt),
-            written_files=[{"path": "ro_src.txt", "file_path_on_tape": "ro_src.txt", "size": 15, "checksum": good_hash}],
+            written_files=[{"path": "ro_src.txt", "file_path_on_tape": "ro_src2.txt", "size": 15, "checksum": good_hash}],
             compression="none",
             encryption="none",
         )
@@ -470,7 +475,7 @@ def test_backup_engine_write_to_tape_sequential_verify_and_archival(tmp_path):
             job_id=jid,
             tape_barcode="T1",
             mount_point=str(mnt),
-            written_files=[{"path": "ro_src.txt", "file_path_on_tape": "ro_src.txt", "size": 15, "checksum": "badhash"}],
+            written_files=[{"path": "ro_src.txt", "file_path_on_tape": "ro_src2.txt", "size": 15, "checksum": "badhash"}],
             compression="none",
             encryption="none",
         )
@@ -578,7 +583,9 @@ def test_restore_verification_decompression_and_failure_status(tmp_path):
         db.close()
 
 
-def test_catalog_rebuild_aliases_and_idempotency(tmp_path):
+def test_catalog_rebuild_aliases_and_idempotency(tmp_path, monkeypatch):
+    monkeypatch.setenv("FOSSILSAFE_DATA_DIR", str(tmp_path))
+    from backend.catalog_security import sign_catalog
     from backend.catalog_rebuild import CatalogRebuildEngine
     from backend.database import Database
 
@@ -597,6 +604,11 @@ def test_catalog_rebuild_aliases_and_idempotency(tmp_path):
                 ],
             }
         ]
+        # Exercise the actual trust boundary instead of trusting a fixture flag.
+        fixture = eng.discovered_catalogs[0]
+        assert eng.import_to_database() == 0
+        fixture.pop('_trust_level')
+        eng.discovered_catalogs = [sign_catalog(fixture)]
         assert eng.import_to_database() == 1
         assert eng.import_to_database() == 1
         rows = db.execute("SELECT COUNT(*) FROM archived_files WHERE tape_barcode = 'TAPE_IDEMP'").fetchone()[0]
@@ -780,9 +792,11 @@ def test_ltfs_daemon_exit_wait_and_verify_cleanup(tmp_path, monkeypatch):
 
     # mount_ltfs must wait for any exiting daemon before spawning ltfs
     ctrl._wait_for_ltfs_daemon_exit = MagicMock(return_value=True)
-    ctrl.command_runner.run.return_value = subprocess.CompletedProcess(
-        ["ltfs"], 0, stdout="LTFS17227I Tape attribute: Barcode = HDA044L6.\n", stderr=""
-    )
+    from backend.tape.runner import CommandResult
+    ctrl.command_runner.run.side_effect = [
+        CommandResult(["sg_turs"], "", "", 0, 0.1, False),
+        CommandResult(["ltfs"], "LTFS17227I Tape attribute: Barcode = HDA044L6.\n", "", 0, 0.1, False),
+    ]
     with patch("backend.tape_controller.os.path.exists", return_value=True), \
          patch("backend.tape_controller.os.path.realpath", side_effect=lambda p: p), \
          patch("backend.tape_controller.time.sleep"):
@@ -790,6 +804,9 @@ def test_ltfs_daemon_exit_wait_and_verify_cleanup(tmp_path, monkeypatch):
     ctrl._wait_for_ltfs_daemon_exit.assert_called_once_with(
         ctrl.ltfs_mount_point, device_path="/dev/fossilsafe-drive-sg", timeout=60
     )
+
+    assert [c.args[0][0] for c in ctrl.command_runner.run.call_args_list[-2:]] == ["sg_turs", "ltfs"]
+    ctrl.command_runner.run.side_effect = None
 
     # Verify verify_tape_integrity reserves/releases drive and unmounts + unloads
     import hashlib
@@ -1372,7 +1389,9 @@ def test_job_service_cleanup_orphaned_jobs_and_reservations(tmp_path):
         db.close()
 
 
-def test_catalog_rebuild_encryption_atomicity_and_external_dedup(tmp_path):
+def test_catalog_rebuild_encryption_atomicity_and_external_dedup(tmp_path, monkeypatch):
+    monkeypatch.setenv("FOSSILSAFE_DATA_DIR", str(tmp_path))
+    from backend.catalog_security import sign_catalog
     from backend.catalog_rebuild import CatalogRebuildEngine
     from backend.database import Database
     from backend.external_catalog_backup import ExternalCatalogBackup
@@ -1389,6 +1408,11 @@ def test_catalog_rebuild_encryption_atomicity_and_external_dedup(tmp_path):
             "_trust_level": "trusted",
             "files": [{"file_path": "/src/sec.bin", "file_size": 10, "checksum": "abc", "file_path_on_tape": "sec.bin"}],
         }]
+        # Exercise the actual trust boundary instead of trusting a fixture flag.
+        fixture = eng.discovered_catalogs[0]
+        assert eng.import_to_database() == 0
+        fixture.pop('_trust_level')
+        eng.discovered_catalogs = [sign_catalog(fixture)]
         assert eng.import_to_database() == 1
         row = db.execute("SELECT is_encrypted FROM archived_files WHERE tape_barcode = ?", ("TENC01",)).fetchone()
         assert row["is_encrypted"] == 1

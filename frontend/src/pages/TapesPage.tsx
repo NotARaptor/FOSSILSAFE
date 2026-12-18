@@ -214,6 +214,10 @@ export default function TapesPage() {
 
     const handleManualLoad = async () => {
         if (!manualBarcode) return;
+        if (isCleaningTape({barcode: manualBarcode})) {
+            showToast('Cleaning cartridges are reserved for drive cleaning.', 'error');
+            return;
+        }
         setManualLoading(true);
         try {
             const res = await api.loadTape(manualBarcode, 0);

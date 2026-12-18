@@ -2,31 +2,96 @@
 Catalog rebuild engine.
 Scans tapes and reconstructs the database from embedded catalogs.
 """
+import hashlib
 import json
 import logging
 import os
+import secrets
 from typing import Dict, List, Optional, Tuple
 from pathlib import Path
-from backend.catalog_security import verify_catalog, get_trust_level
+from backend.catalog_security import verify_catalog, get_trust_level, compute_catalog_hash
 
 logger = logging.getLogger(__name__)
 
 
 class CatalogRebuildEngine:
     """Rebuilds database catalog from tape metadata."""
-    
-    def __init__(self, db, tape_controller):
+
+    def __init__(self, db, tape_controller, trusted_public_keys: Optional[List[str]] = None):
         self.db = db
         self.tape_controller = tape_controller
+        self.trusted_public_keys = list(trusted_public_keys or [])
         self.discovered_catalogs = []
         self.trust_results = {}
+        self.discovery_token: Optional[str] = None
+        self.last_import_stats: Dict[str, int] = {
+            'created': 0,
+            'matched': 0,
+            'rejected': 0,
+            'incomplete': 0,
+        }
+
+    def _refresh_discovery_token(self) -> str:
+        nonce = secrets.token_hex(16)
+        payload = json.dumps(self.discovered_catalogs, sort_keys=True, default=str)
+        self.discovery_token = hashlib.sha256(f"{nonce}:{payload}".encode('utf-8')).hexdigest()
+        return self.discovery_token
+
+    @staticmethod
+    def _derive_signer_id(catalog: Dict) -> str:
+        security = catalog.get('security') or {}
+        if security.get('signing_key_id'):
+            return str(security['signing_key_id'])
+        pub = (security.get('public_key') or '').strip()
+        if pub:
+            return f"appliance_key_{hashlib.sha256(pub.encode('utf-8')).hexdigest()[:12]}"
+        return 'unsigned'
+
+    @staticmethod
+    def _derive_run_identity(catalog: Dict) -> Tuple[str, str, str, bool]:
+        signer_id = CatalogRebuildEngine._derive_signer_id(catalog)
+        set_id = str(catalog.get('backup_set_id') or '')
+        if catalog.get('version') == '2.0':
+            return signer_id, set_id, str(catalog.get('run_id') or ''), False
+        cat_hash = ((catalog.get('security') or {}).get('catalog_hash') or compute_catalog_hash(catalog))
+        legacy_run = f"legacy:{cat_hash}:{catalog.get('tape_barcode') or ''}:{catalog.get('job_id') or 0}"
+        return signer_id, set_id, legacy_run, True
+
+    @staticmethod
+    def _group_fingerprint(group: List[Dict]) -> str:
+        canonical = []
+        for cat in sorted(
+            group,
+            key=lambda c: (
+                int((c.get('tape_sequence') or {}).get('volume_number', 1) or 1),
+                str(c.get('tape_barcode') or ''),
+            ),
+        ):
+            cat_hash = ((cat.get('security') or {}).get('catalog_hash') or compute_catalog_hash(cat))
+            files_digest = sorted(
+                (
+                    str(it.get('file_path') or it.get('path') or ''),
+                    str(it.get('file_path_on_tape') or ''),
+                    str(it.get('checksum') or ''),
+                    int(it.get('file_size', it.get('size', 0)) or 0),
+                )
+                for it in (cat.get('files') or [])
+            )
+            canonical.append({
+                'tape_barcode': cat.get('tape_barcode'),
+                'volume_number': (cat.get('tape_sequence') or {}).get('volume_number', 1),
+                'catalog_hash': cat_hash,
+                'files': files_digest,
+            })
+        encoded = json.dumps(canonical, sort_keys=True, separators=(',', ':'))
+        return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
     @staticmethod
     def _combine_trust_levels(levels: List[str]) -> str:
         """Return worst trust level across multiple catalogs on a tape."""
         if not levels:
             return 'partial'
-        if 'untrusted' in levels:
+        if any(level not in ('trusted', 'partial') for level in levels):
             return 'untrusted'
         if 'partial' in levels:
             return 'partial'
@@ -60,7 +125,7 @@ class CatalogRebuildEngine:
             mount_root = Path(mount_point)
             catalog_paths: List[Path] = []
             catalogs_dir = mount_root / "FOSSILSAFE_CATALOGS"
-            if catalogs_dir.is_dir():
+            if catalogs_dir.is_dir() and not catalogs_dir.is_symlink():
                 catalog_paths.extend(sorted(catalogs_dir.glob("*.json")))
 
             legacy_path = mount_root / "FOSSILSAFE_CATALOG.json"
@@ -76,8 +141,10 @@ class CatalogRebuildEngine:
                     return None
                 with open(path, 'r') as f:
                     data = json.load(f)
-                is_valid, message = verify_catalog(data)
-                trust_level = get_trust_level(data)
+                is_valid, message = verify_catalog(data, trusted_public_keys=self.trusted_public_keys)
+                if data.get('tape_barcode') != tape_barcode:
+                    raise ValueError("Catalog barcode does not match loaded cartridge")
+                trust_level = get_trust_level(data, trusted_public_keys=self.trusted_public_keys)
                 data['_trust_level'] = trust_level
                 data['_verification_message'] = message
                 data['_catalog_file'] = path.name
@@ -103,7 +170,7 @@ class CatalogRebuildEngine:
                     trust_levels.append('untrusted')
 
             # Include legacy root catalog if no per-job catalogs exist or if it holds an unindexed job
-            if legacy_path.exists():
+            if legacy_path.exists() and not legacy_path.is_symlink():
                 try:
                     with open(legacy_path, 'r') as f:
                         legacy_preview = json.load(f)
@@ -119,6 +186,16 @@ class CatalogRebuildEngine:
                 logger.warning(f"No catalog found on tape {tape_barcode} (legacy tape)")
                 return []
 
+            # A damaged guide must not silently count as a trusted volume.
+            # Individual signed jobs remain independently recoverable.
+            from backend.portable_recovery import validate_existing
+            try:
+                validate_existing(mount_root, tape_barcode, self.trusted_public_keys)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                logger.warning("Recovery metadata on %s failed validation: %s", tape_barcode, exc)
+                trust_levels.append("untrusted")
+                per_catalog_trust.append(dict(file="FOSSILSAFE_CATALOG_INDEX.json",
+                    valid=False, trust_level="untrusted", message=str(exc)))
             overall_trust = self._combine_trust_levels(trust_levels)
             try:
                 self.db.update_tape_trust_status(tape_barcode, overall_trust)
@@ -140,9 +217,12 @@ class CatalogRebuildEngine:
         finally:
             if mounted:
                 try:
-                    self.tape_controller.unmount_tape(tape_barcode)
+                    if self.tape_controller.unmount_tape(tape_barcode) is False:
+                        raise RuntimeError("Cartridge cleanup failed")
                 except Exception as unmount_err:
-                    logger.warning(f"Failed to unmount tape {tape_barcode}: {unmount_err}")
+                    if acquired_here:
+                        drive_reservations.release(0, owner_id)
+                    raise RuntimeError(f"Failed to unmount tape {tape_barcode}") from unmount_err
             if acquired_here:
                 drive_reservations.release(0, owner_id)
     
@@ -173,6 +253,8 @@ class CatalogRebuildEngine:
             catalogs = self.scan_tape_for_catalogs(barcode)
             if catalogs:
                 self.discovered_catalogs.extend(catalogs)
+            elif barcode not in self.trust_results:
+                self.trust_results[barcode] = dict(valid=False, trust_level='untrusted', message='No readable catalog')
         
         # Group by backup sets
         backup_sets = {}
@@ -182,11 +264,16 @@ class CatalogRebuildEngine:
                 backup_sets[backup_set_id] = []
             backup_sets[backup_set_id].append(catalog)
         
-        # Verify chain of trust for multi-volume sets
-        for backup_set_id, catalogs in backup_sets.items():
-            if len(catalogs) > 1:
-                self._verify_chain_of_trust(catalogs)
-        
+        accepted, rejected = self._validated_runs()
+        rejected.update(tag for tag, outcome in self.trust_results.items() if not outcome['valid'])
+        for barcode in rejected:
+            self.trust_results.setdefault(barcode, {}).update(
+                valid=False, trust_level='untrusted', message='Invalid or incomplete catalog set')
+            self.db.update_tape_trust_status(barcode, 'untrusted')
+
+        # Compute binding discovery token covering exact scanned catalog snapshots
+        self._refresh_discovery_token()
+
         # Calculate statistics
         total_files = sum(cat.get('total_files', 0) for cat in self.discovered_catalogs)
         total_bytes = sum(cat.get('total_bytes', 0) for cat in self.discovered_catalogs)
@@ -198,9 +285,14 @@ class CatalogRebuildEngine:
         summary = {
             'tapes_scanned': len(tape_barcodes),
             'catalogs_found': len(self.discovered_catalogs),
+            'incomplete_or_invalid': sorted(rejected),
+            'verified_runs': len(accepted),
+            'missing_dependencies': self.missing_dependencies(accepted),
+            'legacy_sequence_unknown': any(c.get('version') != '2.0' for c in self.discovered_catalogs),
             'backup_sets': len(backup_sets),
             'total_files': total_files,
             'total_bytes': total_bytes,
+            'discovery_token': self.discovery_token,
             'trust_summary': {
                 'trusted': trusted_count,
                 'partial': partial_count,
@@ -211,113 +303,317 @@ class CatalogRebuildEngine:
         logger.info(f"Rebuild complete: {summary}")
         return summary
     
-    def _verify_chain_of_trust(self, catalogs: List[Dict]) -> bool:
-        """Verify chain of trust across multi-volume set."""
-        # Sort by volume number
-        sorted_catalogs = sorted(catalogs, key=lambda c: c.get('tape_sequence', {}).get('volume_number', 0))
-        
-        for i in range(1, len(sorted_catalogs)):
-            current = sorted_catalogs[i]
-            previous = sorted_catalogs[i-1]
-            
-            current_chain = current.get('security', {}).get('chain_of_trust', {})
-            prev_hash = current_chain.get('previous_catalog_hash', '')
-            
-            # Calculate hash of previous catalog
-            prev_security = previous.get('security', {})
-            expected_hash = prev_security.get('catalog_hash', '')
-            
-            if prev_hash and prev_hash != expected_hash:
-                logger.warning(f"Chain of trust broken between volumes {i} and {i+1}")
+    @staticmethod
+    def _verify_chain_of_trust(volumes: List[Dict]) -> bool:
+        """Check the signed body, never unsigned envelope hints."""
+        try:
+            ordered = sorted(volumes, key=lambda c: c['tape_sequence']['volume_number'])
+            members = [c['tape_barcode'] for c in ordered]
+            if not members or len(set(members)) != len(members):
                 return False
-        
-        logger.info(f"Chain of trust verified for {len(catalogs)} volumes")
-        return True
-    
-    def import_to_database(self, allow_untrusted: bool = False) -> int:
+            for i, current in enumerate(ordered):
+                seq = current['tape_sequence']
+                last = i == len(ordered) - 1
+                if any(current.get(k) != ordered[0].get(k)
+                       for k in ('backup_set_id', 'run_id', 'job_id', 'sources', 'compression', 'encryption')):
+                    return False
+                if current['security']['public_key'] != ordered[0]['security']['public_key']:
+                    return False
+                if (seq['volume_number'] != i + 1 or seq['final'] is not last
+                        or seq['members'] != (members if last else None)
+                        or seq['total_volumes'] != (len(members) if last else None)
+                        or seq['prev_tape'] != (members[i-1] if i else None)
+                        or current['chain_of_trust']['previous_catalog_hash'] != (
+                            ordered[i-1]['security']['catalog_hash'] if i else None)):
+                    return False
+            return True
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    def _validated_runs(self):
+        """Reject a broken run as a unit without losing independent jobs on that tape."""
+        runs, accepted, rejected = {}, [], set()
+        for raw in self.discovered_catalogs:
+            cat = {k: v for k, v in raw.items() if k not in
+                   ('_trust_level', '_verification_message', '_catalog_file')}
+            barcode = cat.get('tape_barcode')
+            if not barcode or not verify_catalog(cat, trusted_public_keys=self.trusted_public_keys)[0]:
+                rejected.add(barcode or 'unknown')
+                continue
+            if cat.get('version') == '2.0':
+                if not isinstance(cat.get('run_id'), str) or not cat['run_id'] or not cat.get('backup_set_id'):
+                    rejected.add(barcode)
+                    continue
+                signer_id = self._derive_signer_id(cat)
+                runs.setdefault((signer_id, cat['backup_set_id'], cat['run_id']), []).append(cat)
+            else:
+                if not cat.get('backup_set_id'):
+                    rejected.add(barcode)
+                    continue
+                # A legacy signature authenticates one catalog, never set completeness.
+                accepted.append([cat])
+        for group in runs.values():
+            if self._verify_chain_of_trust(group):
+                accepted.append(group)
+            else:
+                rejected.update(c['tape_barcode'] for c in group)
+        accepted.sort(
+            key=lambda g: (
+                str(g[0].get('created_at') or ''),
+                int(g[0].get('job_id') or 0),
+                str(g[0].get('run_id') or ''),
+                str(g[0].get('tape_barcode') or ''),
+            )
+        )
+        return accepted, rejected
+
+    @staticmethod
+    def missing_dependencies(groups):
+        # Only a verified reference to matching bytes in the same backup set
+        # can satisfy a skipped incremental file. Never infer it from job IDs.
+        available = {(cat['backup_set_id'], item.get('path'), item.get('checksum'))
+                     for group in groups for cat in group for item in cat.get('files', [])}
+        return [{'run_id': cat['run_id'], 'path': ref['path']}
+                for group in groups for cat in group for ref in cat.get('inherited_files', [])
+                if (cat['backup_set_id'], ref['path'], ref['checksum']) not in available]
+
+    def import_to_database(self, allow_untrusted: bool = False, discovery_token: Optional[str] = None) -> int:
         """
-        Import discovered catalogs into database.
-        Skips tampered/forged ('untrusted') catalogs unless allow_untrusted=True.
-        
-        Returns:
-            Number of files imported
+        Import each authenticated run transactionally with strict foreign-key enforcement.
+        Creates backup_sets, offline catalog-only tapes (preserving real inventory), and
+        provenance-mapped imported jobs before inserting archived_files rows.
+        Never erase unrelated history or merge distinct runs sharing source job IDs.
         """
-        if not self.discovered_catalogs:
-            logger.warning("No catalogs to import")
-            return 0
-        
-        total_imported = 0
-        cleared_tapes = set()
-        
-        for catalog in self.discovered_catalogs:
-            trust_level = catalog.get('_trust_level') or get_trust_level(catalog)
-            if trust_level == 'untrusted' and not allow_untrusted:
-                logger.warning(
-                    f"Skipping untrusted catalog {catalog.get('_catalog_file', 'unknown')} "
-                    f"on tape {catalog.get('tape_barcode')}"
-                )
+        if discovery_token is not None and (not self.discovery_token or discovery_token != self.discovery_token):
+            raise ValueError("Discovery snapshot has changed since rebuild; re-scan tapes before importing")
+
+        groups, rejected = self._validated_runs()
+        incomplete_entries = self.missing_dependencies(groups)
+        incomplete = {entry['run_id'] for entry in incomplete_entries}
+        stats = {
+            'created': 0,
+            'matched': 0,
+            'rejected': len(rejected),
+            'incomplete': len(incomplete),
+        }
+        total = 0
+
+        for group in groups:
+            signer_id, set_id, run_id, legacy_mode = self._derive_run_identity(group[0])
+            if group[0].get('run_id') in incomplete:
                 continue
 
-            try:
-                backup_set_id = catalog['backup_set_id']
-                job_id = catalog.get('job_id', 0)
-                sources = catalog.get('sources', [])
-                tape_barcode = catalog.get('tape_barcode', '')
-                catalog_encrypted = bool((catalog.get('encryption') or {}).get('enabled'))
+            # Pre-validate all members before opening database writes
+            for catalog in group:
+                for item in catalog.get('files', []):
+                    name = item.get('file_path') or item.get('path') or item.get('file_path_on_tape')
+                    stored = item.get('file_path_on_tape') or name
+                    if not name or Path(stored).is_absolute() or '..' in Path(stored).parts:
+                        raise ValueError("Invalid archive path")
+                    if not item.get('checksum') and catalog.get('version') == '2.0':
+                        raise ValueError("Missing recovery checksum")
 
-                with self.db.batch_transaction() as conn:
-                    # Replace prior rebuilt entries for this tape once per import cycle
-                    if tape_barcode and tape_barcode not in cleared_tapes:
-                        conn.execute("DELETE FROM archived_files WHERE tape_barcode = ?", (tape_barcode,))
-                        cleared_tapes.add(tape_barcode)
+            fingerprint = self._group_fingerprint(group)
+            source_id = int(group[0].get('job_id') or 0)
+            sources = group[0].get('sources', [])
+            enc_meta = group[0].get('encryption') or {}
+            enc_alg = enc_meta.get('algorithm') or ('aes-256-gcm' if enc_meta.get('enabled') else 'none')
+            enc_mode = enc_meta.get('mode') or ('software' if enc_meta.get('enabled') else 'none')
+            compression = group[0].get('compression') or 'none'
+            backup_mode = group[0].get('backup_mode') or 'full'
+            source_root = ''
+            if isinstance(sources, list) and sources:
+                first_src = sources[0]
+                if isinstance(first_src, str):
+                    source_root = first_src
+                elif isinstance(first_src, dict):
+                    source_root = str(first_src.get('path') or '')
 
-                    # Upsert backup set within the same transaction (avoid premature commit)
+            group_barcodes = []
+            for cat in sorted(
+                group,
+                key=lambda c: int((c.get('tape_sequence') or {}).get('volume_number', 1) or 1),
+            ):
+                if cat['tape_barcode'] not in group_barcodes:
+                    group_barcodes.append(cat['tape_barcode'])
+
+            group_created = 0
+            group_matched = 0
+            with self.db.batch_transaction(enforce_foreign_keys=True) as conn:
+                # 1. Parent backup set (never overwrite existing sources)
+                conn.execute(
+                    "INSERT OR IGNORE INTO backup_sets (id, sources) VALUES (?, ?)",
+                    (set_id, json.dumps(sources)),
+                )
+
+                # 2. Parent tapes: preserve existing inventory metadata; catalog-only tapes are offline/unknown slot
+                for barcode in group_barcodes:
+                    existing_tape = conn.execute(
+                        "SELECT barcode FROM tapes WHERE barcode = ?",
+                        (barcode,),
+                    ).fetchone()
+                    if existing_tape is None:
+                        alias = (
+                            self.db._generate_tape_alias(barcode)
+                            if hasattr(self.db, '_generate_tape_alias')
+                            else barcode
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO tapes (barcode, slot, status, trust_status, alias)
+                            VALUES (?, NULL, 'offline', 'trusted', ?)
+                            """,
+                            (barcode, alias),
+                        )
+
+                # 3. Map (signer_key_id, backup_set_id, run_id) -> dedicated local job row
+                mapped = conn.execute(
+                    """
+                    SELECT local_job_id, content_fingerprint
+                    FROM recovered_catalog_runs
+                    WHERE signer_key_id = ? AND backup_set_id = ? AND run_id = ?
+                    """,
+                    (signer_id, set_id, run_id),
+                ).fetchone()
+
+                if mapped is not None:
+                    if mapped['content_fingerprint'] != fingerprint:
+                        stats['rejected'] += 1
+                        raise ValueError(
+                            f"Conflicting catalog fingerprint for run {run_id} in backup set {set_id}"
+                        )
+                    local_job_id = int(mapped['local_job_id'])
+                else:
+                    total_files = sum(len(cat.get('files', [])) for cat in group)
+                    total_bytes = sum(
+                        int(it.get('file_size', it.get('size', 0)) or 0)
+                        for cat in group
+                        for it in (cat.get('files') or [])
+                    )
+                    cur = conn.execute(
+                        """
+                        INSERT INTO jobs
+                        (name, job_type, smb_path, source_job_id, tapes, verify,
+                         compression, encryption, backup_mode, backup_set_id, backup_type,
+                         status, status_message, total_files, total_size, files_written, bytes_written,
+                         is_imported, imported_signer_key_id, imported_run_id, imported_fingerprint)
+                        VALUES (?, 'backup', ?, ?, ?, 1, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                        """,
+                        (
+                            f"Imported: {group[0].get('job_name') or set_id}",
+                            source_root,
+                            source_id,
+                            json.dumps(group_barcodes),
+                            compression,
+                            enc_mode,
+                            backup_mode,
+                            set_id,
+                            backup_mode,
+                            f"Imported verified catalog run {run_id} (source job #{source_id})",
+                            total_files,
+                            total_bytes,
+                            total_files,
+                            total_bytes,
+                            signer_id,
+                            run_id,
+                            fingerprint,
+                        ),
+                    )
+                    local_job_id = int(cur.lastrowid)
                     conn.execute(
                         """
-                        INSERT INTO backup_sets (id, sources)
-                        VALUES (?, ?)
-                        ON CONFLICT(id) DO UPDATE SET sources = excluded.sources
+                        INSERT INTO recovered_catalog_runs
+                        (signer_key_id, backup_set_id, run_id, content_fingerprint,
+                         local_job_id, source_job_id, legacy_mode)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (backup_set_id, json.dumps(sources)),
+                        (signer_id, set_id, run_id, fingerprint, local_job_id, source_id, 1 if legacy_mode else 0),
                     )
 
-                    # Add files (supporting both legacy and DB column key aliases)
-                    imported_this_catalog = 0
-                    for file_entry in catalog.get('files', []):
-                        file_path = file_entry.get('file_path') or file_entry.get('path') or file_entry.get('file_path_on_tape') or ''
-                        if not file_path:
+                # 4. Snapshot metadata for topology/history continuity
+                existing_snap = conn.execute(
+                    "SELECT id FROM backup_snapshots WHERE backup_set_id = ? AND job_id = ?",
+                    (set_id, local_job_id),
+                ).fetchone()
+                if existing_snap is None:
+                    snap_files = sum(len(cat.get('files', [])) for cat in group)
+                    snap_bytes = sum(
+                        int(it.get('file_size', it.get('size', 0)) or 0)
+                        for cat in group
+                        for it in (cat.get('files') or [])
+                    )
+                    tape_map = {
+                        cat['tape_barcode']: {
+                            'total_bytes': sum(
+                                int(it.get('file_size', it.get('size', 0)) or 0)
+                                for it in (cat.get('files') or [])
+                            ),
+                            'volume_number': (cat.get('tape_sequence') or {}).get('volume_number', 1),
+                        }
+                        for cat in group
+                    }
+                    conn.execute(
+                        """
+                        INSERT INTO backup_snapshots
+                        (backup_set_id, job_id, manifest_path, total_files, total_bytes, tape_map)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (set_id, local_job_id, f"catalog_run:{run_id}", snap_files, snap_bytes, json.dumps(tape_map)),
+                    )
+
+                # 5. Archived file children referencing verified local_job_id & parent tape_barcode
+                for catalog in group:
+                    barcode = catalog['tape_barcode']
+                    cat_comp = catalog.get('compression') or 'none'
+                    cat_enc = bool((catalog.get('encryption') or {}).get('enabled'))
+                    for item in catalog.get('files', []):
+                        name = item.get('file_path') or item.get('path') or item.get('file_path_on_tape')
+                        stored = item.get('file_path_on_tape') or name
+                        prior = conn.execute(
+                            """
+                            SELECT checksum FROM archived_files
+                            WHERE tape_barcode = ? AND file_path_on_tape = ? AND job_id = ? AND backup_set_id = ?
+                            """,
+                            (barcode, stored, local_job_id, set_id),
+                        ).fetchone()
+                        if prior is not None:
+                            if prior[0] != item.get('checksum'):
+                                raise ValueError("Conflicting archived content")
+                            group_matched += 1
                             continue
-                        file_name = os.path.basename(file_path)
-                        file_ext = os.path.splitext(file_name)[1].lower() if '.' in file_name else ''
-                        file_size = file_entry.get('file_size') if file_entry.get('file_size') is not None else file_entry.get('size', 0)
-                        file_mtime = file_entry.get('file_mtime') or file_entry.get('mtime') or file_entry.get('date')
-                        file_path_on_tape = file_entry.get('file_path_on_tape') or file_path
-                        is_encrypted = 1 if (file_entry.get('is_encrypted') or catalog_encrypted) else 0
-                        conn.execute("""
-                            INSERT OR IGNORE INTO archived_files 
+                        is_enc = 1 if (item.get('is_encrypted') or cat_enc) else 0
+                        conn.execute(
+                            """
+                            INSERT INTO archived_files
                             (job_id, file_path, file_name, file_extension, file_size, file_mtime,
-                             checksum, tape_barcode, file_path_on_tape, tape_position, is_encrypted, backup_set_id)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, (
-                            job_id,
-                            file_path,
-                            file_name,
-                            file_ext,
-                            file_size,
-                            file_mtime,
-                            file_entry.get('checksum', ''),
-                            tape_barcode,
-                            file_path_on_tape,
-                            file_entry.get('tape_position'),
-                            is_encrypted,
-                            backup_set_id
-                        ))
-                        imported_this_catalog += 1
+                             checksum, tape_barcode, file_path_on_tape, tape_position, is_encrypted,
+                             backup_set_id, compression, encryption_algorithm, catalog_run, source_job_id)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                local_job_id,
+                                name,
+                                os.path.basename(name),
+                                os.path.splitext(name)[1].lower() if '.' in os.path.basename(name) else '',
+                                item.get('file_size', item.get('size', 0)),
+                                item.get('file_mtime') or item.get('mtime') or item.get('date'),
+                                item.get('checksum'),
+                                barcode,
+                                stored,
+                                item.get('tape_position'),
+                                is_enc,
+                                set_id,
+                                item.get('compression') or cat_comp,
+                                enc_alg if is_enc else 'none',
+                                catalog.get('run_id') or run_id,
+                                source_id,
+                            ),
+                        )
+                        group_created += 1
 
-                total_imported += imported_this_catalog
-                logger.info(f"Imported {imported_this_catalog} files from tape {catalog.get('tape_barcode')}")
+            stats['created'] += group_created
+            stats['matched'] += group_matched
+            total += group_created + group_matched
 
-            except Exception as e:
-                logger.exception(f"Failed to import catalog: {e}")
-        
-        return total_imported
+        self.last_import_stats = stats
+        return total

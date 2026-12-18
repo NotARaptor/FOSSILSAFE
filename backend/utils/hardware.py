@@ -1,7 +1,9 @@
+import os
+import shutil
 import subprocess
 import logging
 import re
-from typing import List, Dict
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -208,3 +210,80 @@ def parse_tape_alerts(output: str) -> List[Dict]:
             alerts.append({"code": code, **alert_info})
 
     return alerts
+
+
+_LTFS_DUMP_RE = re.compile(r"^ltfs_.*\.dmp$", re.IGNORECASE)
+
+
+def inspect_ltfs_dumps(
+    dump_dir: str = "/tmp",
+    warn_count: int = 5,
+    warn_bytes: int = 100 * 1024 * 1024,
+    min_free_bytes: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Inspect accumulated LTFS diagnostic dumps without deleting files or suppressing errors.
+
+    Reports dump count, total bytes, free space on dump_dir, and threshold/space warnings
+    using basenames only (no sensitive path leakage).
+    """
+    files: List[Dict[str, Any]] = []
+    total_bytes = 0
+    warnings: List[str] = []
+    free_bytes: Optional[int] = None
+
+    if dump_dir and os.path.isdir(dump_dir):
+        try:
+            free_bytes = shutil.disk_usage(dump_dir).free
+        except OSError as exc:
+            warnings.append(f"Unable to check free space in dump directory: {exc}")
+
+        try:
+            with os.scandir(dump_dir) as it:
+                for entry in it:
+                    if not _LTFS_DUMP_RE.match(entry.name):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        files.append({
+                            "name": entry.name,
+                            "size": int(st.st_size),
+                            "mtime": float(st.st_mtime),
+                        })
+                        total_bytes += int(st.st_size)
+                    except OSError:
+                        continue
+        except OSError as exc:
+            warnings.append(f"Unable to scan dump directory: {exc}")
+
+    files.sort(key=lambda item: (item["mtime"], item["name"]))
+    count = len(files)
+
+    if warn_count > 0 and count >= warn_count:
+        warnings.append(f"LTFS diagnostic dump count reached {count} (threshold={warn_count})")
+    if warn_bytes > 0 and total_bytes >= warn_bytes:
+        warnings.append(
+            f"LTFS diagnostic dumps consume {total_bytes / (1024 * 1024):.1f} MiB "
+            f"(threshold={warn_bytes / (1024 * 1024):.1f} MiB)"
+        )
+
+    low_space = False
+    effective_min_free = (256 * 1024 * 1024) if min_free_bytes is None else int(min_free_bytes)
+    if free_bytes is not None and effective_min_free > 0 and free_bytes < effective_min_free:
+        low_space = True
+        warnings.append(
+            f"Low free space in dump directory: {free_bytes / (1024 * 1024):.1f} MiB remaining "
+            f"(minimum={effective_min_free / (1024 * 1024):.1f} MiB)"
+        )
+
+    return {
+        "dump_dir": os.path.basename(os.path.abspath(dump_dir)) or "/",
+        "count": count,
+        "total_bytes": total_bytes,
+        "free_bytes": free_bytes,
+        "pressure": bool(low_space or (warn_bytes > 0 and total_bytes >= warn_bytes) or (warn_count > 0 and count >= warn_count)),
+        "warnings": warnings,
+        "files": files,
+    }

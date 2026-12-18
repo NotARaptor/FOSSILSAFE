@@ -182,6 +182,11 @@ export default function SettingsPage() {
         vault_token: string; // Only for input
         vault_token_configured: boolean;
     }>({ type: 'local', vault_addr: '', mount_path: 'secret', vault_token: '', vault_token_configured: false });
+    const [kmsStatus, setKmsStatus] = useState<{
+        type?: string;
+        available?: boolean;
+        error?: string;
+    } | null>(null);
     const [kmsLoading, setKmsLoading] = useState(false);
 
     const [streamingConfig, setStreamingConfig] = useState<{
@@ -209,7 +214,7 @@ export default function SettingsPage() {
     const [bundleResult, setBundleResult] = useState<{ message: string; bundle_path: string } | null>(null);
     const [verifyingAudit, setVerifyingAudit] = useState(false);
     const [generatingReport, setGeneratingReport] = useState(false);
-    const [verificationResult, setVerificationResult] = useState<{ valid: boolean; total_entries: number; verified_count?: number; first_invalid_id?: number; error?: string } | null>(null);
+    const [verificationResult, setVerificationResult] = useState<{ valid: boolean; total_entries: number; verified?: number; legacy_entries?: number; checkpoint_verified?: boolean; first_invalid_id?: number; error?: string } | null>(null);
     const [auditVerificationHistory, setAuditVerificationHistory] = useState<AuditVerificationEntry[]>([]);
 
     // Confirmation Modal state
@@ -261,12 +266,21 @@ export default function SettingsPage() {
     const fetchKMSConfig = useCallback(async () => {
         if (isDemoMode) {
             setKmsConfig({ type: 'local', vault_addr: '', mount_path: 'secret', vault_token: '', vault_token_configured: false });
+            setKmsStatus({ type: 'LocalKeyProvider', available: true });
             return;
         }
         try {
-            const res = await api.getKMSConfig();
-            if (res.success && res.data) {
-                setKmsConfig({ ...res.data, vault_token: '' });
+            const [cfgRes, statusRes] = await Promise.all([
+                api.getKMSConfig(),
+                api.getKMSStatus().catch(() => null),
+            ]);
+            if (cfgRes.success && cfgRes.data) {
+                setKmsConfig({ ...cfgRes.data, vault_token: '' });
+            }
+            if (statusRes?.success && statusRes.data) {
+                setKmsStatus(statusRes.data);
+            } else {
+                setKmsStatus(null);
             }
         } catch (e) { console.error(e); }
     }, [isDemoMode]);
@@ -753,7 +767,7 @@ export default function SettingsPage() {
         try {
             if (isDemoMode) {
                 await new Promise(r => setTimeout(r, 1500));
-                setVerificationResult({ valid: true, total_entries: auditLogs.length, verified_count: auditLogs.length });
+                setVerificationResult({ valid: true, total_entries: auditLogs.length, verified: auditLogs.length });
             } else {
                 const res = await api.verifyAuditChain();
                 if (res.success && res.data) {
@@ -1468,11 +1482,11 @@ export default function SettingsPage() {
                                         <AppIcon name={verificationResult.valid ? 'verified' : 'warning'} className={cn("text-lg", verificationResult.valid ? "text-primary" : "text-destructive-text")} />
                                         <div>
                                             <p className="text-[10px] font-bold text-white uppercase tracking-wider">
-                                                {verificationResult.valid ? 'Log Integrity Verified' : 'Integrity Check Failed'}
+                                                {verificationResult.valid ? 'Audit Check Passed' : 'Integrity Check Failed'}
                                             </p>
                                             <p className="text-[9px] text-[#a1a1aa] mt-1">
                                                 {verificationResult.valid
-                                                    ? `Chain of ${verificationResult.total_entries} entries is cryptographically sound.`
+                                                    ? `Verified ${verificationResult.verified ?? 0} entries. ${verificationResult.checkpoint_verified ? "Checkpoint verified." : "No verified checkpoint."} ${verificationResult.legacy_entries ? "Legacy records exclude IP and row ID." : ""}`
                                                     : verificationResult.error || 'Chain integrity compromised.'
                                                 }
                                             </p>
@@ -1784,7 +1798,7 @@ export default function SettingsPage() {
                         <div className="bg-[#121214] border border-[#27272a] rounded p-6">
                             <h3 className="text-xs font-bold text-white uppercase tracking-[0.25em] mb-4">System Logs</h3>
                             <div className="flex items-center justify-between mb-4 p-3 bg-[#18181b] rounded border border-[#27272a]">
-                                <label htmlFor="log-retention-select" className="text-[10px] text-[#a1a1aa] uppercase tracking-wider">Log Retention Policy</label>
+                                <label htmlFor="log-retention-select" className="text-[10px] text-[#a1a1aa] uppercase tracking-wider">Manual Log Cleanup (One-Shot)</label>
                                 <select
                                     id="log-retention-select"
                                     value={logRetentionSelection}
@@ -1794,12 +1808,12 @@ export default function SettingsPage() {
                                         setLogRetentionSelection(days);
                                         setConfirmModal({
                                             isOpen: true,
-                                            title: 'Apply Log Cleanup Policy',
+                                            title: 'Run One-Shot Log Cleanup',
                                             message: days === '0'
-                                                ? 'Purge ALL system logs now? This cannot be undone.'
-                                                : `Apply retention policy? Logs older than ${days} days will be deleted.`,
+                                                ? 'Purge ALL system logs now? This is a one-shot manual cleanup and cannot be undone.'
+                                                : `Delete system logs older than ${days} days now? This runs a one-shot cleanup and does not configure recurring auto-pruning.`,
                                             variant: days === '0' ? 'danger' : 'warning',
-                                            confirmText: days === '0' ? 'Purge Logs' : 'Apply Policy',
+                                            confirmText: days === '0' ? 'Purge Logs' : 'Run Cleanup',
                                             onConfirm: async () => {
                                                 if (isDemoMode) {
                                                     showToast('Demo Mode: Logs would be cleaned up.', 'info');
@@ -1817,7 +1831,7 @@ export default function SettingsPage() {
                                     }}
                                     className="bg-black/40 border border-[#27272a] rounded text-[11px] text-white px-2.5 py-1 outline-none cursor-pointer hover:border-primary/50 transition-colors"
                                 >
-                                    <option value="">Select retention...</option>
+                                    <option value="">Select cleanup window...</option>
                                     <option value="7">Keep 7 Days</option>
                                     <option value="30">Keep 30 Days</option>
                                     <option value="90">Keep 90 Days</option>
@@ -1887,13 +1901,27 @@ export default function SettingsPage() {
 
                                 {kmsConfig.type === 'vault' && (
                                     <div className="space-y-4 animate-in fade-in slide-in-from-top-2">
-                                        <div className="p-3 bg-primary/10 border border-primary/20 rounded flex items-center gap-3">
-                                            <AppIcon name="security" className="text-primary text-lg" />
-                                            <div className="flex-1">
-                                                <p className="text-[10px] font-bold text-white uppercase tracking-wider">Vault Integration Verified and Secure</p>
-                                                <p className="text-[9px] text-[#a1a1aa] mt-0.5">External KMS communication is encrypted and audit-logged.</p>
+                                        {kmsStatus?.type === 'VaultKeyProvider' && kmsStatus?.available ? (
+                                            <div className="p-3 bg-primary/10 border border-primary/20 rounded flex items-center gap-3">
+                                                <AppIcon name="security" className="text-primary text-lg" />
+                                                <div className="flex-1">
+                                                    <p className="text-[10px] font-bold text-white uppercase tracking-wider">Vault Integration Verified and Secure</p>
+                                                    <p className="text-[9px] text-[#a1a1aa] mt-0.5">Active HashiCorp Vault KMS connection passed health check.</p>
+                                                </div>
                                             </div>
-                                        </div>
+                                        ) : (
+                                            <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded flex items-center gap-3">
+                                                <AppIcon name="warning" className="text-amber-400 text-lg" />
+                                                <div className="flex-1">
+                                                    <p className="text-[10px] font-bold text-amber-300 uppercase tracking-wider">Vault Unsaved or Unverified</p>
+                                                    <p className="text-[9px] text-[#a1a1aa] mt-0.5">
+                                                        {kmsStatus?.error
+                                                            ? `Last Vault health check failed: ${kmsStatus.error}`
+                                                            : 'Enter Vault address and token, then save configuration to verify connectivity.'}
+                                                    </p>
+                                                </div>
+                                            </div>
+                                        )}
                                         <div className="space-y-2">
                                             <label className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">Vault Address</label>
                                             <input
@@ -2061,7 +2089,10 @@ export default function SettingsPage() {
             {/* Reusable Confirmation Modal */}
             <ConfirmationModal
                 isOpen={confirmModal.isOpen}
-                onClose={() => setConfirmModal(prev => ({ ...prev, isOpen: false }))}
+                onClose={() => {
+                    setConfirmModal(prev => ({ ...prev, isOpen: false }));
+                    setLogRetentionSelection('');
+                }}
                 onConfirm={confirmModal.onConfirm}
                 title={confirmModal.title}
                 message={confirmModal.message}

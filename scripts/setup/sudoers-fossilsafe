@@ -22,6 +22,17 @@ fossilsafe ALL=(root) NOPASSWD: /usr/bin/umount -f /mnt/ltfs*
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/umount /var/lib/fossilsafe/mnt/drive_*
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/umount -f /var/lib/fossilsafe/mnt/drive_*
 
+# Read-only ownership check, one numeric device, no extra arguments.
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/fuser -a /dev/sg[0-9]
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/fuser -a /dev/sg[0-9][0-9]
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/fuser -a /dev/sg[0-9][0-9][0-9]
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/fuser -a /dev/nst[0-9]
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/fuser -a /dev/nst[0-9][0-9]
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/fuser -a /dev/nst[0-9][0-9][0-9]
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/fuser -a /dev/st[0-9]
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/fuser -a /dev/st[0-9][0-9]
+fossilsafe ALL=(root) NOPASSWD: /usr/bin/fuser -a /dev/st[0-9][0-9][0-9]
+
 # Tape/LTFS operations
 fossilsafe ALL=(root) NOPASSWD: /usr/bin/ltfs /var/lib/fossilsafe/mnt/drive_* -o devname=/dev/*
 fossilsafe ALL=(root) NOPASSWD: /usr/local/bin/ltfs /var/lib/fossilsafe/mnt/drive_* -o devname=/dev/*

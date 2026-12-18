@@ -1,3 +1,4 @@
+import { isCleaningTape } from "@/lib/media"
 import { useState, useEffect } from "react"
 import { cn } from "@/lib/utils"
 import { api, type Tape } from "@/lib/api"
@@ -45,7 +46,7 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                 setMapping(res.data.current_mapping || {})
 
                 // Pick first available tape with barcode
-                const firstTape = res.data.inventory.find(t => t.barcode && t.status === 'available')
+                const firstTape = res.data.inventory.find(t => t.barcode && !isCleaningTape(t) && t.status === 'available')
                 if (firstTape) {
                     setSelectedBarcode(firstTape.barcode)
                 }
@@ -186,7 +187,7 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                                         className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-2 text-xs font-mono text-white focus:border-primary/50 outline-none transition-all"
                                     >
                                         <option value="">Select a tape...</option>
-                                        {inventory.filter(t => t.barcode && t.status === 'available').map(t => (
+                                        {inventory.filter(t => t.barcode && !isCleaningTape(t) && t.status === 'available').map(t => (
                                             <option key={t.barcode} value={t.barcode}>{t.barcode} (Slot {t.slot})</option>
                                         ))}
                                     </select>

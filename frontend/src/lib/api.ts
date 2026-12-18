@@ -179,6 +179,7 @@ export interface LibraryRebuildSummary {
     backup_sets: number
     total_files: number
     total_bytes: number
+    discovery_token?: string
     trust_summary?: { trusted: number; partial: number; untrusted: number }
 }
 
@@ -320,7 +321,7 @@ export class ApiClient {
             if (!res.ok) {
                 // Determine if this is an auth failure
                 if (res.status === 401) {
-                    const isAuthEntry = endpoint.startsWith('/api/auth/login') || endpoint.startsWith('/api/auth/setup');
+                    const isAuthEntry = endpoint.startsWith('/api/auth/login') || endpoint.startsWith('/api/auth/setup') || endpoint.startsWith('/api/auth/2fa/verify');
                     if (!isAuthEntry) {
                         localStorage.removeItem('token');
                         if (typeof window !== 'undefined') {
@@ -425,6 +426,16 @@ export class ApiClient {
             method: 'POST',
             body: JSON.stringify({ secret, code })
         })
+    }
+
+    async verify2FA(code: string) {
+        return this.request<{ token?: string; user: { id: number; username: string; role: string; has_2fa: boolean }; has_2fa: boolean }>(
+            '/api/auth/2fa/verify',
+            {
+                method: 'POST',
+                body: JSON.stringify({ code, totp_code: code })
+            }
+        )
     }
 
     async getMe() {
@@ -760,7 +771,7 @@ export class ApiClient {
     }
 
     async verifyAuditChain() {
-        return this.request<{ valid: boolean; total_entries: number; tampered_indices: number[] }>('/api/audit/verify')
+        return this.request<{ valid: boolean; total_entries: number; verified: number; legacy_entries: number; checkpoint_verified?: boolean; empty?: boolean; first_invalid_id?: number; error?: string }>('/api/audit/verify')
     }
 
     async getComplianceStats() {
@@ -953,15 +964,16 @@ export class ApiClient {
 
     // Disaster Recovery
     async scanTapeForCatalog(tapeBarcode: string) {
-        return this.request<{ catalog: Record<string, unknown>; catalogs?: Array<Record<string, unknown>>; trust_level: string; verification_message: string }>('/api/recovery/scan-tape', {
+        return this.request<{ catalog: Record<string, unknown>; catalogs?: Array<Record<string, unknown>>; trust_level: string; verification_message: string; discovery_token?: string }>('/api/recovery/scan-tape', {
             method: 'POST',
             body: JSON.stringify({ tape_barcode: tapeBarcode })
         })
     }
 
-    async importScannedCatalog() {
-        return this.request<{ files_imported: number; message?: string }>('/api/recovery/import', {
-            method: 'POST'
+    async importScannedCatalog(discoveryToken: string) {
+        return this.request<{ files_imported: number; created?: number; matched?: number; rejected?: number; incomplete?: number; message?: string }>('/api/recovery/import', {
+            method: 'POST',
+            body: JSON.stringify({ discovery_token: discoveryToken })
         })
     }
 
@@ -973,7 +985,7 @@ export class ApiClient {
     }
 
     async rebuildCatalog(params: { tape_barcodes?: string[]; scan_all?: boolean }) {
-        return this.request<Partial<LibraryRebuildSummary> & { summary?: LibraryRebuildSummary; message?: string }>('/api/recovery/rebuild', {
+        return this.request<Partial<LibraryRebuildSummary> & { summary?: LibraryRebuildSummary; discovery_token?: string; message?: string }>('/api/recovery/rebuild', {
             method: 'POST',
             body: JSON.stringify(params)
         })
@@ -1114,7 +1126,15 @@ export class ApiClient {
 
     // KMS Status
     async getKMSStatus() {
-        return this.request<Record<string, unknown>>('/api/kms/status')
+        return this.request<{
+            type: string;
+            available: boolean;
+            vault_addr?: string;
+            mount_path?: string;
+            key_store_path?: string;
+            key_count?: number;
+            error?: string;
+        }>('/api/kms/status')
     }
 
     // Webhooks
@@ -1150,6 +1170,38 @@ export class ApiClient {
 
     async getBackupSetGraph(id: string) {
         return this.request<{ graph: GraphData }>(`/api/backup-sets/${id}/graph`)
+    }
+
+    async getLibraryReconciliation() {
+        return this.request<{
+            reconciliation: {
+                db_only?: Array<{ barcode: string; db_slot?: number | null }>;
+                library_only?: Array<{ barcode: string; library_slot?: number | null }>;
+                slot_mismatch?: Array<{ barcode: string; db_slot?: number | null; library_slot?: number | null }>;
+                matched?: string[];
+                unknown_drives?: Array<{ drive?: number | null; source_slot?: number | null }>;
+                drive_release_blocks?: Record<string, {
+                    drive?: number;
+                    barcode?: string | null;
+                    last_confirmed_step?: string;
+                    error?: string;
+                    next_action?: string;
+                    timestamp?: string;
+                }>;
+                needs_reconciliation?: boolean;
+            };
+        }>('/api/library/reconcile')
+    }
+
+    async clearDriveReleaseBlock(drive: number, expectedBarcode?: string) {
+        const action: Record<string, unknown> = { type: 'clear_drive_block', drive }
+        if (expectedBarcode) action.expected_barcode = expectedBarcode
+        return this.request<{
+            results: Array<{ drive: number; expected_barcode?: string | null; action: string; success: boolean; message?: string }>
+        }>('/api/library/reconcile', {
+            method: 'POST',
+            body: JSON.stringify({ actions: [action] }),
+        })
     }
 }
 
