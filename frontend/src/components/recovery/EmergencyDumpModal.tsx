@@ -67,7 +67,7 @@ export default function EmergencyDumpModal({ isOpen, onClose, tapes }: Emergency
                 const jobRes = await api.getJob(id)
                 const logLines = jobRes.data?.logs
                 if (Array.isArray(logLines) && logLines.length > 0) {
-                    setLogs(logLines)
+                    setLogs(logLines.map((entry) => (typeof entry === 'string' ? entry : (entry.message || ''))))
                 }
                 const job = jobRes.data?.job
                 if (jobRes.success && job) {

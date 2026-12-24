@@ -23,6 +23,20 @@ from backend.utils.encryption import EncryptionManager, HEADER_v1, HEADER_v2, is
 logger = logging.getLogger(__name__)
 
 
+def _safe_restore_mode(recorded_mode: Optional[int]) -> int:
+    """Return a sanitized POSIX file mode, refusing world/group write and special bits."""
+    if recorded_mode is None or isinstance(recorded_mode, bool):
+        return 0o644
+    try:
+        mode = int(recorded_mode)
+    except (TypeError, ValueError):
+        return 0o644
+    if mode < 0:
+        return 0o644
+    # Strip setuid/setgid/sticky and group/other write; always keep owner read.
+    return (mode & 0o0755) | 0o0400
+
+
 @dataclass
 class RestorePlan:
     """Plan for executing a restore operation"""
@@ -493,14 +507,14 @@ class AdvancedRestoreEngine:
                         raise ValueError(f"Path traversal or symlink escape on tape: {file_path_on_tape}")
                     dest_dir = os.path.dirname(dest_path)
                     if not simulation_mode:
-                        os.makedirs(dest_dir, exist_ok=True)
+                        os.makedirs(dest_dir, mode=0o755, exist_ok=True)
                         if os.path.exists(dest_path) and not allow_overwrite:
                             raise FileExistsError("Destination already exists (overwrite disabled)")
                     stage_parent = dest_dir if not simulation_mode else None
                     with tempfile.TemporaryDirectory(prefix=".restore_stage_", dir=stage_parent) as stage_dir:
                         temp_path = os.path.join(stage_dir, "payload")
-                        # Copy from tape to temp first
-                        shutil.copy2(source_path, temp_path)
+                        # Copy payload bytes only so LTFS 0777 mode bits are never inherited.
+                        shutil.copyfile(source_path, temp_path)
 
                         # Check for encryption header
                         is_encrypted = False
@@ -582,6 +596,15 @@ class AdvancedRestoreEngine:
                                 raise Exception(f"Integrity verification failed for {file_path_on_tape}")
 
                         if not simulation_mode:
+                            recorded_mode = file_record.get('file_mode')
+                            if recorded_mode is None:
+                                recorded_mode = file_record.get('mode')
+                            os.chmod(temp_path, _safe_restore_mode(recorded_mode))
+                            try:
+                                src_st = os.stat(source_path)
+                                os.utime(temp_path, (src_st.st_atime, src_st.st_mtime))
+                            except OSError:
+                                pass
                             if not allow_overwrite and os.path.exists(dest_path):
                                 raise FileExistsError("Destination already exists (overwrite disabled)")
                             os.replace(temp_path, dest_path)
@@ -607,7 +630,9 @@ class AdvancedRestoreEngine:
         finally:
             if controller.unmount_ltfs() is False:
                 raise RuntimeError("Restore unmount failed")
-            if controller.unload_tape() is False:
+            eject = controller.should_eject_after_job() if hasattr(controller, 'should_eject_after_job') else None
+            unload_res = controller.unload_tape(eject=False) if eject is False else controller.unload_tape()
+            if unload_res is False:
                 raise RuntimeError("Restore unload failed")
     
     def _get_safe_destination(self, base_dest: str, file_path: str) -> str:
@@ -760,7 +785,7 @@ class AdvancedRestoreEngine:
                         if is_encrypted or compression in ('zstd', 'gzip', 'lz4'):
                             with tempfile.TemporaryDirectory(prefix='fossilsafe_verify_') as stage_dir:
                                 staged_path = os.path.join(stage_dir, 'payload')
-                                shutil.copy2(full_tape_path, staged_path)
+                                shutil.copyfile(full_tape_path, staged_path)
                                 if is_encrypted:
                                     if not encryption_password:
                                         raise ValueError(f"Encrypted file {file_path_on_tape} requires encryption_password")

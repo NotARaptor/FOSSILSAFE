@@ -885,6 +885,24 @@ def _log_tape_command(entry: Dict[str, Any]) -> None:
         "status" in args or cmd_name in ("mtx_status", "mt_status", "mt_status_probe")
     )
     if entry.get("returncode") not in (None, 0) or entry.get("timed_out"):
+        combined_out = f"{entry.get('stdout') or ''}\n{entry.get('stderr') or ''}".lower()
+        if (
+            binary == "ltfsck"
+            and entry.get("returncode") == 1
+            and not entry.get("timed_out")
+            and "volume is consistent" in combined_out
+            and "inconsistent" not in combined_out
+        ):
+            if log_manager:
+                log_info("ltfsck confirmed volume is consistent (MAM coherence updated)", "tape_cmd", json.dumps(entry))
+            return
+        if (
+            is_routine_status
+            and not entry.get("timed_out")
+            and (entry.get("error_type") == "device_busy" or "device or resource busy" in combined_out)
+        ):
+            logger.debug("Tape status poll deferred (device busy): %s", json.dumps(entry))
+            return
         if not log_manager:
             return
         error_type = entry.get("error_type")

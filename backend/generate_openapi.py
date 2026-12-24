@@ -1475,8 +1475,8 @@ ENDPOINT_RESPONSES: Dict[Tuple[str, str], Tuple[Dict[str, Any], Any]] = {
         {"success": True, "public_key": "ssh-ed25519 AAAAC3... fossilsafe"},
     ),
     ("GET", "/api/system/stats"): (
-        _top_schema({"success": {"type": "boolean"}, "data": {"type": "object", "properties": {"cpu_percent": {"type": "number"}, "ram_percent": {"type": "number"}, "cache_disk_percent": {"type": "number"}, "uptime": {"type": "number"}}, "additionalProperties": True}}, required=["success", "data"]),
-        {"success": True, "data": {"cpu_percent": 4.5, "ram_percent": 22.1, "cache_disk_percent": 14.0, "uptime": 86412}},
+        _top_schema({"success": {"type": "boolean"}, "data": {"type": "object", "properties": {"cpu_percent": {"type": "number"}, "ram_percent": {"type": "number"}, "cache_disk_percent": {"type": "number"}, "total_capacity_bytes": {"type": "integer"}, "used_capacity_bytes": {"type": "integer"}, "tapes_online": {"type": "integer"}, "total_slots": {"type": "integer"}, "mailslot_enabled": {"type": "boolean"}, "mailslot_count": {"type": "integer"}, "library_info": {"type": "object", "nullable": True, "additionalProperties": True}}, "additionalProperties": True}}, required=["success", "data"]),
+        {"success": True, "data": {"cpu_percent": 4.5, "ram_percent": 22.1, "cache_disk_percent": 14.0, "total_capacity_bytes": 6000000000000, "used_capacity_bytes": 0, "tapes_online": 1, "total_slots": 0, "mailslot_enabled": False, "mailslot_count": 0, "library_info": {"name": "Standalone Tape Drive", "drive_only": True, "drives": 1, "slots": 0}}},
     ),
     ("GET", "/api/system/streaming"): (
         _top_schema({"success": {"type": "boolean"}, "data": {"type": "object", "additionalProperties": True}}, required=["success", "data"]),
@@ -1628,6 +1628,7 @@ ENDPOINT_RESPONSES: Dict[Tuple[str, str], Tuple[Dict[str, Any], Any]] = {
 QUERY_PARAM_META: Dict[str, Tuple[str, str, Optional[Any]]] = {
     "limit": ("integer", "Maximum number of records to return.", 100),
     "offset": ("integer", "Zero-based pagination offset.", 0),
+    "log_limit": ("integer", "Maximum number of persisted job log lines to return (1-50000).", 200),
     "status": ("string", "Filter by status (e.g., `active`, `history`, `all`).", "all"),
     "drive": ("integer", "Zero-based tape drive index.", 0),
     "kind": ("string", "Report export format (`json` or `txt`).", "json"),

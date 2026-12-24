@@ -891,6 +891,19 @@ class TapeLibraryController:
                 name="mt_status",
                 allow_retry=False,
             )
+            err_text = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
+            if res.returncode != 0 and "busy" in err_text:
+                loaded_bc = self._get_mounted_tape(drive)
+                return {
+                    'available': os.path.exists(dev_path),
+                    'in_use': True,
+                    'loaded_tape': loaded_bc,
+                    'current_tape': loaded_bc,
+                    'drive_number': drive,
+                    'source_slot': None,
+                    'status': 'busy',
+                    'device_busy': True,
+                }
             has_medium = res.returncode == 0 and parse_mt_medium_present(res.stdout or "")
             loaded_bc = self._get_mounted_tape(drive) if has_medium else None
             return {
@@ -1007,10 +1020,16 @@ class TapeLibraryController:
         if self.drive_only_mode:
             if not self.manual_tape_barcode:
                 return []
+            from backend.utils.validation import infer_lto_generation
+            gen, _cap = infer_lto_generation(self.manual_tape_barcode)
+            in_drive = self._get_mounted_tape(0) == self.manual_tape_barcode
             return [{
                 'barcode': self.manual_tape_barcode,
+                'generation': gen,
                 'slot': None,
-                'status': 'available'
+                'status': 'available',
+                'location_type': 'drive' if in_drive else 'slot',
+                'drive_index': 0 if in_drive else None,
             }]
 
         try:
@@ -1146,13 +1165,45 @@ class TapeLibraryController:
     def _medium_present(self, drive: int = 0) -> bool:
         """Check whether an ONLINE medium is seated in the drive."""
         dev_path = self._get_device(drive)
-        res = self.command_runner.run(
-            ['sudo', '-n', 'mt', '-f', dev_path, 'status'],
-            timeout=10,
-            name="mt_status",
-            allow_retry=False,
-        )
-        return res.returncode == 0 and parse_mt_medium_present(res.stdout or "")
+        for attempt in range(4):
+            res = self.command_runner.run(
+                ['sudo', '-n', 'mt', '-f', dev_path, 'status'],
+                timeout=10,
+                name="mt_status",
+                allow_retry=False,
+            )
+            if res.returncode == 0:
+                return parse_mt_medium_present(res.stdout or "")
+            err_text = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
+            if "busy" not in err_text:
+                return False
+            if self._is_ltfs_mounted(drive=drive):
+                return True
+            if attempt < 3:
+                time.sleep(0.5)
+        return False
+
+    def should_eject_after_job(self) -> bool:
+        """Return whether end-of-job cleanup should eject media in the current mode."""
+        if not self.drive_only_mode:
+            return True
+        cfg = getattr(self, '_config', None) or {}
+        tape_cfg = cfg.get('tape', {}) if isinstance(cfg, dict) else {}
+        val = tape_cfg.get('drive_only_eject_after_job', True) if isinstance(tape_cfg, dict) else True
+        if isinstance(val, str):
+            return val.strip().lower() not in ('0', 'false', 'no', 'off')
+        return bool(val)
+
+    @staticmethod
+    def _is_ltfsck_consistent(result) -> bool:
+        """Return True when ltfsck succeeded or exited 1 after confirming volume consistency."""
+        if result.returncode == 0:
+            return True
+        if result.returncode == 1:
+            combined = f"{result.stdout or ''}\n{result.stderr or ''}".lower()
+            if "volume is consistent" in combined and "inconsistent" not in combined and "failed" not in combined:
+                return True
+        return False
 
     def ensure_medium_loaded(self, drive: int = 0) -> bool:
         """Load a cartridge sitting unloaded in the standalone drive bay."""
@@ -1361,7 +1412,8 @@ class TapeLibraryController:
         if self.drive_only_mode:
             self._log_event("info", f"Drive-only mode: Verifying tape '{barcode}' in drive")
             if not self._medium_present(drive):
-                raise TapeLoadError(f"No usable cartridge in drive: insert {barcode}")
+                if not self.ensure_medium_loaded(drive):
+                    raise TapeLoadError(f"No usable cartridge in drive: insert {barcode}")
 
             detected_barcode = self._get_drive_barcode(self._get_device(drive))
 
@@ -1375,6 +1427,26 @@ class TapeLibraryController:
 
             self.manual_tape_barcode = barcode
             self._set_mounted_tape(drive, barcode)
+            if hasattr(self, '_release_verified_at'):
+                self._release_verified_at.pop(drive, None)
+            if self.db:
+                try:
+                    if hasattr(self.db, 'update_tape_inventory'):
+                        from backend.utils.validation import infer_lto_generation
+                        gen, _cap = infer_lto_generation(barcode)
+                        self.db.update_tape_inventory([{
+                            'barcode': barcode,
+                            'generation': gen,
+                            'slot': None,
+                            'status': 'available',
+                            'location_type': 'drive',
+                            'drive_index': drive,
+                            'library_id': getattr(self, 'library_id', None),
+                        }])
+                    if hasattr(self.db, 'increment_tape_mount_count'):
+                        self.db.increment_tape_mount_count(barcode)
+                except Exception as e:
+                    self._log_event("warning", "Failed to update tape mount metadata", {"error": str(e)})
             return True
         
         # Library mode: use changer to load tape
@@ -1451,11 +1523,12 @@ class TapeLibraryController:
             raise TapeLoadError(f"Failed to load tape {barcode}: {e}")
         return False
     
-    def unload_tape(self, drive: int = 0, dest_slot: Optional[int] = None) -> bool:
+    def unload_tape(self, drive: int = 0, dest_slot: Optional[int] = None, eject: Optional[bool] = None) -> bool:
         """
         Unload tape from drive back to its slot after confirming full LTFS release.
 
-        In drive-only mode, clears state after confirming eject/release.
+        In drive-only mode, clears state after confirming eject/release unless eject=False
+        is passed to unmount and unlock the cartridge while keeping it seated.
         """
         blocked = self._get_drive_release_block(drive)
         if blocked:
@@ -1479,10 +1552,20 @@ class TapeLibraryController:
                 self._log_event("info", "No tape currently loaded")
                 return True
 
-            # Always verify OS unmount, LTFS daemon exit, and device descriptor release even if mount disappeared
-            self.unmount_ltfs(drive=drive)
+            # Skip duplicate release verification only immediately after a verified unmount_ltfs.
+            verified_map = getattr(self, '_release_verified_at', None)
+            verified_at = verified_map.get(drive) if isinstance(verified_map, dict) else None
+            already_released = (
+                verified_at is not None
+                and (time.monotonic() - verified_at) < 15.0
+                and not self._is_ltfs_mounted(drive=drive)
+            )
+            if not already_released:
+                self.unmount_ltfs(drive=drive)
+            if isinstance(verified_map, dict):
+                verified_map.pop(drive, None)
 
-            # Drive-only mode: clear LTFS media removal prevention lock then take drive offline
+            # Drive-only mode: clear LTFS media removal prevention lock then optionally take drive offline
             if self.drive_only_mode:
                 sg_dev = self._get_device_sg(drive)
                 dev_path = self._get_device(drive)
@@ -1493,6 +1576,13 @@ class TapeLibraryController:
                         name="sg_prevent_allow",
                         allow_retry=False,
                     )
+                if eject is False:
+                    self.manual_tape_barcode = mounted
+                    self._log_event(
+                        "info",
+                        f"Tape '{mounted}' unmounted and unlocked in drive {drive} (left loaded for reuse).",
+                    )
+                    return True
                 off_res = self.command_runner.run(
                     ['sudo', '-n', 'mt', '-f', dev_path, 'offline'],
                     timeout=120,
@@ -2212,9 +2302,13 @@ class TapeLibraryController:
                 'ltfs',
                 mount_point,
                 '-o',
-                'devname=' + device_path
+                'devname=' + device_path,
+                '-o',
+                'umask=0027',
             ]
 
+            if hasattr(self, '_release_verified_at'):
+                self._release_verified_at.pop(drive, None)
             if not self._wait_for_ltfs_daemon_exit(mount_point, device_path=device_path, timeout=60):
                 raise TapeMountError(f"LTFS daemon still active on {mount_point} or {device_path}")
             if target_sg and device_path == target_sg:
@@ -2384,6 +2478,9 @@ class TapeLibraryController:
 
             if hasattr(self, '_verified_mount_labels'):
                 self._verified_mount_labels.pop(drive, None)
+            if not isinstance(getattr(self, '_release_verified_at', None), dict):
+                self._release_verified_at = {}
+            self._release_verified_at[drive] = time.monotonic()
 
             print("✓ LTFS unmount fully completed")
             return True
@@ -2512,13 +2609,15 @@ class TapeLibraryController:
                 warning_messages.append(ltfsck_warning)
             if ltfsck_path:
                 result = self.command_runner.run([ltfsck_path, ltfsck_device], name="ltfsck")
-                if result.returncode != 0:
+                if not self._is_ltfsck_consistent(result):
                     if not fusermount_path:
                         return {
                             "ok": False,
                             "error": result.stderr or result.stdout or "ltfsck failed",
                         }
                     warning_messages.append(result.stderr or result.stdout or "ltfsck failed")
+                elif result.returncode == 1:
+                    self._log_event("info", "ltfsck confirmed volume is consistent (MAM coherence updated)")
 
             if not self._is_ltfs_mounted(drive=drive):
                 if not fusermount_path:
@@ -2594,8 +2693,10 @@ class TapeLibraryController:
             device_path = self._get_device(drive)
             result = self.command_runner.run(['ltfsck', device_path], name="ltfsck")
 
-            if result.returncode != 0:
+            if not self._is_ltfsck_consistent(result):
                 raise Exception(f"Verification failed: {result.stderr or result.stdout}")
+            if result.returncode == 1:
+                self._log_event("info", "ltfsck confirmed volume is consistent (MAM coherence updated)")
             
             print(f"✓ Tape {mounted} verified successfully")
             return True

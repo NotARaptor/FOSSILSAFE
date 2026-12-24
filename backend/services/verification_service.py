@@ -66,6 +66,7 @@ class VerificationService:
         """
         logger.info(f"Starting Verification Job {job_id} for tapes: {tapes}")
         self.db.update_job_status(job_id, 'running')
+        self._log_job(job_id, "info", f"Starting verification for {len(tapes)} tape(s): {', '.join(tapes)}")
         self._emit_progress(job_id, "Starting verification...", 0)
         
         total_files = 0
@@ -79,6 +80,7 @@ class VerificationService:
         try:
             if not tapes:
                 msg = "Verification failed: no tapes provided."
+                self._log_job(job_id, "error", msg)
                 self.db.update_job_status(job_id, 'failed', error=msg, message=msg, metadata={
                     'files_checked': 0,
                     'files_verified': 0,
@@ -107,6 +109,23 @@ class VerificationService:
                 # Store per-tape report
                 tape_report['job_id'] = job_id
                 self.db.add_verification_report(tape_report)
+                lvl = "info" if tape_report['files_failed'] == 0 and tape_report.get('files_missing', 0) == 0 else "error"
+                self._log_job(
+                    job_id,
+                    lvl,
+                    f"Tape {barcode}: {tape_report.get('files_verified', 0)} verified, "
+                    f"{tape_report.get('files_unverified', 0)} unverified, "
+                    f"{tape_report.get('files_missing', 0)} missing, "
+                    f"{tape_report['files_failed']} failed ({tape_report['files_checked']} scanned).",
+                )
+                details = tape_report.get('failure_details') or []
+                for item in details[:50]:
+                    f_label = item.get('file') or barcode
+                    f_reason = item.get('reason') or 'error'
+                    f_err = item.get('error') or ''
+                    self._log_job(job_id, "warning" if f_reason in ('uncataloged_file', 'missing_reference_checksum') else "error", f"{f_label} [{f_reason}]: {f_err}")
+                if len(details) > 50:
+                    self._log_job(job_id, "warning", f"... and {len(details) - 50} more verification finding(s) on {barcode} (see verification report).")
 
             duration = int(time.time() - start_time)
             if total_failed > 0 or total_missing > 0 or total_verified == 0:
@@ -122,6 +141,7 @@ class VerificationService:
                 f"{total_failed} failed ({total_files} scanned)."
             )
             error_msg = None if status == 'completed' else msg
+            self._log_job(job_id, "info" if status == 'completed' else ("warning" if status == 'warning' else "error"), msg)
             self.db.update_job_status(job_id, status, message=msg, error=error_msg, metadata={
                 'files_checked': total_files,
                 'files_verified': total_verified,
@@ -135,6 +155,7 @@ class VerificationService:
             
         except Exception as e:
             logger.error(f"Verification job failed: {e}")
+            self._log_job(job_id, "error", f"Verification failed: {e}")
             self.db.update_job_status(job_id, 'failed', error=str(e))
             self._emit_progress(job_id, f"Failed: {e}", 0)
         finally:
@@ -263,11 +284,13 @@ class VerificationService:
         loaded = False
         mount_point = None
         try:
+            self._log_job(job_id, "info", f"Loading tape {barcode} for verification")
             controller.load_tape(barcode)
             loaded = True
             mount_point = controller.mount_ltfs(barcode)
             if not mount_point:
                 raise RuntimeError(f"Failed to mount LTFS volume for tape {barcode}")
+            self._log_job(job_id, "info", f"Mounted tape {barcode} at {mount_point}")
 
             db_files = self.db.get_files_by_tape(barcode) or []
             expected_map: Dict[str, Dict] = {}
@@ -381,7 +404,9 @@ class VerificationService:
                     logger.warning(f"Failed to unmount {barcode} after verify: {unmount_err}")
             if loaded:
                 try:
-                    if controller.unload_tape() is False:
+                    eject = controller.should_eject_after_job() if hasattr(controller, 'should_eject_after_job') else None
+                    unload_res = controller.unload_tape(eject=False) if eject is False else controller.unload_tape()
+                    if unload_res is False:
                         raise RuntimeError("Unload refused")
                 except Exception as unload_err:
                     report['files_failed'] += 1
@@ -391,6 +416,13 @@ class VerificationService:
 
         report['duration_seconds'] = int(time.time() - start_time)
         return report
+
+    def _log_job(self, job_id: int, level: str, message: str) -> None:
+        if hasattr(self.db, 'add_job_log'):
+            try:
+                self.db.add_job_log(job_id, level, message)
+            except Exception as exc:
+                logger.debug(f"Failed to persist verification job log for job {job_id}: {exc}")
 
     def _emit_progress(self, job_id, message, percent):
         if self.socketio:

@@ -765,6 +765,7 @@ class Database:
             'imported_signer_key_id TEXT',
             'imported_run_id TEXT',
             'imported_fingerprint TEXT',
+            'metadata TEXT',
         ):
             try:
                 cursor.execute(f"ALTER TABLE jobs ADD COLUMN {col_def}")
@@ -877,6 +878,7 @@ class Database:
             ('catalog_run', 'TEXT'),
             ('source_job_id', 'INTEGER'),
             ('encryption_algorithm', "TEXT DEFAULT 'none'"),
+            ('file_mode', 'INTEGER'),
         ):
             if field not in existing_columns:
                 cursor.execute(f'ALTER TABLE archived_files ADD COLUMN {field} {col_type}')
@@ -1422,7 +1424,8 @@ class Database:
             "worm_lock": "BOOLEAN DEFAULT 0",
             "retention_expires_at": "TIMESTAMP",
             "drive_index": "INTEGER",
-            "location_type": "TEXT"
+            "location_type": "TEXT",
+            "last_accessed": "TIMESTAMP",
         }
         for column, definition in columns.items():
             if column not in existing:
@@ -1570,8 +1573,12 @@ class Database:
         for tape in tapes:
             if not tape.get('barcode'):
                 continue
-            generation = tape.get('generation', 'Unknown')
-            capacity = generation_capacities.get(generation, 2500000000000)  # Default to LTO-6 size
+            from backend.utils.validation import infer_lto_generation
+            inferred_gen, inferred_cap = infer_lto_generation(tape['barcode'])
+            generation = tape.get('generation') or 'Unknown'
+            if generation == 'Unknown' and inferred_gen != 'Unknown':
+                generation = inferred_gen
+            capacity = generation_capacities.get(generation, inferred_cap)
             ltfs_formatted = 1 if tape.get("ltfs_formatted") else 0
             ltfs_verified_at = tape.get("ltfs_verified_at")
             volume_name = tape.get("volume_name")
@@ -1595,7 +1602,12 @@ class Database:
                     END,
                     status = excluded.status,
                     slot = excluded.slot,
-                    capacity_bytes = COALESCE(NULLIF(tapes.capacity_bytes, 0), excluded.capacity_bytes),
+                    capacity_bytes = CASE
+                        WHEN (tapes.generation IS NULL OR tapes.generation = 'Unknown')
+                             AND excluded.generation IS NOT NULL AND excluded.generation != 'Unknown'
+                        THEN excluded.capacity_bytes
+                        ELSE COALESCE(NULLIF(tapes.capacity_bytes, 0), excluded.capacity_bytes)
+                    END,
                     alias = COALESCE(excluded.alias, tapes.alias),
                     ltfs_formatted = COALESCE(tapes.ltfs_formatted, excluded.ltfs_formatted),
                     ltfs_verified_at = COALESCE(tapes.ltfs_verified_at, excluded.ltfs_verified_at),
@@ -1893,6 +1905,7 @@ class Database:
         backup_set_id: str = None,
         file_mtime=None,
         is_encrypted: bool = False,
+        file_mode: Optional[int] = None,
     ):
         """Add an archived file record with full indexing"""
         conn = self._get_conn()
@@ -1901,6 +1914,7 @@ class Database:
         # Extract file name and extension
         file_name = os.path.basename(file_path)
         file_extension = os.path.splitext(file_name)[1].lower() if '.' in file_name else ''
+        mode_val = int(file_mode) if file_mode is not None and not isinstance(file_mode, bool) else None
         
         base_fields = [
             job_id,
@@ -1917,21 +1931,22 @@ class Database:
             backup_set_id,
             file_mtime,
             1 if is_encrypted else 0,
+            mode_val,
         ]
 
         if archived_at:
             cursor.execute('''
                 INSERT INTO archived_files 
                 (job_id, tape_barcode, file_path, file_name, file_extension, file_size, checksum,
-                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime, is_encrypted, archived_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime, is_encrypted, file_mode, archived_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (*base_fields, archived_at))
         else:
             cursor.execute('''
                 INSERT INTO archived_files 
                 (job_id, tape_barcode, file_path, file_name, file_extension, file_size, checksum,
-                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime, is_encrypted)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime, is_encrypted, file_mode)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', base_fields)
 
         conn.commit()
@@ -2278,6 +2293,10 @@ class Database:
         files_without_time = []
         
         for f in files:
+            raw_mode = f.get('file_mode')
+            if raw_mode is None:
+                raw_mode = f.get('mode')
+            mode_val = int(raw_mode) if raw_mode is not None and not isinstance(raw_mode, bool) else None
             row = (
                 f['job_id'],
                 f['tape_barcode'],
@@ -2293,6 +2312,7 @@ class Database:
                 1 if f.get('is_encrypted') else 0,
                 f.get('backup_set_id'),
                 f.get('file_mtime'),
+                mode_val,
             )
             
             if 'archived_at' in f and f['archived_at']:
@@ -2305,8 +2325,8 @@ class Database:
             cursor.executemany('''
                 INSERT INTO archived_files 
                 (job_id, tape_barcode, file_path, file_name, file_extension, file_size, checksum,
-                 file_path_on_tape, tape_position, copy_set_id, copy_type, is_encrypted, backup_set_id, file_mtime, archived_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 file_path_on_tape, tape_position, copy_set_id, copy_type, is_encrypted, backup_set_id, file_mtime, file_mode, archived_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', files_with_time)
         
         # Batch insert files without archived_at
@@ -2314,8 +2334,8 @@ class Database:
             cursor.executemany('''
                 INSERT INTO archived_files 
                 (job_id, tape_barcode, file_path, file_name, file_extension, file_size, checksum,
-                 file_path_on_tape, tape_position, copy_set_id, copy_type, is_encrypted, backup_set_id, file_mtime)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 file_path_on_tape, tape_position, copy_set_id, copy_type, is_encrypted, backup_set_id, file_mtime, file_mode)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', files_without_time)
         
         conn.commit()
@@ -2616,9 +2636,9 @@ class Database:
         
         cursor.execute('''
             UPDATE tapes 
-            SET used_bytes = ?, status = ?
+            SET used_bytes = ?, status = ?, last_accessed = ?
             WHERE barcode = ?
-        ''', (used_bytes, 'used', barcode))
+        ''', (used_bytes, 'used', now_utc_iso(), barcode))
         conn.commit()
 
     def update_tape_ltfs_info(
@@ -3963,9 +3983,12 @@ class Database:
         conn.commit()
 
     def increment_tape_mount_count(self, barcode: str):
-        """Increment the mount count for a tape."""
+        """Increment the mount count and update last_accessed for a tape."""
         conn = self._get_conn()
-        conn.execute("UPDATE tapes SET mount_count = mount_count + 1 WHERE barcode = ?", (barcode,))
+        conn.execute(
+            "UPDATE tapes SET mount_count = COALESCE(mount_count, 0) + 1, last_accessed = ? WHERE barcode = ?",
+            (now_utc_iso(), barcode),
+        )
         conn.commit()
 
     def increment_tape_error_count(self, barcode: str):
@@ -4291,6 +4314,25 @@ class Database:
         if error or (message and status in ('error', 'failed', 'completed_with_errors')):
             fields.append('error = ?')
             values.append(error or message)
+
+        if metadata is not None:
+            if isinstance(metadata, dict):
+                fields.append('metadata = ?')
+                values.append(json.dumps(metadata))
+                if 'files_checked' in metadata:
+                    fields.append('total_files = ?')
+                    values.append(metadata['files_checked'])
+                if 'files_verified' in metadata:
+                    fields.append('files_written = ?')
+                    values.append(metadata['files_verified'])
+                if 'bytes_checked' in metadata:
+                    fields.append('bytes_written = ?')
+                    values.append(metadata['bytes_checked'])
+                    fields.append('total_size = ?')
+                    values.append(metadata['bytes_checked'])
+            else:
+                fields.append('metadata = ?')
+                values.append(json.dumps(metadata))
 
         timestamp_field = None
         if status == 'running':

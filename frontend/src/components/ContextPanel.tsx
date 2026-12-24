@@ -15,7 +15,7 @@ interface ContextPanelProps {
     isOpen: boolean;
     onClose: () => void;
     onRestore?: () => void;
-    onInitialize?: (barcode: string) => void; // kept for compat, unused
+    onInitialize?: (barcode: string) => void;
     onUnload?: () => void;
     onLock?: (barcode: string) => void;
     onExport?: (barcode: string) => void;
@@ -65,6 +65,7 @@ export function ContextPanel({
     tape,
     isOpen,
     onClose,
+    onInitialize,
     onUnload,
     onLock,
     onExport,
@@ -515,6 +516,17 @@ export function ContextPanel({
                         >
                             <AppIcon name="move_up" className="text-sm" />
                             <span className="text-[10px] font-bold uppercase tracking-[0.15em]">Export to Mail Slot</span>
+                        </button>
+                    )}
+
+                    {onInitialize && !tape.is_cleaning_tape && (
+                        <button
+                            type="button"
+                            onClick={() => onInitialize(tape.barcode)}
+                            className="w-full rounded bg-transparent border border-primary/40 px-4 py-3 text-[10px] font-bold text-primary uppercase tracking-[0.2em] hover:bg-primary/10 hover:border-primary transition-all flex items-center justify-center gap-2"
+                        >
+                            <AppIcon name="album" className="text-sm" />
+                            Initialize Tape
                         </button>
                     )}
 

@@ -7941,6 +7941,16 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "description": "Maximum number of persisted job log lines to return (1-50000).",
+            "in": "query",
+            "name": "log_limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -16266,8 +16276,19 @@
                   "data": {
                     "cache_disk_percent": 14.0,
                     "cpu_percent": 4.5,
+                    "library_info": {
+                      "drive_only": true,
+                      "drives": 1,
+                      "name": "Standalone Tape Drive",
+                      "slots": 0
+                    },
+                    "mailslot_count": 0,
+                    "mailslot_enabled": false,
                     "ram_percent": 22.1,
-                    "uptime": 86412
+                    "tapes_online": 1,
+                    "total_capacity_bytes": 6000000000000,
+                    "total_slots": 0,
+                    "used_capacity_bytes": 0
                   },
                   "success": true
                 },
@@ -16283,11 +16304,31 @@
                         "cpu_percent": {
                           "type": "number"
                         },
+                        "library_info": {
+                          "additionalProperties": true,
+                          "nullable": true,
+                          "type": "object"
+                        },
+                        "mailslot_count": {
+                          "type": "integer"
+                        },
+                        "mailslot_enabled": {
+                          "type": "boolean"
+                        },
                         "ram_percent": {
                           "type": "number"
                         },
-                        "uptime": {
-                          "type": "number"
+                        "tapes_online": {
+                          "type": "integer"
+                        },
+                        "total_capacity_bytes": {
+                          "type": "integer"
+                        },
+                        "total_slots": {
+                          "type": "integer"
+                        },
+                        "used_capacity_bytes": {
+                          "type": "integer"
                         }
                       },
                       "type": "object"

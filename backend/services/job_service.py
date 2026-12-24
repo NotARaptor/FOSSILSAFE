@@ -441,23 +441,26 @@ class JobService:
             total_size = result['enumeration']['bytes']
             result['estimates']['total_files'] = result['enumeration']['files']
             result['estimates']['total_size'] = total_size
+            result['estimates']['total_bytes'] = total_size
             result['estimates']['total_size_formatted'] = format_bytes(total_size)
             
             available_tapes = self.db.get_available_tapes()
             generation_capacities = {
                 'LTO-5': 1.5 * 1024**4, 'LTO-6': 2.5 * 1024**4, 'LTO-7': 6.0 * 1024**4,
-                'LTO-8': 12.0 * 1024**4, 'LTO-9': 18.0 * 1024**4,
+                'LTO-8': 12.0 * 1024**4, 'LTO-9': 18.0 * 1024**4, 'LTO-10': 36.0 * 1024**4,
             }
             
-            tape_capacity = 2.5 * 1024**4  # Default LTO-6
-            detected_generation = 'LTO-6'
-            if available_tapes:
-                for tape in available_tapes:
-                    gen = tape.get('generation', 'Unknown')
-                    if gen in generation_capacities:
-                        if generation_capacities[gen] < tape_capacity:
-                            tape_capacity = generation_capacities[gen]
-                            detected_generation = gen
+            known_gens = [
+                tape.get('generation')
+                for tape in available_tapes
+                if tape.get('generation') in generation_capacities
+            ]
+            if known_gens:
+                detected_generation = min(known_gens, key=lambda g: generation_capacities[g])
+                tape_capacity = generation_capacities[detected_generation]
+            else:
+                detected_generation = 'LTO-6'
+                tape_capacity = generation_capacities['LTO-6']
             
             result['estimates']['detected_generation'] = detected_generation
             compressed_capacity = tape_capacity * 2.5
@@ -466,7 +469,7 @@ class JobService:
             
             generation_speeds = {
                 'LTO-5': 140 * 1024**2, 'LTO-6': 160 * 1024**2, 'LTO-7': 300 * 1024**2,
-                'LTO-8': 360 * 1024**2, 'LTO-9': 400 * 1024**2,
+                'LTO-8': 360 * 1024**2, 'LTO-9': 400 * 1024**2, 'LTO-10': 400 * 1024**2,
             }
             write_speed = generation_speeds.get(detected_generation, 160 * 1024**2)
             estimated_seconds = total_size / write_speed if total_size > 0 else 0

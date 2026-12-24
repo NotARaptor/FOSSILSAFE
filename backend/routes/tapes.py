@@ -338,6 +338,20 @@ def load_tape(barcode):
         return error_response(busy_reason or f"Drive {drive} is busy", status_code=409)
     try:
         tape_controller.load_tape(barcode, drive=drive)
+        db = getattr(current_app, "db", None)
+        if db and tape_controller.is_drive_only() and not getattr(tape_controller, "db", None):
+            from backend.utils.validation import infer_lto_generation
+            gen, _cap = infer_lto_generation(barcode)
+            db.update_tape_inventory([{
+                'barcode': barcode,
+                'generation': gen,
+                'slot': None,
+                'status': 'available',
+                'location_type': 'drive',
+                'drive_index': drive,
+                'library_id': lib_id,
+            }])
+            db.increment_tape_mount_count(barcode)
         current_app.log_info(f"Tape {barcode} loaded into drive {drive}", 'tape')
         return success_response(message=f"Tape {barcode} loaded")
     except Exception as e:

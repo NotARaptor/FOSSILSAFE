@@ -134,10 +134,18 @@ export default function EquipmentPage() {
                         id: String(d.id ?? idx),
                         driveIndex: idx,
                         type: d.type || 'LTO-8 SAS',
-                        status: d.status === 'idle' ? 'Online' : d.status === 'busy' ? 'Online' : d.status === 'error' ? 'Error' : 'Offline',
+                        status: ['idle', 'busy', 'in_use', 'reading', 'writing'].includes(d.status)
+                            ? 'Online'
+                            : d.status === 'error'
+                              ? 'Error'
+                              : 'Offline',
                         readiness: d.status || 'idle',
-                        activity: d.status === 'busy' ? 'Working' : 'Idle',
-                        speed: d.status === 'busy' ? 'Active I/O' : '0 MB/s',
+                        activity: ['busy', 'reading', 'writing'].includes(d.status)
+                            ? 'Working'
+                            : d.status === 'in_use'
+                              ? 'Loaded'
+                              : 'Idle',
+                        speed: ['busy', 'reading', 'writing'].includes(d.status) ? 'Active I/O' : '0 MB/s',
                         tape: d.current_tape || 'None',
                         cleaningNeeded: Boolean(d.cleaning_needed),
                         health: score,

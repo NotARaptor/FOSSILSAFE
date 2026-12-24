@@ -115,8 +115,12 @@ Runs on this cartridge
 """
 
 
-def publish(root: Path, barcode: str, catalogs):
-    """Stream signed job history into portable files without rereading old payloads."""
+def publish(root: Path, barcode: str, catalogs, *, defer_sync: bool = False):
+    """Stream signed job history into portable files without rereading old payloads.
+
+    When defer_sync=True, per-file fsync and readback checks are omitted so the caller
+    can flush once on the final index write and verify all files in one sequential pass.
+    """
     with tempfile.TemporaryDirectory(prefix="fs-recovery-") as work:
         base = Path(work)
         with (base / README).open("w", encoding="utf-8") as guide, \
@@ -169,8 +173,9 @@ def publish(root: Path, barcode: str, catalogs):
                 with os.fdopen(fd, "wb") as dst, source.open("rb") as src:
                     shutil.copyfileobj(src, dst)
                     dst.flush()
-                    os.fsync(dst.fileno())
-                if digest(Path(tmp)) != hashes[name]:
+                    if not defer_sync:
+                        os.fsync(dst.fileno())
+                if not defer_sync and digest(Path(tmp)) != hashes[name]:
                     raise IOError(f"Recovery file readback failed: {name}")
                 os.replace(tmp, root / name)
             finally:

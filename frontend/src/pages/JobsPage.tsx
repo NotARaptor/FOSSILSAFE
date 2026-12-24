@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from "react"
 import { useSearchParams } from "react-router-dom"
 import { cn } from "@/lib/utils"
 import { useDemoMode } from "@/lib/demoModeData"
-import { api, Job, Tape } from "@/lib/api"
+import { api, Job, RestoreJobRecord, Tape, VerificationReport } from "@/lib/api"
 import {
     formatJobTypeLabel,
     formatLocalTimestamp,
@@ -35,7 +35,7 @@ interface ExtendedJob extends Job {
     expanded?: boolean;
 }
 
-type JobFilterTab = 'active' | 'all' | 'history';
+type JobFilterTab = 'active' | 'all' | 'history' | 'restore';
 
 export default function JobsPage() {
     const [searchParams, setSearchParams] = useSearchParams();
@@ -44,9 +44,11 @@ export default function JobsPage() {
 
     const initialTabParam = (searchParams.get('tab') || '').toLowerCase();
     const initialTab: JobFilterTab =
-        initialTabParam === 'all' ? 'all' : initialTabParam === 'history' ? 'history' : 'active';
+        initialTabParam === 'all' ? 'all' : initialTabParam === 'history' ? 'history' : initialTabParam === 'restore' ? 'restore' : 'active';
 
     const [jobs, setJobs] = useState<ExtendedJob[]>([]);
+    const [restoreJobs, setRestoreJobs] = useState<RestoreJobRecord[]>([]);
+    const [verificationReports, setVerificationReports] = useState<VerificationReport[]>([]);
     const [jobCounts, setJobCounts] = useState<{ active: number; history: number; all: number }>({
         active: 0,
         history: 0,
@@ -63,6 +65,7 @@ export default function JobsPage() {
     const jobsPerPage = 25;
     const jobsRef = useRef<ExtendedJob[]>([]);
     const jobLogsRef = useRef<Record<number, Array<string | { timestamp?: string; level?: string; message?: string }>>>({});
+    const jobLogStatusRef = useRef<Record<number, string>>({});
     useEffect(() => {
         jobsRef.current = jobs;
     }, [jobs]);
@@ -89,7 +92,7 @@ export default function JobsPage() {
     useEffect(() => {
         const paramTab = (searchParams.get('tab') || '').toLowerCase();
         queueMicrotask(() => {
-            if (paramTab === 'all' || paramTab === 'history' || paramTab === 'active') {
+            if (paramTab === 'all' || paramTab === 'history' || paramTab === 'active' || paramTab === 'restore') {
                 setStatusFilter(paramTab);
                 setCurrentPage(1);
             }
@@ -154,6 +157,21 @@ export default function JobsPage() {
             return;
         }
 
+        if (statusFilter === 'restore') {
+            if (!silent && restoreJobs.length === 0) {
+                setLoading(true);
+            }
+            const res = await api.getRestoreJobs(100);
+            if (res.success && res.data) {
+                setRestoreJobs(res.data.jobs || []);
+                setError(null);
+            } else if (!restoreJobs.length) {
+                setError(res.error || 'Failed to load restore jobs');
+            }
+            setLoading(false);
+            return;
+        }
+
         if (!silent && jobsRef.current.length === 0) {
             setLoading(true);
         }
@@ -180,20 +198,34 @@ export default function JobsPage() {
             const expandedJobs = fetchedJobs.filter((j: Job) =>
                 jobsRef.current.find((ej) => ej.id === j.id)?.expanded || (jobsRef.current.length === 0 && j === fetchedJobs[0])
             );
+            let needsVerifyReports = false;
             for (const j of expandedJobs) {
-                if (isActiveJobStatus(j.status) || !jobLogsRef.current[j.id]) {
+                const statusChanged = jobLogStatusRef.current[j.id] !== j.status;
+                if (isActiveJobStatus(j.status) || !jobLogsRef.current[j.id] || statusChanged) {
+                    const capturedStatus = j.status;
                     void api.getJob(j.id).then((logRes) => {
                         if (logRes.success && logRes.data?.logs) {
+                            jobLogStatusRef.current[j.id] = capturedStatus;
                             setJobLogs((prev) => ({ ...prev, [j.id]: logRes.data!.logs }));
                         }
                     });
                 }
+                if (String(j.job_type || j.type || '').toLowerCase().includes('verif')) {
+                    needsVerifyReports = true;
+                }
+            }
+            if (needsVerifyReports) {
+                void api.getVerificationReports(50).then((repRes) => {
+                    if (repRes.success && repRes.data) {
+                        setVerificationReports(repRes.data);
+                    }
+                });
             }
         } else if (!jobsRef.current.length) {
             setError(res.error || 'Failed to load jobs');
         }
         setLoading(false);
-    }, [isDemoMode, currentPage, jobsPerPage, statusFilter]);
+    }, [isDemoMode, currentPage, jobsPerPage, statusFilter, restoreJobs.length]);
 
     useEffect(() => {
         let cancelled = false;
@@ -254,9 +286,19 @@ export default function JobsPage() {
         ));
 
         if (isExpanding && !isDemoMode) {
+            const targetJob = jobs.find(j => j.id === id);
             const res = await api.getJob(id);
             if (res.success && res.data?.logs) {
+                if (targetJob) {
+                    jobLogStatusRef.current[id] = res.data.job?.status || targetJob.status;
+                }
                 setJobLogs(prev => ({ ...prev, [id]: res.data!.logs }));
+            }
+            if (targetJob && String(targetJob.job_type || targetJob.type || '').toLowerCase().includes('verif')) {
+                const repRes = await api.getVerificationReports(50);
+                if (repRes.success && repRes.data) {
+                    setVerificationReports(repRes.data);
+                }
             }
         }
     };
@@ -387,9 +429,78 @@ export default function JobsPage() {
                         >
                             History <span className="ml-2 px-1.5 py-0.5 rounded bg-[#18181b] text-[#a1a1aa] text-[9px]">{jobCounts.history}</span>
                         </button>
+                        <button
+                            type="button"
+                            onClick={() => handleTabChange('restore')}
+                            className={cn(
+                                "px-4 py-3 text-[10px] font-bold uppercase tracking-widest border-b-2 transition-colors whitespace-nowrap",
+                                statusFilter === 'restore' ? "text-primary border-primary" : "text-[#a1a1aa] hover:text-white border-transparent"
+                            )}
+                        >
+                            Restore <span className="ml-2 px-1.5 py-0.5 rounded bg-[#18181b] text-[#a1a1aa] text-[9px]">{restoreJobs.length}</span>
+                        </button>
                     </div>
 
-                    {displayedJobs.length === 0 ? (
+                    {statusFilter === 'restore' ? (
+                        restoreJobs.length === 0 ? (
+                            <div className="flex items-center justify-center h-64 border border-[#27272a] rounded bg-[#121214]/50">
+                                <div className="text-center space-y-2">
+                                    <AppIcon name="settings_backup_restore" className="text-4xl text-[#a1a1aa]" />
+                                    <p className="text-[#a1a1aa] text-sm">No restore jobs found</p>
+                                </div>
+                            </div>
+                        ) : (
+                            <div className="border border-[#27272a] rounded overflow-x-auto bg-[#121214]/50">
+                                <table className="w-full text-left text-xs border-collapse">
+                                    <thead className="bg-[#18181b] text-[#a1a1aa] uppercase text-[10px] font-bold tracking-[0.15em] border-b border-[#27272a]">
+                                        <tr>
+                                            <th className="px-6 py-4 w-28">Restore ID</th>
+                                            <th className="px-6 py-4 w-36">Status</th>
+                                            <th className="px-6 py-4">Destination</th>
+                                            <th className="px-6 py-4 w-44">Tapes</th>
+                                            <th className="px-6 py-4 w-32">Files</th>
+                                            <th className="px-6 py-4 w-48">Started ({tzLabel})</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-[#27272a] bg-[#09090b]/40">
+                                        {restoreJobs.map((rj) => {
+                                            const total = rj.files_total ?? rj.total_files ?? 0;
+                                            const restored = rj.files_restored ?? 0;
+                                            const tapesLabel = Array.isArray(rj.tapes)
+                                                ? rj.tapes.join(', ')
+                                                : typeof rj.tapes === 'string'
+                                                  ? rj.tapes
+                                                  : '--';
+                                            return (
+                                                <tr key={rj.id} className="hover:bg-white/[0.03] transition-colors">
+                                                    <td className="px-6 py-4 font-mono text-white font-bold">RST-{rj.id}</td>
+                                                    <td className="px-6 py-4">
+                                                        <span className={cn(
+                                                            "inline-flex items-center rounded px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider border",
+                                                            getStatusBadgeClasses(rj.status)
+                                                        )}>
+                                                            {String(rj.status || '').replace(/_/g, ' ')}
+                                                        </span>
+                                                    </td>
+                                                    <td className="px-6 py-4 font-mono text-[11px] text-white/90 break-all">
+                                                        {rj.destination || '--'}
+                                                        {(rj.error || rj.error_message) && (
+                                                            <div className="text-[10px] text-destructive-text mt-1">{rj.error || rj.error_message}</div>
+                                                        )}
+                                                    </td>
+                                                    <td className="px-6 py-4 font-mono text-[11px] text-[#a1a1aa]">{tapesLabel || '--'}</td>
+                                                    <td className="px-6 py-4 font-mono text-[11px] text-[#a1a1aa]">{restored} / {total}</td>
+                                                    <td className="px-6 py-4 font-mono text-[11px] text-[#a1a1aa]">
+                                                        {formatLocalTimestamp(rj.started_at || rj.created_at)}
+                                                    </td>
+                                                </tr>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )
+                    ) : displayedJobs.length === 0 ? (
                         <div className="flex items-center justify-center h-64 border border-[#27272a] rounded bg-[#121214]/50">
                             <div className="text-center space-y-2">
                                 <AppIcon name="inbox" className="text-4xl text-[#a1a1aa]" />
@@ -525,9 +636,16 @@ export default function JobsPage() {
                                                                         </div>
                                                                         <button
                                                                             type="button"
-                                                                            onClick={(e) => {
+                                                                            onClick={async (e) => {
                                                                                 e.stopPropagation();
-                                                                                const lines = logsForJob.map((log) =>
+                                                                                let exportSource = logsForJob;
+                                                                                if (!isDemoMode) {
+                                                                                    const fullRes = await api.getJob(job.id, 50000);
+                                                                                    if (fullRes.success && fullRes.data?.logs) {
+                                                                                        exportSource = fullRes.data.logs;
+                                                                                    }
+                                                                                }
+                                                                                const lines = exportSource.map((log) =>
                                                                                     typeof log === 'string'
                                                                                         ? log
                                                                                         : `${formatLocalTimestamp(log.timestamp)} [${log.level || 'info'}] ${log.message}`
@@ -566,10 +684,34 @@ export default function JobsPage() {
                                                                         ) : (
                                                                             <div className="text-[#a1a1aa] text-xs py-2">
                                                                                 No persisted log lines recorded for JOB-{job.id}. Current status: {job.status}.
+                                                                                {job.status_message ? ` ${job.status_message}` : ''}
                                                                                 {job.error_message || job.error ? ` Error: ${job.error_message || job.error}` : ''}
                                                                             </div>
                                                                         )}
                                                                     </div>
+                                                                    {String(job.job_type || job.type || '').toLowerCase().includes('verif') && (() => {
+                                                                        const matchingReports = verificationReports.filter((r) => r.job_id === job.id);
+                                                                        if (matchingReports.length === 0) return null;
+                                                                        return (
+                                                                            <div className="rounded border border-[#27272a] bg-[#121214] p-3 space-y-2">
+                                                                                <div className="text-[10px] font-bold text-[#a1a1aa] uppercase tracking-[0.2em]">Verification Report</div>
+                                                                                {matchingReports.map((rep, rIdx) => (
+                                                                                    <div key={rep.id ?? rIdx} className="text-[11px] font-mono text-white/90 space-y-1">
+                                                                                        <div>
+                                                                                            {rep.tape_barcode || 'Tape'}: {rep.files_verified ?? 0} verified, {rep.files_unverified ?? 0} unverified, {rep.files_missing ?? 0} missing, {rep.files_failed ?? 0} failed ({rep.files_checked ?? 0} scanned)
+                                                                                        </div>
+                                                                                        {Array.isArray(rep.failure_details) && rep.failure_details.length > 0 && (
+                                                                                            <ul className="pl-4 list-disc text-[10px] text-destructive-text space-y-0.5">
+                                                                                                {rep.failure_details.slice(0, 10).map((fd, fIdx) => (
+                                                                                                    <li key={fIdx}>{fd.file || rep.tape_barcode}: {fd.error || fd.reason}</li>
+                                                                                                ))}
+                                                                                            </ul>
+                                                                                        )}
+                                                                                    </div>
+                                                                                ))}
+                                                                            </div>
+                                                                        );
+                                                                    })()}
                                                                 </div>
 
                                                                 <div className="lg:w-48 flex flex-col lg:border-l border-[#27272a] lg:pl-8">

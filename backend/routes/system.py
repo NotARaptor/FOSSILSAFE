@@ -162,6 +162,7 @@ def get_system_stats():
         pass
 
     # Get Tape Stats
+    lib_info = None
     if tape_controller:
         try:
             # We can get slots from controller or DB
@@ -186,18 +187,17 @@ def get_system_stats():
                 active_jobs = db.get_active_jobs()
                 hardware_locked = any(j.get('job_type') in ('tape_wipe', 'tape_format', 'tape_move', 'tape_import', 'tape_export') for j in active_jobs)
             
-            # Get Library Info for precise slot count
-            # Use getattr to avoid crash if method missing
+            # Get Library Info for precise slot count and drive-only flag
             if hasattr(tape_controller, 'get_library_info'):
-                 # Skip hardware polling if a bus-locking operation is running
-                 if db and hardware_locked:
-                     current_app.log_info("Skipping get_library_info - bus is locked by active erase/format operation", "system")
-                 else:
-                     lib_info = tape_controller.get_library_info()
-                     if lib_info:
-                         total_slots = lib_info.get('slots', total_slots)
-                         mailslot_enabled = lib_info.get('mailslot_enabled', False)
-                         mailslot_count = lib_info.get('mailslot_count', 0)
+                if db and hardware_locked:
+                    current_app.log_info("Skipping get_library_info - bus is locked by active erase/format operation", "system")
+                    lib_info = getattr(tape_controller, '_library_info_cache', None)
+                else:
+                    lib_info = tape_controller.get_library_info()
+                if isinstance(lib_info, dict):
+                    total_slots = lib_info.get('slots', total_slots)
+                    mailslot_enabled = lib_info.get('mailslot_enabled', False)
+                    mailslot_count = lib_info.get('mailslot_count', 0)
                 
         except Exception as e:
             current_app.log_error(f"Error getting tape stats: {e}", "system")
@@ -213,7 +213,8 @@ def get_system_stats():
             'tapes_online': tapes_online,
             'total_slots': total_slots,
             'mailslot_enabled': mailslot_enabled,
-            'mailslot_count': mailslot_count
+            'mailslot_count': mailslot_count,
+            'library_info': lib_info,
         }
     })
 

@@ -35,6 +35,7 @@ type ExtendedInventoryTape = Tape & {
     drive_source_slot?: number | string
     generation?: string
     last_accessed?: string
+    last_write?: string
     updated_at?: string
 }
 
@@ -182,7 +183,7 @@ export default function TapesPage() {
                     used: cleaning ? 'N/A' : formatCapacity(t.used_bytes || 0),
                     total: cleaning ? 'N/A' : formatCapacity(t.capacity_bytes || 0),
                     type: inferTapeType(t),
-                    date: t.last_accessed || t.updated_at ? String(t.last_accessed || t.updated_at).slice(0, 10) : '--',
+                    date: t.last_accessed || t.last_write || t.updated_at ? String(t.last_accessed || t.last_write || t.updated_at).slice(0, 10) : '--',
                     mount_count: t.mount_count || 0,
                     error_count: t.error_count || 0,
                     trust: t.trust_status || 'unknown',
@@ -434,13 +435,44 @@ export default function TapesPage() {
 
     if (tapes.length === 0) {
         return (
-            <EmptyState
-                icon={Inbox}
-                title="No Tapes in Library"
-                message="No tapes found during scan."
-                action={handleScanLibrary}
-                actionLabel="Force Rescan"
-            />
+            <div className="space-y-6">
+                <EmptyState
+                    icon={Inbox}
+                    title="No Tapes in Library"
+                    message={stats?.library_info?.drive_only
+                        ? "No tapes registered yet. Insert a cartridge into the drive and enter its barcode below to load it."
+                        : "No tapes found during scan."}
+                    action={handleScanLibrary}
+                    actionLabel="Force Rescan"
+                />
+                {stats?.library_info?.drive_only && (
+                    <div className="mx-auto max-w-md rounded-lg border border-[#27272a] bg-[#121214] p-4">
+                        <label className="block text-[10px] font-bold uppercase tracking-widest text-[#a1a1aa] mb-2">
+                            Standalone Drive — Load Cartridge
+                        </label>
+                        <div className="flex items-center gap-2">
+                            <div className="relative flex-1">
+                                <QrCode className="absolute left-2.5 top-2.5 text-[#a1a1aa] size-4" />
+                                <input
+                                    className="h-9 w-full rounded-md border border-[#27272a] bg-[#18181b] pl-9 pr-3 text-xs text-white placeholder-[#71717a] focus:border-primary focus:ring-1 focus:ring-primary transition-all outline-none uppercase font-mono"
+                                    placeholder="MANUAL BARCODE"
+                                    type="text"
+                                    value={manualBarcode}
+                                    onChange={(e) => setManualBarcode(e.target.value.toUpperCase())}
+                                    onKeyDown={(e) => e.key === 'Enter' && handleManualLoad()}
+                                />
+                            </div>
+                            <button
+                                onClick={handleManualLoad}
+                                disabled={!manualBarcode || manualLoading}
+                                className="h-9 px-4 rounded-md bg-primary/10 text-primary border border-primary/20 hover:bg-primary/20 text-xs font-bold uppercase disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                                {manualLoading ? 'Loading...' : 'Load'}
+                            </button>
+                        </div>
+                    </div>
+                )}
+            </div>
         );
     }
 

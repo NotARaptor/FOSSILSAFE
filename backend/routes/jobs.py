@@ -49,7 +49,12 @@ def get_job(job_id: int):
         job = job_service.get_job(job_id)
         if not job:
             return error_response('Job not found', code="not_found", status_code=404)
-        logs = job_service.get_job_logs(job_id)
+        raw_log_limit = request.args.get('log_limit', 200)
+        try:
+            log_limit = max(1, min(int(raw_log_limit), 50000))
+        except (TypeError, ValueError):
+            log_limit = 200
+        logs = job_service.get_job_logs(job_id, limit=log_limit)
         return success_response(data={'job': job, 'logs': logs})
     except Exception as e:
         return error_response(str(e))

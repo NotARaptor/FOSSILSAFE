@@ -582,13 +582,18 @@ class CatalogRebuildEngine:
                             group_matched += 1
                             continue
                         is_enc = 1 if (item.get('is_encrypted') or cat_enc) else 0
+                        raw_mode = item.get('file_mode')
+                        if raw_mode is None:
+                            raw_mode = item.get('mode')
+                        file_mode = int(raw_mode) if raw_mode is not None and not isinstance(raw_mode, bool) else None
                         conn.execute(
                             """
                             INSERT INTO archived_files
                             (job_id, file_path, file_name, file_extension, file_size, file_mtime,
                              checksum, tape_barcode, file_path_on_tape, tape_position, is_encrypted,
-                             backup_set_id, compression, encryption_algorithm, catalog_run, source_job_id)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             backup_set_id, compression, encryption_algorithm, catalog_run, source_job_id,
+                             file_mode)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 local_job_id,
@@ -607,6 +612,7 @@ class CatalogRebuildEngine:
                                 enc_alg if is_enc else 'none',
                                 catalog.get('run_id') or run_id,
                                 source_id,
+                                file_mode,
                             ),
                         )
                         group_created += 1

@@ -117,17 +117,59 @@ export interface SystemInfo {
     mailslot_count?: number
     drives?: { total: number; busy: number }
     jobs?: { active: number }
-    library_info?: { name?: string; slots?: number; drive_only?: boolean }
+    library_info?: {
+        name?: string
+        model?: string
+        vendor?: string
+        drives?: number
+        slots?: number
+        drive_only?: boolean
+        online?: boolean
+        state?: string
+        mailslot_enabled?: boolean
+        mailslot_count?: number
+    } | null
 }
 
 export interface Drive {
     id: string
     type: string
     serial?: string
-    status: 'idle' | 'busy' | 'error' | 'offline' | 'reading' | 'writing'
+    status: 'idle' | 'busy' | 'in_use' | 'error' | 'offline' | 'reading' | 'writing'
     current_tape?: string
     head_hours?: number
     cleaning_needed?: boolean
+}
+
+export interface VerificationReport {
+    id?: number
+    job_id?: number
+    tape_barcode?: string
+    files_checked?: number
+    files_verified?: number
+    files_unverified?: number
+    files_missing?: number
+    files_failed?: number
+    bytes_checked?: number
+    duration_seconds?: number
+    failure_details?: Array<{ file?: string; reason?: string; error?: string; expected?: string; actual?: string }>
+    created_at?: string
+}
+
+export interface RestoreJobRecord {
+    id: number
+    status: string
+    destination?: string
+    tapes?: string[] | string
+    files_total?: number
+    total_files?: number
+    files_restored?: number
+    started_at?: string
+    completed_at?: string
+    created_at?: string
+    error?: string
+    error_message?: string
+    metadata?: Record<string, unknown> | string
 }
 
 export interface NotificationSettings {
@@ -524,8 +566,9 @@ export class ApiClient {
         return this.request<{ mounts: { id: string; name: string; path: string; type: string }[] }>('/api/system/mounts')
     }
 
-    async getJob(jobId: number) {
-        return this.request<{ job: Job; logs: string[] }>(`/api/jobs/${jobId}`)
+    async getJob(jobId: number, logLimit?: number) {
+        const query = logLimit ? `?log_limit=${encodeURIComponent(String(logLimit))}` : ''
+        return this.request<{ job: Job; logs: Array<string | { timestamp?: string; level?: string; message?: string }> }>(`/api/jobs/${jobId}${query}`)
     }
 
     async cancelJob(jobId: number) {
@@ -566,7 +609,9 @@ export class ApiClient {
                     sufficient_tapes?: boolean
                     available_tapes?: number
                     tapes_needed_compressed?: number
+                    total_size?: number
                     total_bytes?: number
+                    detected_generation?: string
                 }
             }
         }>('/api/jobs/dryrun', {
@@ -760,7 +805,16 @@ export class ApiClient {
     }
 
     async getRestoreJobs(limit = 50) {
-        return this.request<{ jobs: Job[] }>(`/api/restore/jobs?limit=${limit}`)
+        return this.request<{ jobs: RestoreJobRecord[] }>(`/api/restore/jobs?limit=${limit}`)
+    }
+
+    async getVerificationReports(limit = 50) {
+        const res = await this.request<VerificationReport[] | { reports?: VerificationReport[] }>(`/api/verification/reports?limit=${limit}`)
+        if (res.success && res.data) {
+            const list = Array.isArray(res.data) ? res.data : (res.data.reports || [])
+            return { success: true as const, data: list }
+        }
+        return { success: false as const, error: res.error, data: [] as VerificationReport[] }
     }
 
     // Audit
@@ -820,7 +874,7 @@ export class ApiClient {
                 id: string;
                 type: string;
                 serial?: string;
-                status: 'idle' | 'busy' | 'error' | 'offline' | 'reading' | 'writing';
+                status: 'idle' | 'busy' | 'in_use' | 'error' | 'offline' | 'reading' | 'writing';
                 current_tape?: string;
                 head_hours?: number;
                 cleaning_needed?: boolean;

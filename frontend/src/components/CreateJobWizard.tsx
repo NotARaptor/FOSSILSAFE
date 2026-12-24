@@ -65,7 +65,9 @@ interface PreflightResults {
             sufficient_tapes?: boolean
             available_tapes?: number
             tapes_needed_compressed?: number
+            total_size?: number
             total_bytes?: number
+            detected_generation?: string
         }
     }
     passed?: boolean
@@ -1033,11 +1035,11 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                 <div className="flex items-center gap-6">
                                                     <div className="flex flex-col">
                                                         <span className="text-[8px] font-bold text-[#a1a1aa] uppercase tracking-tight">Total Est. Size</span>
-                                                        <span className="text-sm font-mono text-white font-bold">{format_bytes(preflightResults.result?.estimates?.total_bytes || 0)}</span>
+                                                        <span className="text-sm font-mono text-white font-bold">{format_bytes(preflightResults.result?.estimates?.total_size ?? preflightResults.result?.estimates?.total_bytes ?? 0)}</span>
                                                     </div>
                                                     <div className="h-8 w-px bg-[#27272a]"></div>
                                                     <div className="flex flex-col">
-                                                        <span className="text-sm font-mono text-white font-bold">{preflightResults.result?.estimates?.tapes_needed_compressed} LTO-8 Tapes</span>
+                                                        <span className="text-sm font-mono text-white font-bold">{preflightResults.result?.estimates?.tapes_needed_compressed} {preflightResults.result?.estimates?.detected_generation || 'LTO'} Tapes</span>
                                                     </div>
                                                 </div>
 

@@ -476,6 +476,7 @@ class BackupEngine:
                 'mtime': entry.get('mtime') or entry.get('date') or manifest.get('generated'),
                 'date': entry.get('date') or entry.get('mtime') or manifest.get('generated'),
                 'tape_position': entry.get('tape_position'),
+                **({'mode': int(entry['mode'])} if entry.get('mode') is not None else {}),
             })
         
         previous = manifest.get('previous_volumes', [])
@@ -524,17 +525,18 @@ class BackupEngine:
             logger.error(f"Failed to sign catalog for job {job_id} on {tape_barcode}: {e}")
             raise RuntimeError(f"Failed to sign catalog for job {job_id} on {tape_barcode}: {e}") from e
 
-        def _atomic_write_json(target_path: Path, payload: Dict) -> None:
+        def _atomic_write_json(target_path: Path, payload: Dict, *, sync: bool = False) -> str:
+            raw_bytes = json.dumps(payload, indent=2).encode('utf-8')
+            expected_sha = hashlib.sha256(raw_bytes).hexdigest()
             fd, tmp_name = tempfile.mkstemp(prefix='.catalog_tmp_', dir=str(target_path.parent))
             try:
-                with os.fdopen(fd, 'w') as f:
-                    json.dump(payload, f, indent=2)
+                with os.fdopen(fd, 'wb') as f:
+                    f.write(raw_bytes)
                     f.flush()
-                    os.fsync(f.fileno())
+                    if sync:
+                        os.fsync(f.fileno())
                 os.replace(tmp_name, target_path)
-                with target_path.open('r') as saved:
-                    if json.load(saved) != payload:
-                        raise IOError(f"Catalog readback mismatch: {target_path.name}")
+                return expected_sha
             except Exception:
                 if os.path.exists(tmp_name):
                     os.unlink(tmp_name)
@@ -555,7 +557,9 @@ class BackupEngine:
             suffix += 1
 
         try:
-            _atomic_write_json(job_catalog_path, signed_catalog)
+            verify_targets = []
+            job_cat_sha = _atomic_write_json(job_catalog_path, signed_catalog, sync=False)
+            verify_targets.append((job_catalog_path, job_cat_sha))
 
             # Build/update index listing all per-job catalogs on this tape
             catalog_entries = []
@@ -577,7 +581,10 @@ class BackupEngine:
                         'total_bytes': cat_obj.get('total_bytes', 0),
                     })
 
-            recovery_hashes = portable_recovery.publish(mount_root, tape_barcode, history())
+            recovery_hashes = portable_recovery.publish(mount_root, tape_barcode, history(), defer_sync=True)
+            for rec_name, rec_sha in recovery_hashes.items():
+                verify_targets.append((mount_root / rec_name, rec_sha))
+
             index_payload = {
                 'version': '1.0',
                 'tape_barcode': tape_barcode,
@@ -591,9 +598,18 @@ class BackupEngine:
             legacy_payload['catalog_files'] = [e['filename'] for e in catalog_entries]
             signed_legacy = sign_catalog(legacy_payload)
             latest = mount_root / 'FOSSILSAFE_CATALOG.json'
-            _atomic_write_json(latest, signed_legacy)
-            index_payload['latest_sha256'] = portable_recovery.digest(latest)
-            _atomic_write_json(mount_root / portable_recovery.INDEX, sign_catalog(index_payload))
+            latest_sha = _atomic_write_json(latest, signed_legacy, sync=False)
+            verify_targets.append((latest, latest_sha))
+
+            index_payload['latest_sha256'] = latest_sha
+            index_path = mount_root / portable_recovery.INDEX
+            index_sha = _atomic_write_json(index_path, sign_catalog(index_payload), sync=True)
+            verify_targets.append((index_path, index_sha))
+
+            # Single sequential readback verification pass across all written metadata files
+            for target_path, expected_sha in verify_targets:
+                if portable_recovery.digest(target_path) != expected_sha:
+                    raise IOError(f"Catalog readback mismatch: {target_path.name}")
 
             logger.info(f"Wrote catalog {job_filename} to tape {tape_barcode}")
             return signed_catalog["security"]["catalog_hash"]
@@ -2595,6 +2611,7 @@ class BackupEngine:
                                     'checksum': checksum,
                                     'mtime': file_info.get('mtime'),
                                     'tape_position': tape_position,
+                                    **({'mode': int(file_info['mode'])} if file_info.get('mode') is not None else {}),
                                 })
 
                                 self.db.add_job_log(job_id, "info", f"Payload {file_path} written, catalog pending. Tape pos: {tape_position}")
@@ -2744,7 +2761,8 @@ class BackupEngine:
                             progress.errors.append({'type': 'unmount', 'tape': tape_barcode, 'error': str(e)})
                     if tape_loaded and cleanup_ok:
                         try:
-                            unload_res = controller.unload_tape(drive=drive)
+                            eject = controller.should_eject_after_job() if hasattr(controller, 'should_eject_after_job') else None
+                            unload_res = controller.unload_tape(drive=drive, eject=False) if eject is False else controller.unload_tape(drive=drive)
                             if unload_res is False:
                                 raise RuntimeError(f"unload_tape returned False for {tape_barcode} on drive {drive}")
                         except Exception as e:
@@ -2787,6 +2805,7 @@ class BackupEngine:
                             file_path_on_tape=item['file_path_on_tape'], file_size=item['size'],
                             checksum=item['checksum'], tape_position=item['tape_position'],
                             backup_set_id=backup_set_id, file_mtime=item['mtime'],
+                            file_mode=item.get('mode'),
                             is_encrypted=encryption == 'software', copy_type=None,
                         ))
                     try:
@@ -3069,6 +3088,10 @@ class BackupEngine:
                 else:
                     # Local or NFS
                     full_local_path = os.path.join(smb_path, file_path)
+                    try:
+                        file_info['mode'] = stat_mod.S_IMODE(os.stat(full_local_path).st_mode) & 0o0777
+                    except OSError:
+                        pass
                     shutil.copy2(full_local_path, staged_file)
             except Exception as e:
                 return False, f"Download failed: {e}", None
