@@ -53,10 +53,16 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
             let csrfToken = '';
             try {
                 const csrfRes = await fetch('/api/csrf-token', { credentials: 'include' });
+                if (!csrfRes.ok) {
+                    throw new Error(`Failed to acquire CSRF token (HTTP ${csrfRes.status})`);
+                }
                 const csrfData = await csrfRes.json();
-                csrfToken = csrfData.csrf_token;
+                csrfToken = csrfData.csrf_token || csrfData.data?.csrf_token || '';
+                if (!csrfToken) {
+                    throw new Error('CSRF token missing from server response');
+                }
             } catch (e) {
-                console.warn("Failed to fetch CSRF token", e);
+                throw new Error(e instanceof Error ? e.message : 'Failed to acquire CSRF token');
             }
 
             // Construct headers helper
@@ -83,10 +89,15 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
 
             if (sessionRes.status === 405) throw new Error("API Method Not Allowed (405). Check backend permissions/routes.");
             if (sessionRes.status === 401) throw new Error("Unauthorized");
+            if (!sessionRes.ok) {
+                const errBody = await sessionRes.json().catch(() => null);
+                throw new Error(errBody?.error?.message || errBody?.error || `Failed to create upload session (${sessionRes.status})`);
+            }
 
             const sessionData = await sessionRes.json();
             if (!sessionData.success) throw new Error(sessionData.error?.message || sessionData.error || 'Failed to create upload session');
-            const sessionId = sessionData.data.session_id;
+            const sessionId = sessionData.data?.session_id;
+            if (!sessionId) throw new Error('Upload session ID missing from server response');
 
             // 2. Upload Chunks using byte offsets matching backend /api/uploads/chunk/<id>
             const CHUNK_SIZE = 10 * 1024 * 1024; // 10MB
@@ -126,11 +137,17 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
                 headers: getHeaders('application/json'),
                 body: JSON.stringify({ expected_checksum: '' })
             });
-            const finalizeData = await finalizeRes.json();
+            const finalizeData = await finalizeRes.json().catch(() => null);
 
-            if (!finalizeData.success) throw new Error(finalizeData.error);
+            if (!finalizeRes.ok || !finalizeData?.success) {
+                const errMsg = finalizeData?.error?.message || finalizeData?.error || `Upload finalization failed (${finalizeRes.status})`;
+                throw new Error(typeof errMsg === 'string' ? errMsg : 'Upload finalization failed');
+            }
 
-            const stagingPath = finalizeData.data.staging_path;
+            const stagingPath = finalizeData.data?.staging_path;
+            if (!stagingPath) {
+                throw new Error('Server did not return a staging path after upload finalization');
+            }
 
             setFiles(prev => prev.map(f => f.id === fileObj.id ? { ...f, status: 'completed', sessionId, stagingPath, progress: 100 } : f));
             return stagingPath;
@@ -249,6 +266,11 @@ export function BrowserUploadStep({ groupId, onUploadComplete }: BrowserUploadSt
                                         style={{ width: `${file.progress}%` }}
                                     />
                                 </div>
+                                {file.status === 'error' && file.error && (
+                                    <p role="alert" className="text-[11px] text-red-400 mt-1 break-words">
+                                        {file.error}
+                                    </p>
+                                )}
                             </div>
                             {!uploading && file.status !== 'completed' && (
                                 <button

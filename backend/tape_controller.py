@@ -148,9 +148,14 @@ def _probe_drive_owners(binary, paths, run):
             if os.path.exists(sibling):
                 nodes.add(sibling)
 
-    prefix = [] if os.geteuid() == 0 else ["/usr/bin/sudo", "-n"]
+    from backend.utils.privileged import priv_cmd
+    is_root = os.geteuid() == 0
     for node in sorted(nodes):
-        result = run([*prefix, "/usr/bin/fuser", "-a", node], 10)
+        if is_root:
+            fuser_cmd = ["/usr/bin/fuser", "-a", node]
+        else:
+            fuser_cmd = priv_cmd("fuser", [node], ["/usr/bin/sudo", "-n", "/usr/bin/fuser", "-a", node])
+        result = run(fuser_cmd, 10)
         if result.returncode == 0:
             return result
         # sudo denial and fuser "unused" can both return 1. Require the exact
@@ -342,10 +347,7 @@ def confirm_ltfs_ready(runner: TapeCommandRunner, device: str) -> None:
 
 class TapeLibraryController:
     """Controller for LTO tape library operations (LTO-5 through LTO-9)"""
-    
-    # Global reentrant lock for hardware operations to prevent mechanical/bus collisions
-    _changer_lock = threading.RLock()
-    
+
     def __init__(
         self,
         device='/dev/nst0',
@@ -366,6 +368,7 @@ class TapeLibraryController:
             changer: Changer device for robot arm (e.g., /dev/sg1), or None for drive-only mode
         """
         self.webhook_service = webhook_service
+        self._changer_lock = threading.RLock()
         self.drive_devices = {}
         if isinstance(device, dict):
             self.drive_devices = {int(k): v for k, v in device.items()}
@@ -885,8 +888,9 @@ class TapeLibraryController:
         """Get current drive status"""
         if self.drive_only_mode:
             dev_path = self._get_device(drive)
+            from backend.utils.privileged import priv_cmd
             res = self.command_runner.run(
-                ['sudo', '-n', 'mt', '-f', dev_path, 'status'],
+                priv_cmd('mt', [dev_path, 'status'], ['sudo', '-n', 'mt', '-f', dev_path, 'status']),
                 timeout=10,
                 name="mt_status",
                 allow_retry=False,
@@ -977,6 +981,14 @@ class TapeLibraryController:
             return None
 
         status = self.get_drive_status(drive=drive)
+        if status and status.get('in_use'):
+            barcode = status.get('loaded_tape') or status.get('current_tape') or self._get_mounted_tape(drive)
+            return {
+                'barcode': barcode,
+                'drive': drive,
+                'source_slot': status.get('source_slot'),
+                'drive_only': False,
+            }
         return None
     
     def scan_barcodes(self) -> List[Dict]:
@@ -1078,9 +1090,10 @@ class TapeLibraryController:
                 target_sg = self._get_device_sg(0) or device
             else:
                 target_sg = device
+        from backend.utils.privileged import priv_cmd
         try:
             result = self.command_runner.run(
-                ['sudo', '-n', 'tapeinfo', '-f', target_sg],
+                priv_cmd('tapeinfo', [target_sg], ['sudo', '-n', 'tapeinfo', '-f', target_sg]),
                 name="tapeinfo",
                 allow_retry=True,
                 timeout=30
@@ -1096,7 +1109,7 @@ class TapeLibraryController:
         for attempt in range(3):
             try:
                 mam_res = self.command_runner.run(
-                    ['sudo', '-n', 'sg_read_attr', target_sg],
+                    priv_cmd('sg', ['read-attr', target_sg], ['sudo', '-n', 'sg_read_attr', target_sg]),
                     name="sg_read_attr",
                     allow_retry=False,
                     timeout=15,
@@ -1165,9 +1178,10 @@ class TapeLibraryController:
     def _medium_present(self, drive: int = 0) -> bool:
         """Check whether an ONLINE medium is seated in the drive."""
         dev_path = self._get_device(drive)
+        from backend.utils.privileged import priv_cmd
         for attempt in range(4):
             res = self.command_runner.run(
-                ['sudo', '-n', 'mt', '-f', dev_path, 'status'],
+                priv_cmd('mt', [dev_path, 'status'], ['sudo', '-n', 'mt', '-f', dev_path, 'status']),
                 timeout=10,
                 name="mt_status",
                 allow_retry=False,
@@ -1212,24 +1226,31 @@ class TapeLibraryController:
         if self._medium_present(drive):
             return True
         dev_path = self._get_device(drive)
+        from backend.utils.privileged import priv_cmd
         res = self.command_runner.run(
-            ['sudo', '-n', 'mt', '-f', dev_path, 'load'],
+            priv_cmd('mt', [dev_path, 'load'], ['sudo', '-n', 'mt', '-f', dev_path, 'load']),
             timeout=120,
             name="mt_load",
             allow_retry=False,
         )
         return res.returncode == 0 and self._medium_present(drive)
 
+    def _release_block_key(self, drive: int) -> str:
+        lib_id = getattr(self, "library_id", None) or "default"
+        return str(int(drive)) if lib_id == "default" else f"{lib_id}:{int(drive)}"
+
     def _get_drive_release_block(self, drive: int) -> Optional[Dict]:
-        key = str(int(drive))
+        key = self._release_block_key(drive)
+        legacy_key = str(int(drive))
         state_blocks = getattr(self, "_state", None)
         if isinstance(state_blocks, dict):
-            blocked = (state_blocks.get("drive_release_blocked") or {}).get(key)
+            blocks = state_blocks.get("drive_release_blocked") or {}
+            blocked = blocks.get(key) or (blocks.get(legacy_key) if key == legacy_key else None)
             if isinstance(blocked, dict):
                 return blocked
         try:
             persisted = (load_state() or {}).get("drive_release_blocked") or {}
-            blocked = persisted.get(key)
+            blocked = persisted.get(key) or (persisted.get(legacy_key) if key == legacy_key else None)
             if isinstance(blocked, dict):
                 return blocked
         except Exception:
@@ -1244,9 +1265,10 @@ class TapeLibraryController:
         error: str,
         next_action: str,
     ) -> Dict:
-        key = str(int(drive))
+        key = self._release_block_key(drive)
         entry = {
             "drive": int(drive),
+            "library_id": getattr(self, "library_id", None) or "default",
             "barcode": barcode,
             "last_confirmed_step": last_step,
             "error": str(error),
@@ -1569,9 +1591,10 @@ class TapeLibraryController:
             if self.drive_only_mode:
                 sg_dev = self._get_device_sg(drive)
                 dev_path = self._get_device(drive)
+                from backend.utils.privileged import priv_cmd
                 if sg_dev:
                     self.command_runner.run(
-                        ['sudo', '-n', 'sg_prevent', '--allow', sg_dev],
+                        priv_cmd('sg', ['prevent-allow', sg_dev], ['sudo', '-n', 'sg_prevent', '--allow', sg_dev]),
                         timeout=15,
                         name="sg_prevent_allow",
                         allow_retry=False,
@@ -1584,7 +1607,7 @@ class TapeLibraryController:
                     )
                     return True
                 off_res = self.command_runner.run(
-                    ['sudo', '-n', 'mt', '-f', dev_path, 'offline'],
+                    priv_cmd('mt', [dev_path, 'offline'], ['sudo', '-n', 'mt', '-f', dev_path, 'offline']),
                     timeout=120,
                     name="mt_offline",
                     allow_retry=False,
@@ -1625,9 +1648,13 @@ class TapeLibraryController:
                 mt_success = False
                 mt_last_err = "mt offline did not succeed"
                 mt_deadline = time.monotonic() + float(getattr(self, '_mt_offline_timeout', 300))
+                from backend.utils.privileged import priv_cmd
                 while time.monotonic() < mt_deadline:
                     try:
-                        res = self.command_runner.run(['mt', '-f', device_path, 'offline'], name="mt_offline")
+                        res = self.command_runner.run(
+                            priv_cmd('mt', [device_path, 'offline'], ['sudo', '-n', 'mt', '-f', device_path, 'offline']),
+                            name="mt_offline",
+                        )
                         if res.returncode == 0:
                             mt_success = True
                             break
@@ -1731,13 +1758,15 @@ class TapeLibraryController:
             result = self._run_mtx_command(command)
             if result.timed_out and not self._confirm_drive_unloaded(drive):
                 errors.append("Unload timed out; drive state unknown")
-            self._set_mounted_tape(drive, None)
-            self._clear_home_slot(drive)
-            if errors:
-                raise Exception("; ".join(errors))
-            return True
+            elif not result.timed_out and result.returncode != 0:
+                detail = (result.stderr or result.stdout or f"rc={result.returncode}").strip()
+                errors.append(f"mtx force unload failed: {detail}")
+            if not errors:
+                self._set_mounted_tape(drive, None)
+                self._clear_home_slot(drive)
+                return True
+            raise Exception("; ".join(errors))
         except Exception as e:
-            self._set_mounted_tape(drive, None)
             raise TapeUnloadError(f"Force unload failed: {e}")
         finally:
             self._exit_busy(success=not errors, error="; ".join(errors) if errors else None)
@@ -1788,12 +1817,34 @@ class TapeLibraryController:
                 result = self._run_mtx_command(["load", str(source_value), str(dest_value)])
                 if result.timed_out:
                     raise TapeLoadError("Load timed out")
+                if result.returncode != 0:
+                    detail = (result.stderr or result.stdout or f"rc={result.returncode}").strip()
+                    raise TapeLoadError(f"mtx load failed: {detail}")
                 if barcode:
                     self._set_mounted_tape(dest_value, barcode)
                 self._remember_home_slot(dest_value, source_value, barcode)
             elif source_type == "drive" and dest_type == "slot":
                 drive_index = source_value
                 slot_index = dest_value
+                blocked = self._get_drive_release_block(drive_index)
+                if blocked:
+                    raise TapeUnloadError(
+                        f"Drive {drive_index} release is blocked ({blocked.get('last_confirmed_step')}): {blocked.get('error')}"
+                    )
+                if self._is_ltfs_mounted(drive=drive_index):
+                    self.unmount_ltfs(drive=drive_index)
+                device_path = self._get_device(drive_index)
+                if device_path and os.path.exists(device_path):
+                    from backend.utils.privileged import priv_cmd
+                    off_res = self.command_runner.run(
+                        priv_cmd('mt', [device_path, 'offline'], ['sudo', '-n', 'mt', '-f', device_path, 'offline']),
+                        timeout=120,
+                        name="mt_offline",
+                        allow_retry=False,
+                    )
+                    if off_res.returncode != 0:
+                        detail = (off_res.stderr or off_res.stdout or f"rc={off_res.returncode}").strip()
+                        raise TapeUnloadError(f"mt offline failed before move unload: {detail}")
                 command = self.build_unload_command(drive_index, slot_index)
                 self._log_event("info", "Running mtx unload for move", {"command": command, "drive": drive_index, "slot": slot_index})
                 result = self._run_mtx_command(command)
@@ -2304,7 +2355,7 @@ class TapeLibraryController:
                 '-o',
                 'devname=' + device_path,
                 '-o',
-                'umask=0027',
+                'umask=027',
             ]
 
             if hasattr(self, '_release_verified_at'):
@@ -2370,10 +2421,11 @@ class TapeLibraryController:
             device_path = self._get_device(drive)
             device_sg = self._get_device_sg(drive)
 
+            from backend.utils.privileged import priv_cmd
             if self._is_ltfs_mounted(drive=drive, mount_point=mount_point):
                 print(f"Unmounting LTFS from {mount_point}")
                 result = self.command_runner.run(
-                    ['sudo', '-n', 'umount', mount_point],
+                    priv_cmd('umount', [mount_point], ['sudo', '-n', 'umount', mount_point]),
                     timeout=60,
                     name="umount",
                     allow_retry=False,
@@ -2433,7 +2485,7 @@ class TapeLibraryController:
                 last_probe_err = "readiness probe timed out"
                 while time.monotonic() < deadline:
                     prob_res = self.command_runner.run(
-                        ['sudo', '-n', 'sg_logs', '--page=0x38', probe_target],
+                        priv_cmd('sg', ['logs', probe_target], ['sudo', '-n', 'sg_logs', '--page=0x38', probe_target]),
                         timeout=10,
                         name="sg_logs_probe",
                         allow_retry=False,
@@ -2446,7 +2498,7 @@ class TapeLibraryController:
                         last_probe_err = err
                     elif prob_res.returncode == 127:
                         mt_res = self.command_runner.run(
-                            ['sudo', '-n', 'mt', '-f', device_path, 'status'],
+                            priv_cmd('mt', [device_path, 'status'], ['sudo', '-n', 'mt', '-f', device_path, 'status']),
                             timeout=10,
                             name="mt_status_probe",
                             allow_retry=False,
@@ -2608,7 +2660,12 @@ class TapeLibraryController:
             if ltfsck_warning:
                 warning_messages.append(ltfsck_warning)
             if ltfsck_path:
-                result = self.command_runner.run([ltfsck_path, ltfsck_device], name="ltfsck")
+                ltfsck_device = self._assert_ltfsck_safe(drive=drive)
+                from backend.utils.privileged import priv_cmd
+                result = self.command_runner.run(
+                    priv_cmd('ltfsck', [ltfsck_device], [ltfsck_path, ltfsck_device]),
+                    name="ltfsck",
+                )
                 if not self._is_ltfsck_consistent(result):
                     if not fusermount_path:
                         return {
@@ -2675,6 +2732,7 @@ class TapeLibraryController:
         Args:
             barcode: Tape barcode (uses loaded tape if not specified)
         """
+        mounted_here = False
         try:
             mounted = self._get_mounted_tape(drive)
             if barcode and mounted != barcode:
@@ -2686,23 +2744,158 @@ class TapeLibraryController:
             
             print(f"Verifying tape {mounted}...")
             
-            # Mount and check filesystem
-            mount_point = self.mount_ltfs(drive=drive)
-            
-            # Read index to verify
-            device_path = self._get_device(drive)
-            result = self.command_runner.run(['ltfsck', device_path], name="ltfsck")
+            # Run ltfsck while unmounted against the SG/device path (never while mounted).
+            ltfsck_device = self._assert_ltfsck_safe(drive=drive)
+            from backend.utils.privileged import priv_cmd
+            result = self.command_runner.run(
+                priv_cmd('ltfsck', [ltfsck_device], ['ltfsck', ltfsck_device]),
+                name="ltfsck",
+            )
 
             if not self._is_ltfsck_consistent(result):
                 raise Exception(f"Verification failed: {result.stderr or result.stdout}")
             if result.returncode == 1:
                 self._log_event("info", "ltfsck confirmed volume is consistent (MAM coherence updated)")
+
+            if not self._is_ltfs_mounted(drive=drive):
+                self.mount_ltfs(drive=drive)
+                mounted_here = True
             
             print(f"✓ Tape {mounted} verified successfully")
             return True
             
         except Exception as e:
             raise TapeError(f"Tape verification failed: {e}")
+        finally:
+            if mounted_here:
+                try:
+                    self.unmount_ltfs(drive=drive)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def parse_ltfs_rollback_points(output: str) -> List[Dict]:
+        """Parse ``ltfsck --list-rollback-points`` output into structured generation records."""
+        import re as _re
+        points: List[Dict] = []
+        # Matches real IBM/Quantum ltfsck -l output as well as tabular formats:
+        # "        20: 2026-12-30 12:55:15.343163315 CST      (0, 5)->(1, 334)"
+        # "1  2026-12-30 14:22:01  Partition b  UUID: ...  (latest)"
+        # or "Generation: 1 | Date: 2026-12-30T14:22:01Z | State: consistent"
+        line_re = _re.compile(
+            r"^\s*(?:gen(?:eration)?\s*[:#]?\s*)?(\d+)\s*[:.]?\s+"
+            r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)?"
+            r"(.*)$",
+            _re.IGNORECASE,
+        )
+        uuid_re = _re.compile(r"(?:uuid[:=\s]+)([0-9a-fA-F-]{8,36})", _re.IGNORECASE)
+        part_re = _re.compile(r"(?:part(?:ition)?[:=\s]+)([a-zA-Z0-9]+)", _re.IGNORECASE)
+        ptr_part_re = _re.compile(r"\((\d+),\s*\d+\)\s*->")
+        for raw in (output or "").splitlines():
+            line = raw.strip()
+            low = line.lower()
+            if not line or low.startswith(("ltfs", "rollback points", "---", "(")):
+                continue
+            if low.startswith(("generation", "gen ")) and not _re.match(r"^(?:gen(?:eration)?\s*[:#]?\s*)\d+", low):
+                continue
+            m = line_re.match(line)
+            if not m:
+                continue
+            gen_num = int(m.group(1))
+            ts = (m.group(2) or "").strip() or None
+            rest = (m.group(3) or "").strip()
+            uuid_m = uuid_re.search(rest)
+            part_m = part_re.search(rest)
+            ptr_m = ptr_part_re.search(rest)
+            partition = part_m.group(1) if part_m else (ptr_m.group(1) if ptr_m else None)
+            state = "latest" if "latest" in rest.lower() or "current" in rest.lower() else "rollback_point"
+            if "inconsistent" in rest.lower() or "corrupt" in rest.lower():
+                state = "inconsistent"
+            points.append({
+                "generation": gen_num,
+                "timestamp": ts,
+                "partition": partition,
+                "volume_uuid": uuid_m.group(1) if uuid_m else None,
+                "state": state,
+                "raw": line,
+            })
+        result = sorted(points, key=lambda p: p["generation"], reverse=True)
+        # IBM ltfsck -l lists the highest generation without a literal "(latest)" suffix.
+        if result and not any(p["state"] == "latest" for p in result):
+            result[0]["state"] = "latest"
+        return result
+
+    def _assert_ltfsck_safe(self, drive: int = 0) -> str:
+        """Fail-closed preconditions before any ltfsck invocation."""
+        if self._is_ltfs_mounted(drive=drive):
+            raise TapeError(f"Refusing ltfsck: drive {drive} is currently mounted; unmount first")
+        ltfsck_device, _warn = self._get_ltfsck_device(drive)
+        if not ltfsck_device or not ltfsck_device.startswith("/dev/"):
+            raise TapeError(f"Refusing ltfsck: invalid device path {ltfsck_device!r}")
+        return ltfsck_device
+
+    def list_ltfs_index_generations(self, drive: int = 0, barcode: Optional[str] = None) -> Dict:
+        """Read-only inspection of LTFS index generations on an unmounted cartridge."""
+        ltfsck_device = self._assert_ltfsck_safe(drive=drive)
+        from backend.utils.privileged import priv_cmd
+        result = self.command_runner.run(
+            priv_cmd('ltfsck-list', [ltfsck_device], ['ltfsck', '--list-rollback-points', ltfsck_device]),
+            name="ltfsck_list",
+            lock=self._changer_lock,
+        )
+        if result.returncode != 0:
+            raise TapeError(f"ltfsck generation listing failed: {result.stderr or result.stdout}")
+        combined = "\n".join(filter(None, [result.stdout, result.stderr]))
+        generations = self.parse_ltfs_rollback_points(combined)
+        return {
+            "barcode": barcode,
+            "drive": drive,
+            "device": ltfsck_device,
+            "generations": generations,
+            "latest_generation": generations[0]["generation"] if generations else None,
+            "raw_output": combined[:8192],
+        }
+
+    def rollback_ltfs_index(self, generation: int, drive: int = 0, barcode: Optional[str] = None) -> Dict:
+        """Roll back an unmounted LTFS cartridge to an explicit index generation."""
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+            raise ValueError("generation must be a non-negative integer")
+        ltfsck_device = self._assert_ltfsck_safe(drive=drive)
+        from backend.utils.privileged import priv_cmd
+        result = self.command_runner.run(
+            priv_cmd('ltfsck-rollback', [ltfsck_device, str(generation)], ['ltfsck', '-g', str(generation), '-r', '-k', ltfsck_device]),
+            name="ltfsck_rollback",
+            lock=self._changer_lock,
+        )
+        if not self._is_ltfsck_consistent(result):
+            raise TapeError(f"ltfsck rollback to generation {generation} failed: {result.stderr or result.stdout}")
+        return {
+            "barcode": barcode,
+            "drive": drive,
+            "device": ltfsck_device,
+            "target_generation": generation,
+            "returncode": result.returncode,
+            "output": (result.stdout or result.stderr or "")[:4096],
+        }
+
+    def repair_ltfs_consistency(self, drive: int = 0, barcode: Optional[str] = None) -> Dict:
+        """Run guided ltfsck consistency repair on an unmounted cartridge."""
+        ltfsck_device = self._assert_ltfsck_safe(drive=drive)
+        from backend.utils.privileged import priv_cmd
+        result = self.command_runner.run(
+            priv_cmd('ltfsck', [ltfsck_device], ['ltfsck', ltfsck_device]),
+            name="ltfsck",
+            lock=self._changer_lock,
+        )
+        if not self._is_ltfsck_consistent(result):
+            raise TapeError(f"ltfsck repair failed: {result.stderr or result.stdout}")
+        return {
+            "barcode": barcode,
+            "drive": drive,
+            "device": ltfsck_device,
+            "returncode": result.returncode,
+            "output": (result.stdout or result.stderr or "")[:4096],
+        }
     
     def _wait_for_hardware_cooldown(self, operation: str):
         """Implement cooldown for physical hardware operations to prevent thrashing"""
@@ -3306,41 +3499,88 @@ class TapeLibraryController:
             True if successful
         """
         try:
+            db = getattr(self, "db", None)
             # Find cleaning tape if not specified
             if not cleaning_tape_barcode:
                 tapes = self.scan_barcodes()
-                cleaning_tapes = [t for t in tapes if t.get('type') == 'cleaning' and t['status'] == 'available']
+                cleaning_tapes = []
+                for t in tapes:
+                    if t.get('type') != 'cleaning' or t.get('status') != 'available':
+                        continue
+                    bc = t.get('barcode')
+                    if db and bc:
+                        row = db.get_tape(bc)
+                        if row and dict(row).get('cleaning_remaining_uses') == 0:
+                            continue
+                    cleaning_tapes.append(t)
                 
                 if not cleaning_tapes:
-                    raise TapeLoadError("No cleaning tape found in library")
+                    raise TapeLoadError("No non-exhausted cleaning tape found in library")
                 
                 cleaning_tape_barcode = cleaning_tapes[0]['barcode']
+            else:
+                if db:
+                    row = db.get_tape(cleaning_tape_barcode)
+                    if row and dict(row).get('cleaning_remaining_uses') == 0:
+                        raise TapeLoadError(f"Cleaning cartridge {cleaning_tape_barcode} is exhausted")
             
-            print(f"Cleaning drive {drive} with tape {cleaning_tape_barcode}...")
+            logger.info(f"Cleaning drive {drive} with tape {cleaning_tape_barcode}...")
             
             # Load cleaning tape
-            if not cleaning_cartridge(cleaning_tape_barcode, getattr(self, "db", None)):
+            if not cleaning_cartridge(cleaning_tape_barcode, db):
                 raise TapeLoadError("Drive cleaning requires a cleaning cartridge")
             self._load_cartridge(cleaning_tape_barcode, drive)
             
             # Wait for cleaning to complete (typically 10-30 seconds)
-            print("Cleaning in progress...")
+            logger.info("Cleaning in progress...")
             time.sleep(30)
             
             # Unload cleaning tape
             self.unload_tape(drive)
             
-            if self.db:
+            if db:
                 try:
-                    self.db.decrement_cleaning_uses(cleaning_tape_barcode)
+                    remaining = db.decrement_cleaning_uses(cleaning_tape_barcode)
+                    if remaining is not None and remaining <= 5:
+                        severity = 'critical' if remaining == 0 else 'warning'
+                        msg = (
+                            f"Cleaning cartridge {cleaning_tape_barcode} is exhausted (0 uses remaining)"
+                            if remaining == 0
+                            else f"Cleaning cartridge {cleaning_tape_barcode} is low ({remaining} uses remaining)"
+                        )
+                        try:
+                            db.add_tape_alert(
+                                cleaning_tape_barcode,
+                                {
+                                    'code': 'CLEANING_EXHAUSTED' if remaining == 0 else 'CLEANING_LOW',
+                                    'name': 'Cleaning Cartridge Exhausted' if remaining == 0 else 'Cleaning Cartridge Low',
+                                    'severity': severity,
+                                    'message': msg,
+                                },
+                                drive_id=str(drive),
+                            )
+                        except Exception as alert_err:
+                            logger.error(f"Failed to record cleaning cartridge alert: {alert_err}")
+                        try:
+                            db.log_entry(severity, 'tape', msg)
+                        except Exception as log_err:
+                            logger.error(f"Failed to log cleaning cartridge alert: {log_err}")
                 except Exception as e:
-                    print(f"⚠ Failed to decrement cleaning tape usage: {e}")
+                    logger.error(f"Failed to decrement cleaning tape usage for {cleaning_tape_barcode}: {e}")
+                    try:
+                        db.log_entry(
+                            'warning',
+                            'tape',
+                            f"Drive {drive} cleaned, but failed to decrement usage counter for {cleaning_tape_barcode}: {e}",
+                        )
+                    except Exception:
+                        pass
             
-            print(f"✓ Drive {drive} cleaned successfully")
-            
-            print(f"✓ Drive {drive} cleaned successfully")
+            logger.info(f"Drive {drive} cleaned successfully")
             return True
             
+        except TapeLoadError:
+            raise
         except Exception as e:
             raise HardwareCommunicationError(f"Failed to clean drive: {e}")
     
@@ -3469,8 +3709,9 @@ class TapeLibraryController:
         stenc_bin = shutil.which('stenc')
         if stenc_bin:
             try:
+                from backend.utils.privileged import priv_cmd
                 stenc_result = self.command_runner.run(
-                    [stenc_bin, '-f', device, '-s'],
+                    priv_cmd('stenc-status', [device], [stenc_bin, '-f', device]),
                     timeout=10,
                     name="stenc_status",
                     allow_retry=False,
@@ -3478,10 +3719,11 @@ class TapeLibraryController:
                 )
                 if stenc_result.returncode == 0:
                     status['tool'] = 'stenc'
-                    if 'Encryption is enabled' in stenc_result.stdout:
+                    out_lower = (stenc_result.stdout or '').lower()
+                    if 'encryption is enabled' in out_lower or 'drive encryption: on' in out_lower:
                         status['active'] = True
                         status['method'] = 'AES-256'
-                    elif 'Encryption is disabled' in stenc_result.stdout:
+                    elif 'encryption is disabled' in out_lower or 'drive encryption: off' in out_lower:
                         status['active'] = False
             except Exception:
                 pass
@@ -3512,22 +3754,22 @@ class TapeLibraryController:
         """
         device = self._get_device(drive)
         
-        # Validate hex key length (LTO-4+ requires 256-bit / 64 hex chars)
-        if len(key_hex) != 64:
-             raise ValueError("LTO hardware encryption requires a 256-bit key (64 hex characters)")
+        # Validate hex key length and alphabet (LTO-4+ requires 256-bit / 64 hex chars)
+        if not isinstance(key_hex, str) or len(key_hex) != 64 or not all(c in '0123456789abcdefABCDEF' for c in key_hex):
+            raise ValueError("LTO hardware encryption requires a 256-bit key (64 hex characters)")
 
         self._log_event("info", f"Enabling hardware encryption on drive {drive}")
-        
+
         try:
-            # Use stenc to set the key
-            # We pass the key via stdin to avoid exposing it in process list/logs
+            from backend.utils.privileged import priv_cmd
+            # Pass key strictly via stdin (never argv or logs).
             result = self.command_runner.run(
-                ['stenc', '-f', device, '-e', '-k', '-'],
+                priv_cmd('stenc-enable', [device], ['stenc', '-f', device, '-e', 'on', '-a', '1', '-k', '-']),
                 input_data=key_hex,
                 name="stenc_enable",
                 lock=self._changer_lock
             )
-            
+
             if result.returncode == 0:
                 self._log_event("info", f"Hardware encryption enabled on drive {drive}")
                 return True
@@ -3535,7 +3777,7 @@ class TapeLibraryController:
                 error = result.stderr.strip() or f"stenc returned {result.returncode}"
                 self._log_event("error", f"Failed to enable hardware encryption: {error}")
                 return False
-                
+
         except Exception as e:
             self._log_event("error", f"Exception during hardware encryption setup: {e}")
             return False
@@ -3544,10 +3786,11 @@ class TapeLibraryController:
         """Disable hardware encryption on the drive."""
         device = self._get_device(drive)
         self._log_event("info", f"Disabling hardware encryption on drive {drive}")
-        
+
         try:
+            from backend.utils.privileged import priv_cmd
             result = self.command_runner.run(
-                ['stenc', '-f', device, '-d'],
+                priv_cmd('stenc-disable', [device], ['stenc', '-f', device, '-e', 'off']),
                 name="stenc_disable",
                 lock=self._changer_lock
             )

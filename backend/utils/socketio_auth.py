@@ -7,19 +7,59 @@ import threading
 from typing import Any, Optional, Set
 
 authorized_socketio_sids: Set[str] = set()
+_sid_meta: dict[str, dict[str, Any]] = {}
 auth_lock = threading.Lock()
 
 
-def register_authorized_sid(sid: Optional[str]) -> None:
+def register_authorized_sid(
+    sid: Optional[str],
+    *,
+    token: Optional[str] = None,
+    user_id: Optional[int] = None,
+) -> None:
     if sid:
         with auth_lock:
             authorized_socketio_sids.add(sid)
+            if token is not None or user_id is not None:
+                _sid_meta[sid] = {"token": token, "user_id": user_id}
 
 
 def discard_authorized_sid(sid: Optional[str]) -> None:
     if sid:
         with auth_lock:
             authorized_socketio_sids.discard(sid)
+            _sid_meta.pop(sid, None)
+
+
+def revoke_socketio_sessions(
+    socketio_obj: Any = None,
+    *,
+    token: Optional[str] = None,
+    user_id: Optional[int] = None,
+    namespace: str = "/",
+) -> int:
+    """Revoke and optionally disconnect Socket.IO SIDs matching a session token or user_id."""
+    if token is None and user_id is None:
+        return 0
+    to_revoke: list[str] = []
+    with auth_lock:
+        for sid, meta in list(_sid_meta.items()):
+            if (token is not None and meta.get("token") == token) or (
+                user_id is not None and meta.get("user_id") == user_id
+            ):
+                to_revoke.append(sid)
+        for sid in to_revoke:
+            authorized_socketio_sids.discard(sid)
+            _sid_meta.pop(sid, None)
+    if socketio_obj is not None:
+        server = getattr(socketio_obj, "server", None)
+        for sid in to_revoke:
+            try:
+                if server is not None and hasattr(server, "disconnect"):
+                    server.disconnect(sid, namespace=namespace)
+            except Exception:
+                pass
+    return len(to_revoke)
 
 
 def is_sid_authorized(sid: Optional[str], auth_required: bool = True) -> bool:
@@ -34,6 +74,7 @@ def is_sid_authorized(sid: Optional[str], auth_required: bool = True) -> bool:
 def clear_authorized_sids() -> None:
     with auth_lock:
         authorized_socketio_sids.clear()
+        _sid_meta.clear()
 
 
 def emit_authorized_socketio_event(

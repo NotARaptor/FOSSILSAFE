@@ -217,12 +217,17 @@ class VirtualTapeController(TapeLibraryController):
         self.mounted_tapes[drive] = barcode
         return mount_point
 
-    def unmount_ltfs(self, drive: int = 0) -> bool:
-        mount_point = self.mount_points[drive]
+    def unmount_ltfs(self, mount_point: Optional[str] = None, drive: int = 0) -> bool:
+        target_drive = drive
+        if isinstance(mount_point, int):
+            target_drive = mount_point
+            mount_point = None
+        if mount_point is None:
+            mount_point = self.mount_points[target_drive]
         if os.path.islink(mount_point):
             os.unlink(mount_point)
-            os.makedirs(mount_point) # Recreate empty mount dir
-        self.mounted_tapes.pop(drive, None)
+            os.makedirs(mount_point, exist_ok=True)
+        self.mounted_tapes.pop(target_drive, None)
         return True
 
     def load_and_mount_tape(self, barcode: str, drive: int = 0) -> Tuple[bool, str]:
@@ -247,6 +252,15 @@ class VirtualTapeController(TapeLibraryController):
             return False
         return bool(self.unload_tape(drive=target_drive))
         
+    def _is_ltfs_mounted(self, drive: int = 0, mount_point: Optional[str] = None) -> bool:
+        """Check whether VTL drive is mounted at the target symlink/directory."""
+        target_mp = mount_point or self.mount_points.get(drive)
+        if not target_mp:
+            return False
+        if drive not in self.mounted_tapes:
+            return False
+        return os.path.islink(target_mp) or os.path.isdir(target_mp)
+
     def is_online(self) -> bool:
         return True
     

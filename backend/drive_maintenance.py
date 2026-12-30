@@ -33,11 +33,14 @@ class CleaningPolicy:
 class DriveMaintenanceManager:
     """Manages drive health monitoring and automated cleaning."""
     
-    def __init__(self, tape_controller, config: Dict = None, log_callback=None):
+    def __init__(self, tape_controller, config: Dict = None, log_callback=None, db=None):
         self.tape_controller = tape_controller
         self.config = config or {}
         self.log_callback = log_callback
+        self.db = db if db is not None else getattr(tape_controller, 'db', None)
         self.policy = CleaningPolicy(**self.config.get('cleaning_policy', {}))
+        if self.db is not None and hasattr(self.db, 'get_cleaning_tape_max_uses'):
+            self.policy.max_cleaning_cycles = self.db.get_cleaning_tape_max_uses()
         self._health_cache: Dict[int, DriveHealth] = {}
     
     def _log(self, message: str, level: str = 'info'):
@@ -126,14 +129,26 @@ class DriveMaintenanceManager:
         
         return False, "No cleaning needed"
     
+    def _get_remaining_uses(self, barcode: str) -> Optional[int]:
+        if not self.db or not barcode:
+            return None
+        row = self.db.get_tape(barcode)
+        if not row:
+            return None
+        return dict(row).get('cleaning_remaining_uses')
+
     def _find_cleaning_tape(self) -> Optional[Dict]:
-        """Find an available cleaning tape in the library."""
+        """Find an available, non-exhausted cleaning tape in the library."""
         try:
             tapes = self.tape_controller.scan_barcodes()
-            cleaning_tapes = [
-                t for t in tapes 
-                if t.get('type') == 'cleaning' and t.get('status') == 'available'
-            ]
+            cleaning_tapes = []
+            for t in tapes:
+                if t.get('type') != 'cleaning' or t.get('status') != 'available':
+                    continue
+                remaining = self._get_remaining_uses(t.get('barcode'))
+                if remaining == 0:
+                    continue
+                cleaning_tapes.append(t)
             
             # Prefer configured slot if set
             if self.policy.cleaning_tape_slot is not None:
@@ -216,15 +231,29 @@ class DriveMaintenanceManager:
         return True, "Drive ready"
     
     def get_cleaning_tape_usage(self) -> List[Dict]:
-        """Get usage statistics for cleaning tapes."""
+        """Get usage statistics for cleaning tapes from the database."""
         try:
             tapes = self.tape_controller.scan_barcodes()
-            cleaning_tapes = [t for t in tapes if t.get('type') == 'cleaning']
+            cleaning_tapes = [dict(t) for t in tapes if t.get('type') == 'cleaning']
+            max_uses = (
+                self.db.get_cleaning_tape_max_uses()
+                if self.db is not None and hasattr(self.db, 'get_cleaning_tape_max_uses')
+                else self.policy.max_cleaning_cycles
+            )
             
-            # TODO: Track cleaning cycles per tape in database
             for tape in cleaning_tapes:
-                tape['cycles_remaining'] = self.policy.max_cleaning_cycles - tape.get('usage_cycles', 0)
-                tape['status_text'] = 'OK' if tape['cycles_remaining'] > 5 else 'Replace Soon'
+                remaining = self._get_remaining_uses(tape.get('barcode'))
+                tape['max_cleaning_uses'] = max_uses
+                tape['cycles_remaining'] = remaining
+                tape['cleaning_remaining_uses'] = remaining
+                if remaining is None:
+                    tape['status_text'] = 'Unknown'
+                elif remaining <= 0:
+                    tape['status_text'] = 'Exhausted'
+                elif remaining <= 5:
+                    tape['status_text'] = 'Replace Soon'
+                else:
+                    tape['status_text'] = 'OK'
             
             return cleaning_tapes
             

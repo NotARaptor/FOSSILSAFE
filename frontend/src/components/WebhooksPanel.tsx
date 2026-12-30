@@ -53,10 +53,12 @@ export default function WebhooksPanel() {
         try {
             const res = await api.getWebhooks();
             if (res.success && res.data) {
-                setWebhooks(res.data.webhooks);
+                setWebhooks(res.data.webhooks || []);
+            } else {
+                setFeedback({ type: 'error', message: res.error || 'Failed to load webhooks.' });
             }
-        } catch (e) {
-            console.error(e);
+        } catch (e: unknown) {
+            setFeedback({ type: 'error', message: getErrorMessage(e, 'Failed to load webhooks.') });
         } finally {
             setLoading(false);
         }
@@ -96,13 +98,17 @@ export default function WebhooksPanel() {
 
     const handleDelete = async () => {
         if (!confirmDelete.id) return;
+        setFeedback(null);
         try {
             const res = await api.deleteWebhook(confirmDelete.id);
             if (res.success) {
-                fetchWebhooks();
+                setFeedback({ type: 'success', message: 'Webhook deleted.' });
+                void fetchWebhooks();
+            } else {
+                setFeedback({ type: 'error', message: res.error || 'Failed to delete webhook.' });
             }
-        } catch (e) {
-            console.error(e);
+        } catch (e: unknown) {
+            setFeedback({ type: 'error', message: getErrorMessage(e, 'Failed to delete webhook.') });
         } finally {
             setConfirmDelete({ isOpen: false, id: null });
         }

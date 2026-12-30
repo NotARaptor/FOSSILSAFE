@@ -30,11 +30,14 @@ export function isPlaceholderTape(tape: TapeCandidate | null | undefined): boole
 
 export function isEligibleDataTape(
     tape: TapeCandidate | null | undefined,
-    mode: 'write' | 'read' = 'write'
+    mode: 'write' | 'read' | 'recovery' = 'write'
 ): boolean {
     if (isPlaceholderTape(tape) || isCleaningTape(tape)) return false;
     const status = String(tape?.status || '').toLowerCase();
     if (status === 'error' || status === 'offline' || status === 'empty') return false;
+    if (mode === 'recovery') {
+        return true;
+    }
     if (mode === 'read') {
         const hasData = (tape?.used_bytes || 0) > 0 || Boolean(tape?.ltfs_formatted);
         return hasData && (status === 'available' || status === 'in_use' || status === 'full' || status === 'online' || status === 'busy' || status.startsWith('drive'));
@@ -45,12 +48,12 @@ export function isEligibleDataTape(
 export function validateTapeForOperation(
     barcode: string,
     tapes: Array<Partial<Tape> & { is_placeholder?: boolean; is_cleaning?: boolean }>,
-    mode: 'write' | 'read'
+    mode: 'write' | 'read' | 'recovery'
 ): string | null {
     const clean = barcode.trim();
     if (!clean) return 'Tape barcode is required.';
     if (isCleaningBarcode(clean)) {
-        return `Cleaning cartridge ${clean} cannot be used for ${mode === 'read' ? 'verify or restore' : 'backup or archive'} operations.`;
+        return `Cleaning cartridge ${clean} cannot be used for ${mode === 'write' ? 'backup or archive' : 'verify, restore, or recovery'} operations.`;
     }
     const found = tapes.find((t) => String(t.barcode || '').trim().toUpperCase() === clean.toUpperCase());
     if (found) {
@@ -58,7 +61,7 @@ export function validateTapeForOperation(
             return 'Empty drive placeholders cannot be selected as media.';
         }
         if (isCleaningTape(found)) {
-            return `Cleaning cartridge ${found.barcode} cannot be used for ${mode === 'read' ? 'verify or restore' : 'backup or archive'} operations.`;
+            return `Cleaning cartridge ${found.barcode} cannot be used for ${mode === 'write' ? 'backup or archive' : 'verify, restore, or recovery'} operations.`;
         }
         const status = String(found.status || '').toLowerCase();
         if (status === 'offline' || status === 'error') {

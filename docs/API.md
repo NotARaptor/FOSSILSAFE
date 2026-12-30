@@ -2,7 +2,7 @@
 
 Navigation: [Documentation Hub](README.md) · [API Parity Matrix](API_MATRIX.md) · [Socket.IO Reference](SOCKETIO.md) · [OpenAPI 3.0.3 Spec](../backend/openapi.json) · [Administration](ADMINISTRATION.md) · [Security](SECURITY.md)
 
-The authoritative machine-readable contract for all **204** registered `/api/*` operations across **185** paths is published in [backend/openapi.json](../backend/openapi.json), and every endpoint is indexed route-by-route in [docs/API_MATRIX.md](API_MATRIX.md).
+The authoritative machine-readable contract for all **260** registered `/api/*` operations across **240** paths is published in [backend/openapi.json](../backend/openapi.json), and every endpoint is indexed route-by-route in [docs/API_MATRIX.md](API_MATRIX.md).
 
 ---
 
@@ -94,7 +94,7 @@ Most JSON endpoints return standard response envelopes (`backend/utils/responses
 | **Standard Authenticated** | Core appliance REST API requiring `viewer`, `operator`, or `admin` | `/api/tapes*`, `/api/jobs*`, `/api/restore*`, `/api/backup-sets*`, `/api/audit*`, `/api/diagnostics*`, `/api/webhooks*` |
 | **Alias** | Alternate path bound to the same handler as a primary route | `POST /api/restore` (`POST /api/restore/start`), `POST /api/library/scan` (`POST /api/tapes/scan`), `POST /api/library/bulk-format` (`POST /api/tapes/{barcode}/format`), `POST /api/library/bulk-wipe` (`POST /api/tapes/{barcode}/wipe`) |
 | **Internal / Plumbing** | Invoked by `tar` hooks, the React error boundary, or local diagnostics | `POST /api/spanning/{job_id}/request-change`, `POST /api/frontend/log`, `POST /api/selftest/smb`, `POST /api/diagnostics/smb_selftest` |
-| **Alpha-Limited** | Endpoints with active alpha restrictions | `POST /api/schedules` (SMB-only, `501` otherwise), `POST /api/restore/start` (`restoreType: "system"` returns `501`) |
+| **Alpha-Limited** | Endpoints with active alpha restrictions | `POST /api/schedules` (`smb`, `local`, `nfs` only; `501` otherwise) |
 | **Legacy** | Earlier onboarding/status compatibility endpoints | `GET /api/status`, `GET /api/status/banner`, `GET /api/banner`, `GET /api/setup/status`, `POST /api/setup/initialize-*`, `GET /api/ssh/public_key` |
 | **Non-API SPA** | Serves compiled React frontend (`frontend/dist/index.html`) | `GET /`, `GET /<path:path>` |
 
@@ -131,7 +131,7 @@ Most JSON endpoints return standard response envelopes (`backend/utils/responses
 | `413` | Request body exceeds Flask `16 MiB` limit or chunk exceeds upload session `total_size` |
 | `429` | Login/API key rate limit exceeded or deep library scan cooldown active |
 | `500` | Unhandled server error |
-| `501` | Unsupported operation in current alpha release (`restoreType: "system"`, non-SMB schedule) |
+| `501` | Unsupported operation in current release (e.g. `ssh`/`rsync`/`s3`/`b2` recurring schedules) |
 | `502` | Upstream SMB host unreachable or authentication failure in self-test |
 | `503` | Database, tape controller, or required background service unavailable |
 | `504` | Upstream SMB timeout |
@@ -261,7 +261,7 @@ The table groups operations by OpenAPI tag. Access varies by method within a gro
 
 | OpenAPI Tag | Representative Endpoints | Auth Scope |
 |---|---|---|
-| **Authentication & Users** | `/api/csrf-token`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/me`, `/api/auth/2fa/*`, `/api/auth/sso/*`, `/api/auth/users*` | Public / Auth / Admin |
+| **Authentication & Users** | `/api/csrf-token`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/me`, `/api/auth/change-password`, `/api/auth/2fa/*` (incl. `recovery-codes`), `/api/auth/sso/*`, `/api/auth/users*` (incl. `reset-password`), `/api/auth/api-keys*` | Public / Auth / Admin (interactive session for API keys) |
 | **Setup & Onboarding** | `/api/auth/setup-status`, `/api/auth/setup`, `/api/setup/tape-status`, `/api/setup/tape-init*`, legacy `/api/setup/*` | Public (setup) / Admin |
 | **System & Health** | `/api/healthz`, `/api/system/info`, `/api/system/stats`, `/api/system/libraries`, `/api/system/mounts`, `/api/system/metrics/prometheus`, `/api/system/streaming`, `/api/system/mailslots`, `/api/config/*`, `/api/settings` | Public (`/api/healthz`) / Viewer / Admin |
 | **Tapes & Library** | `/api/tapes*`, `/api/library/scan`, `/api/library/load/{barcode}`, `/api/library/unload`, `/api/library/force-unload`, `/api/library/bulk-*`, `/api/library/calibration/*`, `GET /api/library/reconcile` (inspect), `POST /api/library/reconcile` (apply inventory corrections or recheck a release block), `/api/library/recover`, `/api/tape/move` | Viewer / Operator / Admin |
@@ -277,3 +277,8 @@ The table groups operations by OpenAPI tag. Access varies by method within a gro
 | **Notifications & Webhooks** | `/api/notifications/settings`, `/api/notifications/test`, `/api/webhooks*` | Admin |
 | **Autopilot & Maintenance** | `/api/autopilot/*`, `/api/maintenance/*`, `/api/locks` | Viewer / Operator / Admin |
 | **External Media & Spanning** | `/api/external-media*`, `/api/spanning/*`, `/api/preferences*` | Viewer / Operator |
+| **Reports & Barcode Labels** | `GET /api/jobs/{job_id}/report.{pdf,csv}`, `GET /api/tapes/{barcode}/manifest.{pdf,csv}`, `POST /api/tapes/barcodes/pdf`, `GET /api/verification/reports/{report_id}/report.pdf` | Viewer / Operator |
+| **ASC MHL & LTFS Index Recovery** | `POST /api/verification/ascmhl/verify`, `GET /api/tapes/{barcode}/ltfs-generations`, `POST /api/tapes/{barcode}/ltfs-rollback`, `POST /api/tapes/{barcode}/ltfs-repair` | Operator / Admin |
+| **Offline Media Index & Previews** | `GET /api/media/search`, `GET /api/media/assets/{asset_id}/{thumbnail,proxy}`, `GET /api/media/cache/stats`, `POST /api/media/cache/prune` | Viewer / Admin |
+| **Hardware LTO Keys & Dual-Drive** | `/api/kms/hardware-keys*`, `POST /api/jobs/{job_id}/retry-copy`, `GET /api/system/streaming/telemetry` | Viewer / Operator / Admin |
+| **Verified Move Quarantine** | `/api/move/capabilities`, `/api/move/quarantine*`, `/api/move/pause`, `/api/move/resume`, `/api/move/audit` | Viewer / Admin (disabled by default) |

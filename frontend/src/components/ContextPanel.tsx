@@ -5,10 +5,19 @@ import { formatLocalTimestamp, formatStorageBytes } from "@/lib/format";
 import { isCleaningTape } from "@/lib/media";
 import { cn } from "@/lib/utils";
 import { useDemoMode } from "@/lib/demoModeData";
+import { useAuth } from "@/contexts/authStore";
 import { AppIcon } from "@/components/ui/AppIcon";
-import { Modal } from "@/components/ui/Modal";
+import ConfirmationModal from "@/components/ui/ConfirmationModal";
+import EraseTapeModal from "@/components/tapes/EraseTapeModal";
+import { useToast } from "@/contexts/toastStore";
 
-type EraseMode = 'quick' | 'format' | 'secure';
+function useSafeAuthUser() {
+    try {
+        return useAuth()?.user ?? null;
+    } catch {
+        return null;
+    }
+}
 
 interface ContextPanelProps {
     tape: Tape | null;
@@ -65,6 +74,7 @@ export function ContextPanel({
     tape,
     isOpen,
     onClose,
+    onRestore,
     onInitialize,
     onUnload,
     onLock,
@@ -78,11 +88,15 @@ export function ContextPanel({
     const [manifestLoading, setManifestLoading] = useState(false);
     const [alerts, setAlerts] = useState<TapeAlertItem[]>([]);
     const [alertsLoading, setAlertsLoading] = useState(false);
+    const [manifestError, setManifestError] = useState<string | null>(null);
+    const [alertsError, setAlertsError] = useState<string | null>(null);
     const [activeTab, setActiveTab] = useState<'manifest' | 'health'>('manifest');
+    const { showToast } = useToast();
+    const authUser = useSafeAuthUser();
+    const isAdmin = authUser?.role === 'admin';
     const [eraseOpen, setEraseOpen] = useState(false);
-    const [eraseMode, setEraseMode] = useState<EraseMode>('quick');
-    const [eraseConfirm, setEraseConfirm] = useState('');
-    const [erasing, setErasing] = useState(false);
+    const [forceUnloadOpen, setForceUnloadOpen] = useState(false);
+    const [forceUnloading, setForceUnloading] = useState(false);
     const tapeDetails = tape as ExtendedTape | null;
 
     const formatBytes = (bytes: number | undefined) => {
@@ -140,9 +154,11 @@ export function ContextPanel({
                     })));
                 } else {
                     setManifest([]);
+                    setManifestError(null);
                 }
-            } catch {
+            } catch (err) {
                 setManifest([]);
+                setManifestError(err instanceof Error ? err.message : 'Failed to load tape manifest');
             } finally {
                 setManifestLoading(false);
             }
@@ -168,9 +184,14 @@ export function ContextPanel({
                 const res = await api.getTapeAlerts(tape.barcode);
                 if (res.success && res.data) {
                     setAlerts(res.data.alerts || []);
+                    setAlertsError(null);
+                } else {
+                    setAlerts([]);
+                    setAlertsError(res.error || 'Failed to load tape alerts');
                 }
             } catch (err) {
-                console.error("Failed to fetch alerts", err);
+                setAlerts([]);
+                setAlertsError(err instanceof Error ? err.message : 'Failed to load tape alerts');
             } finally {
                 setAlertsLoading(false);
             }
@@ -182,9 +203,14 @@ export function ContextPanel({
     const handleExportManifest = () => {
         if (manifest.length === 0 || !tape) return;
 
+        const escapeCsv = (value: unknown) => {
+            const str = String(value ?? '');
+            const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+            return `"${safe.replace(/"/g, '""')}"`;
+        };
         const headers = ["Filename", "Size"];
         const rows = manifest.map(f => [f.name, f.size]);
-        const csvContent = [headers, ...rows].map(e => e.join(",")).join("\n");
+        const csvContent = [headers, ...rows].map(row => row.map(escapeCsv).join(",")).join("\n");
 
         const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
         const url = URL.createObjectURL(blob);
@@ -195,6 +221,7 @@ export function ContextPanel({
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+        URL.revokeObjectURL(url);
     };
 
     if (!tape) return null;
@@ -277,9 +304,9 @@ export function ContextPanel({
                     </div>
                 </div>
 
-                {/* Quick Actions (Eject) */}
+                {/* Quick Actions (Eject / Admin Force-Unload) */}
                 {tape.location_type === 'drive' && (
-                    <div className="grid grid-cols-1 gap-3 mb-6">
+                    <div className="grid grid-cols-1 gap-2 mb-6">
                         <button
                             onClick={onUnload}
                             disabled={!onUnload}
@@ -289,6 +316,20 @@ export function ContextPanel({
                             <AppIcon name="eject" className="text-sm text-primary" />
                             <span className="text-[10px] font-bold uppercase tracking-wider text-primary">Eject</span>
                         </button>
+                        {isAdmin && (
+                            <button
+                                type="button"
+                                disabled={forceUnloading}
+                                onClick={() => setForceUnloadOpen(true)}
+                                className="flex items-center justify-center gap-2 rounded border border-destructive/40 bg-destructive/10 p-2.5 hover:bg-destructive/20 disabled:opacity-50 transition-colors text-destructive-text"
+                                title="Force unload stuck media from drive back to storage slot"
+                            >
+                                <AppIcon name="warning" className="text-sm" />
+                                <span className="text-[10px] font-bold uppercase tracking-wider">
+                                    {forceUnloading ? 'Force Unloading...' : 'Force Unload (Admin)'}
+                                </span>
+                            </button>
+                        )}
                     </div>
                 )}
 
@@ -317,8 +358,18 @@ export function ContextPanel({
                         {
                             label: 'Remaining Uses',
                             value: `${tape.cleaning_remaining_uses ?? tapeDetails?.cleaning_lives ?? '--'}`,
-                            sub: 'Cycles Remaining',
-                            color: 'text-primary'
+                            sub: (() => {
+                                const rem = tape.cleaning_remaining_uses ?? tapeDetails?.cleaning_lives
+                                if (rem === 0) return 'Exhausted'
+                                if (typeof rem === 'number' && rem <= 5) return 'Replace soon'
+                                return 'Cycles Remaining'
+                            })(),
+                            color: (() => {
+                                const rem = tape.cleaning_remaining_uses ?? tapeDetails?.cleaning_lives
+                                if (rem === 0) return 'text-red-400'
+                                if (typeof rem === 'number' && rem <= 5) return 'text-amber-400'
+                                return 'text-primary'
+                            })()
                         },
                         {
                             label: 'Load History',
@@ -418,6 +469,10 @@ export function ContextPanel({
                                     <div className="p-4 flex justify-center">
                                         <div className="size-4 border-2 border-primary/20 border-t-primary rounded-full animate-spin"></div>
                                     </div>
+                                ) : manifestError ? (
+                                    <div className="p-4 text-center text-[10px] text-destructive-text font-mono">
+                                        {manifestError}
+                                    </div>
                                 ) : manifest.length === 0 ? (
                                     <div className="p-4 text-center text-[10px] text-[#a1a1aa] uppercase tracking-wider">
                                         {tape.is_cleaning_tape ? 'No Objects (Cleaning Medium)' : 'No objects found'}
@@ -453,6 +508,10 @@ export function ContextPanel({
                                 {alertsLoading ? (
                                     <div className="p-4 flex justify-center">
                                         <div className="size-4 border-2 border-primary/20 border-t-primary rounded-full animate-spin"></div>
+                                    </div>
+                                ) : alertsError ? (
+                                    <div className="p-4 text-center text-[10px] text-destructive-text font-mono">
+                                        {alertsError}
                                     </div>
                                 ) : alerts.length === 0 ? (
                                     <div className="p-8 text-center">
@@ -530,81 +589,65 @@ export function ContextPanel({
                         </button>
                     )}
 
+                    {onRestore && !tape.is_cleaning_tape && (
+                        <button
+                            type="button"
+                            onClick={onRestore}
+                            className="w-full rounded bg-primary/10 border border-primary/40 px-4 py-3 text-[10px] font-bold text-primary uppercase tracking-[0.2em] hover:bg-primary/20 transition-all flex items-center justify-center gap-2"
+                        >
+                            <AppIcon name="restore" className="text-sm" />
+                            Restore from Tape
+                        </button>
+                    )}
+
                     {!tape.is_cleaning_tape && (
                         <button
-                            onClick={() => { setEraseOpen(true); setEraseMode('quick'); setEraseConfirm(''); }}
-                            className="w-full rounded bg-transparent border border-destructive/30 px-4 py-3 text-[10px] font-bold text-destructive uppercase tracking-[0.2em] hover:bg-destructive/10 hover:border-destructive transition-all mt-2 flex items-center justify-center gap-2"
+                            type="button"
+                            disabled={Boolean(tape.worm_lock)}
+                            title={tape.worm_lock ? 'Tape is WORM-locked and cannot be erased or formatted' : undefined}
+                            onClick={() => setEraseOpen(true)}
+                            className="w-full rounded bg-transparent border border-destructive/30 px-4 py-3 text-[10px] font-bold text-destructive uppercase tracking-[0.2em] hover:bg-destructive/10 hover:border-destructive transition-all mt-2 flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                             <AppIcon name="format_underlined" className="text-sm" />
-                            Erase / Format
+                            {tape.worm_lock ? 'WORM Locked (Erase Disabled)' : 'Erase / Format'}
                         </button>
                     )}
                 </div>
             </div>
 
-            {/* Erase Mode Modal */}
-            <Modal
+            <EraseTapeModal
                 isOpen={eraseOpen && !!tape}
                 onClose={() => setEraseOpen(false)}
-                ariaLabel={`Erase ${tape?.barcode || ''}`}
-                className="z-[60] bg-black/70"
-                panelClassName="bg-[#121214] border border-[#27272a] rounded-lg w-full max-w-md shadow-2xl"
-            >
-                        <div className="p-4 border-b border-[#27272a] flex items-center gap-2">
-                            <AppIcon name="warning" className="text-destructive-text text-lg" />
-                            <h3 className="text-white text-sm font-bold uppercase tracking-widest">Erase {tape?.barcode}</h3>
-                        </div>
-                        <div className="p-4 space-y-2">
-                            <p className="text-[11px] text-[#a1a1aa] uppercase tracking-wider font-bold mb-3">Select Erase Mode</p>
-                            {([
-                                { value: 'quick' as EraseMode, label: 'Quick Erase', time: '~5 sec', desc: 'Writes EOD marker at BOT. Data still recoverable.', icon: 'bolt' },
-                                { value: 'format' as EraseMode, label: 'Reformat (LTFS)', time: '~30 sec', desc: 'Fresh LTFS filesystem. Ready for immediate use.', icon: 'format_paint' },
-                                { value: 'secure' as EraseMode, label: 'Secure Erase', time: '4-10 hrs', desc: 'Full physical overwrite. Forensically unrecoverable.', icon: 'shield_lock' },
-                            ]).map(opt => (
-                                <button type="button" key={opt.value} onClick={() => setEraseMode(opt.value)}
-                                    className={`w-full text-left p-3 rounded-md border transition-all ${eraseMode === opt.value ? 'border-primary bg-primary/10 text-white' : 'border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:border-[#3f3f46]'
-                                        }`}>
-                                    <div className="flex items-center justify-between">
-                                        <div className="flex items-center gap-2">
-                                            <AppIcon name={opt.icon} className={`text-base ${eraseMode === opt.value ? 'text-primary' : 'text-[#52525b]'}`} />
-                                            <span className="text-xs font-bold uppercase tracking-wider">{opt.label}</span>
-                                        </div>
-                                        <span className={`text-[10px] font-mono ${eraseMode === opt.value ? 'text-primary' : 'text-[#52525b]'}`}>{opt.time}</span>
-                                    </div>
-                                    <p className="text-[10px] text-[#a1a1aa] mt-1 ml-7">{opt.desc}</p>
-                                </button>
-                            ))}
-                        </div>
-                        <div className="p-4 border-t border-[#27272a]">
-                            <p className="text-[10px] text-destructive-text font-mono mb-2">Type "{tape?.barcode}" to confirm.</p>
-                            <form onSubmit={async e => {
-                                e.preventDefault();
-                                if (!tape || eraseConfirm !== tape.barcode) return;
-                                setErasing(true);
-                                try {
-                                    const res = await api.wipeTape(tape.barcode, 0, eraseMode);
-                                    if (!res.success) console.error('Erase failed:', res.error);
-                                } catch (err: unknown) { console.error(err); }
-                                finally { setErasing(false); setEraseOpen(false); setEraseConfirm(''); }
-                            }}>
-                                <div className="flex gap-2">
-                                    <input
-                                        type="text" value={eraseConfirm} onChange={e => setEraseConfirm(e.target.value)}
-                                        placeholder="Type barcode..." autoFocus
-                                        className="flex-1 bg-[#18181b] border border-[#27272a] rounded px-3 py-2 text-white text-xs font-mono placeholder:text-[#3f3f46] focus:outline-none focus:border-primary"
-                                    />
-                                    <button type="submit" disabled={!tape || eraseConfirm !== tape.barcode || erasing}
-                                        className="px-4 py-2 bg-destructive hover:bg-destructive/80 text-white rounded text-[10px] font-bold uppercase tracking-wider transition-colors disabled:opacity-40">
-                                        {erasing ? '...' : 'Confirm'}
-                                    </button>
-                                    <button type="button" onClick={() => setEraseOpen(false)}
-                                        className="px-3 py-2 text-[#a1a1aa] hover:text-white text-[10px] font-bold uppercase">
-                                        Cancel
-                                    </button>
-                                </div>
-                            </form>
-                        </div>
-            </Modal>
+                barcode={tape?.barcode || ''}
+                drive={tape?.location_type === 'drive' && !Number.isNaN(Number(tape.drive_id)) ? Number(tape.drive_id) : 0}
+                wormLocked={Boolean(tape?.worm_lock)}
+            />
+
+            <ConfirmationModal
+                isOpen={forceUnloadOpen}
+                onClose={() => setForceUnloadOpen(false)}
+                onConfirm={async () => {
+                    const parsedDrive = Number(tape?.drive_id ?? 0);
+                    const driveNum = Number.isNaN(parsedDrive) ? 0 : parsedDrive;
+                    setForceUnloading(true);
+                    try {
+                        const res = await api.forceUnloadTape(driveNum);
+                        if (res.success) {
+                            showToast(`Force unload started for Drive ${driveNum} (JOB-${res.data?.job_id ?? ''})`, 'success');
+                        } else {
+                            showToast(res.error || 'Force unload failed', 'error');
+                        }
+                    } catch (err) {
+                        showToast(err instanceof Error ? err.message : 'Force unload failed', 'error');
+                    } finally {
+                        setForceUnloading(false);
+                    }
+                }}
+                title="Admin Force Unload"
+                message={`Force-unload cartridge ${tape.barcode} from Drive ${tape.drive_id ?? 0} directly to a storage slot? Use only when normal unmount fails and no active I/O is running.`}
+                variant="danger"
+                confirmText="Force Unload"
+            />
         </div>
     );
 }

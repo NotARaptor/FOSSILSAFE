@@ -69,11 +69,28 @@ class HookService:
         if hook_path.parent != hooks_root or not hook_path.is_file() or not os.access(hook_path, os.X_OK):
             return {"success": False, "error": f"Hook {hook_id} not found or not executable", "exit_code": -1}
 
+        try:
+            dir_st = os.stat(hooks_root)
+            file_st = os.stat(hook_path)
+        except OSError as exc:
+            return {"success": False, "error": f"Unable to inspect hook {hook_id}: {exc}", "exit_code": -1}
+
+        if (dir_st.st_mode & 0o022) != 0 or (file_st.st_mode & 0o022) != 0:
+            return {"success": False, "error": f"Hook {hook_id} or its directory must not be group/world writable", "exit_code": -1}
+        if hooks_root == Path("/etc/fossilsafe/hooks.d").resolve() and (dir_st.st_uid != 0 or file_st.st_uid != 0):
+            return {"success": False, "error": f"Hook {hook_id} and /etc/fossilsafe/hooks.d must be owned by root", "exit_code": -1}
+
         logger.info(f"Executing {hook_id} for Job {job_id}")
         
-        # Prepare environment
-        execution_env = os.environ.copy()
-        execution_env["FOSSILSAFE_JOB_ID"] = str(job_id)
+        # Prepare minimal sanitized environment (never leak process secrets/keys)
+        execution_env = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": "/var/lib/fossilsafe",
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+            "TZ": os.environ.get("TZ", "UTC"),
+            "FOSSILSAFE_JOB_ID": str(job_id),
+        }
         if env:
             execution_env.update(env)
 

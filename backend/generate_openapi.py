@@ -52,6 +52,13 @@ EXPECTED_BLUEPRINTS: Tuple[str, ...] = (
     "uploads",
     "webhooks",
     "backup_sets",
+    "schedules",
+    "autopilot",
+    "maintenance",
+    "notifications",
+    "external_media",
+    "media",
+    "move",
 )
 
 # Paths explicitly exempted in backend/lto_backend_main.py::_require_api_key
@@ -105,6 +112,14 @@ TAG_DEFINITIONS: List[Dict[str, str]] = [
 
 # Explicit domain overrides for parameters, request schemas, responses, tiers, and caveats
 OPERATION_OVERRIDES: Dict[Tuple[str, str], Dict[str, Any]] = {
+    ("GET", "/api/jobs/{job_id}/report.pdf"): {"response_content_type": "application/pdf", "summary": "Download PDF job completion report"},
+    ("GET", "/api/jobs/{job_id}/report.csv"): {"response_content_type": "text/csv", "summary": "Download CSV job manifest report"},
+    ("GET", "/api/tapes/{barcode}/manifest.pdf"): {"response_content_type": "application/pdf", "summary": "Download PDF cartridge manifest"},
+    ("GET", "/api/tapes/{barcode}/manifest.csv"): {"response_content_type": "text/csv", "summary": "Download CSV cartridge manifest"},
+    ("POST", "/api/tapes/barcodes/pdf"): {"response_content_type": "application/pdf", "summary": "Generate printable Code-39 LTO barcode labels PDF"},
+    ("GET", "/api/verification/reports/{report_id}/report.pdf"): {"response_content_type": "application/pdf", "summary": "Download PDF verification compliance report"},
+    ("GET", "/api/media/assets/{asset_id}/thumbnail"): {"response_content_type": "image/jpeg", "summary": "Serve cached offline media thumbnail"},
+    ("GET", "/api/media/assets/{asset_id}/proxy"): {"response_content_type": "video/mp4", "summary": "Serve cached offline media proxy preview"},
     ("GET", "/api/healthz"): {
         "summary": "Appliance health check",
         "description": "Public liveness/readiness endpoint checked by Nginx, smoke tests, and the UI header. Returns HTTP 503 if the SQLite database is unavailable or fails a probe query.",
@@ -170,12 +185,173 @@ OPERATION_OVERRIDES: Dict[Tuple[str, str], Dict[str, Any]] = {
         "statuses": [200, 401],
     },
     ("POST", "/api/auth/2fa/verify"): {
-        "summary": "Verify TOTP 2FA code for a pending authenticated session",
-        "description": "Verifies a 6-digit TOTP authenticator code for a pending 2FA session (for example after OIDC/SSO sign-in) and promotes `has_2fa = 1` on the session.",
+        "summary": "Verify TOTP or recovery code for a pending authenticated session",
+        "description": "Verifies a 6-digit TOTP authenticator code or single-use recovery code for a pending 2FA session (for example after OIDC/SSO sign-in) and promotes `has_2fa = 1` on the session.",
         "req_required": ["code"],
-        "req_props": {"code": {"type": "string", "description": "6-digit TOTP verification code."}},
+        "req_props": {"code": {"type": "string", "description": "6-digit TOTP verification code or single-use recovery code."}},
         "statuses": [200, 400, 401, 429, 503],
-        "side_effects": "Promotes pending SQLite session row to `has_2fa = 1`.",
+        "side_effects": "Promotes pending SQLite session row to `has_2fa = 1`; consumes recovery code if used.",
+    },
+    ("GET", "/api/auth/2fa/recovery-codes/status"): {
+        "summary": "Get remaining unused 2FA recovery codes count",
+        "description": "Returns the number of unused single-use 2FA recovery codes remaining for the current authenticated user.",
+        "statuses": [200, 401],
+    },
+    ("POST", "/api/auth/2fa/recovery-codes"): {
+        "summary": "Regenerate 2FA recovery codes",
+        "description": "Requires the current password and a valid TOTP code. Replaces all existing recovery codes with 10 fresh single-use Argon2-hashed codes returned once.",
+        "req_required": ["password", "code"],
+        "req_props": {
+            "password": {"type": "string"},
+            "code": {"type": "string", "description": "6-digit TOTP verification code."},
+        },
+        "statuses": [200, 400, 401, 403],
+        "side_effects": "Replaces all recovery codes for the authenticated user and writes an audit log entry.",
+    },
+    ("POST", "/api/auth/change-password"): {
+        "summary": "Change current user password",
+        "description": "Verifies `current_password`, updates password hash, revokes all active sessions and Socket.IO connections for the user, and clears the session cookie. Rejects API key sessions (403) and SSO accounts (400).",
+        "req_required": ["current_password", "new_password"],
+        "req_props": {
+            "current_password": {"type": "string"},
+            "new_password": {"type": "string"},
+        },
+        "statuses": [200, 400, 401, 403, 429, 500],
+        "side_effects": "Updates password hash, deletes all sessions for the user, disconnects Socket.IO SIDs, and writes an audit entry.",
+    },
+    ("POST", "/api/auth/users/{user_id}/reset-password"): {
+        "summary": "Admin reset user password",
+        "description": "Resets the target user's password and revokes all active sessions and Socket.IO connections for that user.",
+        "req_required": ["new_password"],
+        "req_props": {"new_password": {"type": "string"}},
+        "statuses": [200, 400, 401, 403, 404, 500],
+        "side_effects": "Updates password hash, revokes sessions, disconnects Socket.IO SIDs, and writes an audit entry.",
+    },
+    ("GET", "/api/auth/api-keys"): {
+        "summary": "List scoped API keys",
+        "description": "Lists metadata for all scoped API keys without returning key hashes. Requires an interactive admin user session (API-key sessions receive 403).",
+        "statuses": [200, 401, 403, 503],
+    },
+    ("POST", "/api/auth/api-keys"): {
+        "summary": "Create a scoped API key",
+        "description": "Creates a role-scoped, optionally expiring API key stored as a SHA-256 hash. Returns the plaintext `fsk_...` key exactly once. Requires an interactive admin user session.",
+        "req_required": ["name"],
+        "req_props": {
+            "name": {"type": "string", "maxLength": 64},
+            "role": {"type": "string", "enum": ["admin", "operator", "viewer"], "default": "viewer"},
+            "expires_in_days": {"type": "integer", "minimum": 1, "maximum": 3650, "nullable": True},
+        },
+        "statuses": [201, 400, 401, 403, 503],
+        "side_effects": "Inserts hashed API key record in SQLite and writes an audit entry.",
+    },
+    ("DELETE", "/api/auth/api-keys/{key_id}"): {
+        "summary": "Revoke a scoped API key",
+        "description": "Marks a scoped API key as revoked so further requests are rejected immediately. Requires an interactive admin user session.",
+        "statuses": [200, 401, 403, 404, 503],
+        "side_effects": "Sets `revoked_at` on the API key row and writes an audit entry.",
+    },
+    ("DELETE", "/api/maintenance/windows/{window_id}"): {
+        "summary": "Delete a maintenance window",
+        "description": "Deletes a configured maintenance window by ID.",
+        "statuses": [200, 401, 403, 404],
+        "side_effects": "Deletes row from `maintenance_windows` and writes an audit entry.",
+    },
+    ("GET", "/api/sources/ssh-host-keys"): {
+        "summary": "List pinned SSH host keys",
+        "description": "Returns probed and admin-verified SSH host keys for SSH/Rsync source pinning.",
+        "statuses": [200, 401, 503],
+    },
+    ("POST", "/api/sources/ssh-host-keys/probe"): {
+        "summary": "Probe SSH host keys for TOFU pinning",
+        "description": "Runs `ssh-keyscan` against the specified host/port and stores unverified fingerprints awaiting admin approval.",
+        "req_required": ["host"],
+        "req_props": {"host": {"type": "string"}, "port": {"type": "integer", "default": 22}},
+        "statuses": [200, 400, 401, 403, 502, 503],
+    },
+    ("POST", "/api/sources/ssh-host-keys/{key_id}/verify"): {
+        "summary": "Verify a pinned SSH host key",
+        "description": "Marks a probed SSH host key as admin-verified so SSH/Rsync backups can connect with `StrictHostKeyChecking=yes`.",
+        "statuses": [200, 401, 403, 404, 503],
+        "side_effects": "Updates `ssh_known_hosts.verified = 1` and writes an audit entry.",
+    },
+    ("DELETE", "/api/sources/ssh-host-keys/{key_id}"): {
+        "summary": "Delete a pinned SSH host key",
+        "description": "Removes a pinned SSH host key record.",
+        "statuses": [200, 401, 403, 404, 503],
+        "side_effects": "Deletes row from `ssh_known_hosts` and writes an audit entry.",
+    },
+    ("GET", "/api/retention/status"): {
+        "summary": "Get GFS rolling retention status",
+        "description": "Returns configured daily/weekly/monthly retention settings and last completed job.",
+        "statuses": [200, 401],
+    },
+    ("POST", "/api/retention/evaluate"): {
+        "summary": "Evaluate or apply GFS rolling retention",
+        "description": "Evaluates pool classification and expiration across cartridges, protecting WORM locks, archive pools, and full bases with unexpired incrementals. Setting `apply: true` requires admin and transitions expired tapes non-destructively to `reclaimable`.",
+        "req_props": {"apply": {"type": "boolean", "default": False}},
+        "statuses": [200, 401, 403],
+        "side_effects": "When `apply: true`, updates eligible tape statuses to `reclaimable` and writes an audit entry.",
+    },
+    ("GET", "/api/restore/jobs/{restore_id}/download"): {
+        "summary": "Download a single restored file",
+        "description": "Streams a single regular file from a completed restore job destination with strict path confinement, symlink rejection, size guard, and audit logging.",
+        "statuses": [200, 400, 401, 403, 404, 409, 413, 503],
+    },
+    ("GET", "/api/backup-sets/{backup_set_id}/tree"): {
+        "summary": "Browse point-in-time snapshot directory tree",
+        "description": "Reconstructs directory listing across full + incremental chain up to the requested `snapshot_id`.",
+        "statuses": [200, 400, 401, 404, 500],
+    },
+    ("PUT", "/api/tapes/{barcode}/vault"): {
+        "summary": "Update tape vault location and container",
+        "description": "Sets offsite location (`library`, `offsite`, `transit`, `retired`) and optional vault container label.",
+        "req_required": ["location"],
+        "req_props": {"location": {"type": "string", "enum": ["library", "offsite", "transit", "retired"]}, "vault_container": {"type": "string", "nullable": True}},
+        "statuses": [200, 400, 401, 403, 404, 503],
+        "side_effects": "Updates tape vault metadata and writes an audit entry.",
+    },
+    ("POST", "/api/tapes/mailslot/batch-export"): {
+        "summary": "Batch export tapes to mailslot",
+        "description": "Exports eligible data cartridges to mailslot/I/E slots and marks them `transit`.",
+        "req_required": ["barcodes"],
+        "req_props": {"barcodes": {"type": "array", "items": {"type": "string"}}, "vault_container": {"type": "string", "nullable": True}},
+        "statuses": [200, 400, 401, 403, 503],
+        "side_effects": "Moves cartridges to mailslot, updates vault metadata, and writes an audit entry.",
+    },
+    ("POST", "/api/tapes/mailslot/batch-import"): {
+        "summary": "Batch import tapes from mailslot",
+        "description": "Imports cartridges from mailslot/I/E slots back into the library and sets location to `library`.",
+        "req_required": ["barcodes"],
+        "req_props": {"barcodes": {"type": "array", "items": {"type": "string"}}},
+        "statuses": [200, 400, 401, 403, 503],
+        "side_effects": "Moves cartridges from mailslot into library slots and writes an audit entry.",
+    },
+    ("GET", "/api/tapes/{barcode}/telemetry"): {
+        "summary": "Get cartridge lifecycle and telemetry samples",
+        "description": "Returns vault/lifecycle counters and recent recorded telemetry samples for a cartridge.",
+        "statuses": [200, 401, 404, 503],
+    },
+    ("POST", "/api/kms/escrow/split"): {
+        "summary": "Split master key into M-of-N Shamir escrow shares",
+        "description": "Splits the active local master key (or supplied base64 secret) using pure-Python GF(256) Shamir Secret Sharing. Requires an interactive admin session.",
+        "req_props": {"threshold": {"type": "integer", "minimum": 2, "default": 3}, "total_shares": {"type": "integer", "minimum": 2, "maximum": 255, "default": 5}},
+        "statuses": [200, 400, 401, 403],
+        "side_effects": "Writes an audit log entry (`kms.escrow_split`); never persists shares.",
+    },
+    ("POST", "/api/kms/escrow/verify"): {
+        "summary": "Verify Shamir escrow shares integrity",
+        "description": "Verifies that the provided shares reconstruct a valid checksum without exposing the reconstructed secret.",
+        "req_required": ["shares"],
+        "req_props": {"shares": {"type": "array", "items": {"type": "string"}}},
+        "statuses": [200, 400, 401, 403],
+    },
+    ("POST", "/api/recovery/kit/export"): {
+        "summary": "Export encrypted Appliance Recovery Kit",
+        "description": "Packages keys, config, consistent SQLite snapshot, audit checkpoint, and manifest into a passphrase-encrypted mode `0600` archive. Requires an interactive admin session.",
+        "req_required": ["passphrase", "output_path"],
+        "req_props": {"passphrase": {"type": "string", "minLength": 8}, "output_path": {"type": "string"}},
+        "statuses": [200, 400, 401, 403, 500],
+        "side_effects": "Writes encrypted recovery kit file to disk and records an audit entry.",
     },
     ("POST", "/api/jobs"): {
         "summary": "Create and start a backup, archive, or health check job",
@@ -201,6 +377,7 @@ OPERATION_OVERRIDES: Dict[Tuple[str, str], Dict[str, Any]] = {
             "confirm_archive_delete": {"type": "boolean"},
             "pre_job_hook": {"type": "string"},
             "post_job_hook": {"type": "string"},
+            "bandwidth_limit_mibps": {"type": "number", "nullable": True, "minimum": 1, "maximum": 10000, "description": "Optional per-job transfer cap in MiB/s (0 or null for unlimited)."},
         },
         "statuses": [200, 400, 401, 403, 503],
         "async_op": True,
@@ -208,7 +385,7 @@ OPERATION_OVERRIDES: Dict[Tuple[str, str], Dict[str, Any]] = {
     },
     ("POST", "/api/schedules"): {
         "summary": "Create a recurring backup schedule",
-        "description": "Creates a UTC APScheduler cron schedule. Strictly enforces a 6-field cron expression (`sec min hour day month day_of_week`). Currently rejects non-SMB sources with HTTP 501.",
+        "description": "Creates a UTC APScheduler cron schedule for SMB, local, or NFS sources. Strictly enforces a 6-field cron expression (`sec min hour day month day_of_week`). Rejects other source types with HTTP 501.",
         "req_required": ["name", "cron", "source_id"],
         "req_props": {
             "name": {"type": "string"},
@@ -223,6 +400,7 @@ OPERATION_OVERRIDES: Dict[Tuple[str, str], Dict[str, Any]] = {
             "duplicate": {"type": "boolean", "default": False},
             "enabled": {"type": "boolean", "default": True},
             "archival_policy": {"type": "string"},
+            "bandwidth_limit_mibps": {"type": "number", "nullable": True, "minimum": 1, "maximum": 10000, "description": "Optional transfer cap in MiB/s (0 or null for unlimited)."},
             "confirm_archive_delete": {"type": "boolean"},
         },
         "statuses": [201, 400, 401, 403, 501],
@@ -759,8 +937,39 @@ ENDPOINT_RESPONSES: Dict[Tuple[str, str], Tuple[Dict[str, Any], Any]] = {
         {"success": True, "request_id": "req-1008", "message": "2FA disabled"},
     ),
     ("POST", "/api/auth/2fa/enable"): (
-        _env_schema(message_example="2FA enabled"),
-        {"success": True, "request_id": "req-1009", "message": "2FA enabled"},
+        _env_schema({"recovery_codes": {"type": "array", "items": {"type": "string"}}}, message_example="2FA enabled"),
+        {"success": True, "request_id": "req-1009", "message": "2FA enabled", "data": {"recovery_codes": ["ABCD2-EFGH3"]}},
+    ),
+    ("GET", "/api/auth/2fa/recovery-codes/status"): (
+        _env_schema({"remaining": {"type": "integer"}}, data_required=["remaining"]),
+        {"success": True, "request_id": "req-1140", "data": {"remaining": 10}},
+    ),
+    ("POST", "/api/auth/2fa/recovery-codes"): (
+        _env_schema({"recovery_codes": {"type": "array", "items": {"type": "string"}}, "remaining": {"type": "integer"}}, message_example="Recovery codes regenerated", data_required=["recovery_codes", "remaining"]),
+        {"success": True, "request_id": "req-1141", "message": "Recovery codes regenerated", "data": {"recovery_codes": ["ABCD2-EFGH3"], "remaining": 10}},
+    ),
+    ("POST", "/api/auth/change-password"): (
+        _env_schema(message_example="Password changed; please log in again"),
+        {"success": True, "request_id": "req-1142", "message": "Password changed; please log in again"},
+    ),
+    ("POST", "/api/auth/users/{user_id}/reset-password"): (
+        _env_schema(message_example="Password reset successfully"),
+        {"success": True, "request_id": "req-1143", "message": "Password reset successfully"},
+    ),
+    ("GET", "/api/auth/api-keys"): (
+        _env_schema({"api_keys": {"type": "array", "items": {"type": "object", "additionalProperties": True}}}, data_required=["api_keys"]),
+        {"success": True, "request_id": "req-1144", "data": {"api_keys": []}},
+    ),
+    ("POST", "/api/auth/api-keys"): (
+        _env_schema(
+            {"api_key": {"type": "object", "additionalProperties": True}, "key": {"type": "string"}},
+            data_required=["api_key", "key"],
+        ),
+        {"success": True, "request_id": "req-1145", "data": {"api_key": {"id": 1, "name": "monitor", "key_prefix": "a1b2c3d4", "role": "viewer", "created_at": "2026-12-30T15:00:00Z"}, "key": "fsk_a1b2c3d4_example"}},
+    ),
+    ("DELETE", "/api/auth/api-keys/{key_id}"): (
+        _env_schema(message_example="API key revoked"),
+        {"success": True, "request_id": "req-1146", "message": "API key revoked"},
     ),
     ("POST", "/api/auth/2fa/setup"): (
         _env_schema({"secret": {"type": "string"}, "provisioning_uri": {"type": "string"}}, data_required=["secret", "provisioning_uri"]),
@@ -892,6 +1101,70 @@ ENDPOINT_RESPONSES: Dict[Tuple[str, str], Tuple[Dict[str, Any], Any]] = {
         _env_schema({"window_id": {"type": "integer"}}, message_example="Maintenance window added", data_required=["window_id"]),
         {"success": True, "request_id": "req-1034", "message": "Maintenance window added", "data": {"window_id": 1}},
     ),
+    ("DELETE", "/api/maintenance/windows/{window_id}"): (
+        _env_schema(message_example="Maintenance window deleted"),
+        {"success": True, "request_id": "req-1147", "message": "Maintenance window deleted"},
+    ),
+    ("GET", "/api/sources/ssh-host-keys"): (
+        _env_schema({"host_keys": {"type": "array", "items": {"type": "object", "additionalProperties": True}}}, data_required=["host_keys"]),
+        {"success": True, "request_id": "req-1201", "data": {"host_keys": []}},
+    ),
+    ("POST", "/api/sources/ssh-host-keys/probe"): (
+        _env_schema({"host_keys": {"type": "array", "items": {"type": "object", "additionalProperties": True}}}, message_example="Host keys probed; admin verification required", data_required=["host_keys"]),
+        {"success": True, "request_id": "req-1202", "message": "Host keys probed; admin verification required", "data": {"host_keys": []}},
+    ),
+    ("POST", "/api/sources/ssh-host-keys/{key_id}/verify"): (
+        _env_schema(message_example="SSH host key verified"),
+        {"success": True, "request_id": "req-1203", "message": "SSH host key verified"},
+    ),
+    ("DELETE", "/api/sources/ssh-host-keys/{key_id}"): (
+        _env_schema(message_example="SSH host key deleted"),
+        {"success": True, "request_id": "req-1204", "message": "SSH host key deleted"},
+    ),
+    ("GET", "/api/retention/status"): (
+        _env_schema({"retention": {"type": "object", "additionalProperties": True}}, data_required=["retention"]),
+        {"success": True, "request_id": "req-1205", "data": {"retention": {"enabled": False, "status": "ready"}}},
+    ),
+    ("POST", "/api/retention/evaluate"): (
+        _env_schema({"evaluated_at": {"type": "string"}, "applied": {"type": "boolean"}, "tapes": {"type": "array", "items": {"type": "object", "additionalProperties": True}}, "eligible_barcodes": {"type": "array", "items": {"type": "string"}}, "transitioned_to_reclaimable": {"type": "array", "items": {"type": "string"}}}, data_required=["evaluated_at", "applied", "tapes"]),
+        {"success": True, "request_id": "req-1206", "data": {"evaluated_at": "2026-12-30T15:00:00Z", "applied": False, "tapes": [], "eligible_barcodes": [], "transitioned_to_reclaimable": []}},
+    ),
+    ("GET", "/api/restore/jobs/{restore_id}/download"): (
+        {"type": "string", "format": "binary"},
+        "<binary file stream>",
+    ),
+    ("GET", "/api/backup-sets/{backup_set_id}/tree"): (
+        _env_schema({"path": {"type": "string"}, "snapshot_id": {"type": "integer", "nullable": True}, "directories": {"type": "array", "items": {"type": "string"}}, "files": {"type": "array", "items": {"type": "object", "additionalProperties": True}}}, data_required=["path", "directories", "files"]),
+        {"success": True, "request_id": "req-1208", "data": {"path": "", "snapshot_id": None, "directories": [], "files": []}},
+    ),
+    ("PUT", "/api/tapes/{barcode}/vault"): (
+        _env_schema({"barcode": {"type": "string"}, "location": {"type": "string"}, "vault_container": {"type": "string", "nullable": True}}, data_required=["barcode", "location"]),
+        {"success": True, "request_id": "req-1209", "data": {"barcode": "TAPE01L8", "location": "offsite", "vault_container": "CASE-A"}},
+    ),
+    ("POST", "/api/tapes/mailslot/batch-export"): (
+        _env_schema({"results": {"type": "array", "items": {"type": "object", "additionalProperties": True}}}, data_required=["results"]),
+        {"success": True, "request_id": "req-1210", "data": {"results": []}},
+    ),
+    ("POST", "/api/tapes/mailslot/batch-import"): (
+        _env_schema({"results": {"type": "array", "items": {"type": "object", "additionalProperties": True}}}, data_required=["results"]),
+        {"success": True, "request_id": "req-1211", "data": {"results": []}},
+    ),
+    ("GET", "/api/tapes/{barcode}/telemetry"): (
+        _env_schema({"barcode": {"type": "string"}, "lifecycle": {"type": "object", "additionalProperties": True}, "samples": {"type": "array", "items": {"type": "object", "additionalProperties": True}}}, data_required=["barcode", "lifecycle", "samples"]),
+        {"success": True, "request_id": "req-1212", "data": {"barcode": "TAPE01L8", "lifecycle": {"location": "library"}, "samples": []}},
+    ),
+    ("POST", "/api/kms/escrow/split"): (
+        _env_schema({"threshold": {"type": "integer"}, "total_shares": {"type": "integer"}, "shares": {"type": "array", "items": {"type": "string"}}}, data_required=["threshold", "total_shares", "shares"]),
+        {"success": True, "data": {"threshold": 3, "total_shares": 5, "shares": ["FSS1:EXAMPLE"]}},
+    ),
+    ("POST", "/api/kms/escrow/verify"): (
+        _env_schema({"valid": {"type": "boolean"}, "secret_length": {"type": "integer"}}, data_required=["valid", "secret_length"]),
+        {"success": True, "data": {"valid": True, "secret_length": 32}},
+    ),
+    ("POST", "/api/recovery/kit/export"): (
+        _env_schema({"output_path": {"type": "string"}, "files_included": {"type": "array", "items": {"type": "string"}}, "file_count": {"type": "integer"}, "kit_sha256": {"type": "string"}, "format_version": {"type": "integer"}}, data_required=["output_path", "file_count", "kit_sha256"]),
+        {"success": True, "request_id": "req-1301", "data": {"output_path": "/var/backups/kit.fskit", "files_included": ["db/fossilsafe.db"], "file_count": 1, "kit_sha256": "abc123", "format_version": 1}},
+    ),
     # Backup Sets
     ("GET", "/api/backup-sets"): (
         _env_schema({"backup_sets": _ref_arr("BackupSetSummary")}, data_required=["backup_sets"]),
@@ -974,6 +1247,10 @@ ENDPOINT_RESPONSES: Dict[Tuple[str, str], Tuple[Dict[str, Any], Any]] = {
     ("GET", "/api/diagnostics/health"): (
         _env_schema(data_schema_override={"type": "object", "additionalProperties": True, "properties": {"status": {"type": "string"}, "checks": {"type": "array", "items": {"type": "object"}}}}),
         {"success": True, "request_id": "req-1054", "data": {"status": "healthy", "checks": []}},
+    ),
+    ("GET", "/api/diagnostics/hardware-probe"): (
+        _env_schema(data_schema_override={"type": "object", "additionalProperties": True, "properties": {"schema_version": {"type": "integer"}, "read_only": {"type": "boolean"}, "drives": {"type": "array", "items": {"type": "object"}}, "changers": {"type": "array", "items": {"type": "object"}}, "tools": {"type": "object"}, "drift_warnings": {"type": "array", "items": {"type": "string"}}, "recommendations": {"type": "array", "items": {"type": "string"}}}}),
+        {"success": True, "request_id": "req-1058", "data": {"schema_version": 1, "read_only": True, "drives": [], "changers": [], "tools": {"ltfs": True}, "drift_warnings": [], "recommendations": []}},
     ),
     ("GET", "/api/diagnostics/reports"): (
         _env_schema({"reports": _ref_arr("DiagnosticReportSummary")}, data_required=["reports"]),
@@ -1238,8 +1515,8 @@ ENDPOINT_RESPONSES: Dict[Tuple[str, str], Tuple[Dict[str, Any], Any]] = {
         {"success": True, "request_id": "req-1090", "message": "Tape swap confirmed"},
     ),
     ("GET", "/api/restore/jobs"): (
-        _env_schema({"jobs": _ref_arr("RestoreJobSummary")}, data_required=["jobs"]),
-        {"success": True, "request_id": "req-1091", "data": {"jobs": []}},
+        _env_schema({"jobs": _ref_arr("RestoreJobSummary"), "total": {"type": "integer"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}, data_required=["jobs"]),
+        {"success": True, "request_id": "req-1091", "data": {"jobs": [], "total": 0, "limit": 50, "offset": 0}},
     ),
     ("GET", "/api/restore/jobs/{restore_id}"): (
         _env_schema({"job": {"$ref": "#/components/schemas/RestoreJobSummary"}}, data_required=["job"]),
@@ -1621,6 +1898,102 @@ ENDPOINT_RESPONSES: Dict[Tuple[str, str], Tuple[Dict[str, Any], Any]] = {
     ("POST", "/api/tapes/scan"): (
         _env_schema({"tapes": _ref_arr("TapeSummary")}, data_required=["tapes"]),
         {"success": True, "request_id": "req-1141", "data": {"tapes": [{"barcode": "HDA044L6", "slot_number": 1, "status": "available"}]}},
+    ),
+    ("POST", "/api/jobs/{job_id}/retry-copy"): (
+        _env_schema({"retry_job_id": {"type": "integer"}, "target_tape": {"type": "string"}, "healthy_copy_tape": {"type": "string"}, "copy_set_id": {"type": "string"}}, message_example="Secondary copy retry started"),
+        {"success": True, "request_id": "req-2001", "message": "Secondary copy retry started", "data": {"retry_job_id": 42, "target_tape": "FS0002L8", "healthy_copy_tape": "FS0001L8", "copy_set_id": "cs-1"}},
+    ),
+    ("GET", "/api/tapes/{barcode}/ltfs-generations"): (
+        _env_schema({"barcode": {"type": "string"}, "drive": {"type": "integer"}, "device": {"type": "string"}, "generations": {"type": "array", "items": {"type": "object"}}, "latest_generation": {"type": "integer", "nullable": True}}),
+        {"success": True, "request_id": "req-2002", "data": {"barcode": "FS0001L8", "drive": 0, "device": "/dev/sg2", "generations": [], "latest_generation": None}},
+    ),
+    ("POST", "/api/tapes/{barcode}/ltfs-rollback"): (
+        _env_schema({"barcode": {"type": "string"}, "drive": {"type": "integer"}, "target_generation": {"type": "integer"}, "before_generation": {"type": "integer", "nullable": True}, "returncode": {"type": "integer"}}, message_example="LTFS index rollback completed"),
+        {"success": True, "request_id": "req-2003", "message": "LTFS index rollback completed", "data": {"barcode": "FS0001L8", "drive": 0, "target_generation": 2, "before_generation": 3, "returncode": 0}},
+    ),
+    ("POST", "/api/tapes/{barcode}/ltfs-repair"): (
+        _env_schema({"barcode": {"type": "string"}, "drive": {"type": "integer"}, "device": {"type": "string"}, "returncode": {"type": "integer"}}, message_example="LTFS consistency repair completed"),
+        {"success": True, "request_id": "req-2004", "message": "LTFS consistency repair completed", "data": {"barcode": "FS0001L8", "drive": 0, "device": "/dev/sg2", "returncode": 0}},
+    ),
+    ("POST", "/api/verification/ascmhl/verify"): (
+        _env_schema({"result": {"type": "object", "additionalProperties": True}}, data_required=["result"]),
+        {"success": True, "request_id": "req-2005", "data": {"result": {"found": True, "valid": True, "verified": 2, "mismatched": [], "missing": [], "chain_errors": []}}},
+    ),
+    ("GET", "/api/system/streaming/telemetry"): (
+        _env_schema({"enabled": {"type": "boolean"}, "codec_version": {"type": "string"}, "state": {"type": "string"}, "buffer_bytes": {"type": "integer"}, "buffer_fill_pct": {"type": "number"}, "high_water_bytes": {"type": "integer"}, "low_water_bytes": {"type": "integer"}, "max_staging_bytes": {"type": "integer"}, "feeder_rate_bps": {"type": "number"}, "writer_rate_bps": {"type": "number"}, "underrun_count": {"type": "number"}, "reposition_count": {"type": "number"}}),
+        {"success": True, "request_id": "req-2006", "data": {"enabled": False, "codec_version": "v3", "state": "idle", "buffer_bytes": 0, "buffer_fill_pct": 0.0, "high_water_bytes": 2147483648, "low_water_bytes": 536870912, "max_staging_bytes": 10737418240, "feeder_rate_bps": 0.0, "writer_rate_bps": 0.0, "underrun_count": 0.0, "reposition_count": 0.0}},
+    ),
+    ("GET", "/api/media/search"): (
+        _env_schema({"assets": {"type": "array", "items": {"type": "object"}}, "total": {"type": "integer"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}),
+        {"success": True, "request_id": "req-2007", "data": {"assets": [], "total": 0, "limit": 100, "offset": 0}},
+    ),
+    ("GET", "/api/media/cache/stats"): (
+        _env_schema({"cache_dir": {"type": "string"}, "file_count": {"type": "integer"}, "total_bytes": {"type": "integer"}, "max_cache_bytes": {"type": "integer"}, "utilization_pct": {"type": "number"}}),
+        {"success": True, "request_id": "req-2008", "data": {"cache_dir": "/var/lib/fossilsafe/media_cache", "file_count": 0, "total_bytes": 0, "max_cache_bytes": 2147483648, "utilization_pct": 0.0}},
+    ),
+    ("POST", "/api/media/cache/prune"): (
+        _env_schema({"removed_files": {"type": "integer"}, "removed_bytes": {"type": "integer"}, "remaining_bytes": {"type": "integer"}, "max_cache_bytes": {"type": "integer"}}, message_example="Media cache pruned"),
+        {"success": True, "request_id": "req-2009", "message": "Media cache pruned", "data": {"removed_files": 0, "removed_bytes": 0, "remaining_bytes": 0, "max_cache_bytes": 2147483648}},
+    ),
+    ("GET", "/api/kms/hardware-keys"): (
+        _env_schema({"keys": {"type": "array", "items": {"type": "object"}}}),
+        {"success": True, "request_id": "req-2010", "data": {"keys": []}},
+    ),
+    ("POST", "/api/kms/hardware-keys/generate"): (
+        _env_schema({"key": {"type": "object", "additionalProperties": True}}),
+        {"success": True, "request_id": "req-2011", "data": {"key": {"key_id": "hwk-0123456789abcdef", "label": "Primary", "provider": "local", "fingerprint": "0123456789abcdef", "status": "active"}}},
+    ),
+    ("POST", "/api/kms/hardware-keys/{key_id}/rotate"): (
+        _env_schema({"key": {"type": "object", "additionalProperties": True}}),
+        {"success": True, "request_id": "req-2012", "data": {"key": {"key_id": "hwk-fedcba9876543210", "label": "Primary", "provider": "local", "fingerprint": "fedcba9876543210", "status": "active"}}},
+    ),
+    ("POST", "/api/kms/hardware-keys/{key_id}/export"): (
+        _env_schema({"format": {"type": "string"}, "key_id": {"type": "string"}, "fingerprint": {"type": "string"}}),
+        {"success": True, "request_id": "req-2013", "data": {"format": "fossilsafe-hwkey-enc-v1", "key_id": "hwk-0123456789abcdef", "fingerprint": "0123456789abcdef"}},
+    ),
+    ("POST", "/api/kms/hardware-keys/import"): (
+        _env_schema({"key": {"type": "object", "additionalProperties": True}}),
+        {"success": True, "request_id": "req-2014", "data": {"key": {"key_id": "hwk-0123456789abcdef", "label": "Imported", "provider": "local", "fingerprint": "0123456789abcdef", "status": "active"}}},
+    ),
+    ("POST", "/api/kms/hardware-keys/{key_id}/unlock-drive"): (
+        _env_schema({"key_id": {"type": "string"}, "drive": {"type": "integer"}, "loaded": {"type": "boolean"}}),
+        {"success": True, "request_id": "req-2015", "data": {"key_id": "hwk-0123456789abcdef", "drive": 0, "loaded": True}},
+    ),
+    ("POST", "/api/kms/hardware-keys/clear-drive"): (
+        _env_schema({"drive": {"type": "integer"}, "cleared": {"type": "boolean"}}),
+        {"success": True, "request_id": "req-2016", "data": {"drive": 0, "cleared": True}},
+    ),
+    ("GET", "/api/move/capabilities"): (
+        _env_schema({"supported": {"type": "boolean"}, "allow_verified_move": {"type": "boolean"}, "purge_paused": {"type": "boolean"}}),
+        {"success": True, "request_id": "req-2017", "data": {"supported": False, "allow_verified_move": False, "purge_paused": False}},
+    ),
+    ("GET", "/api/move/quarantine"): (
+        _env_schema({"entries": {"type": "array", "items": {"type": "object"}}, "purge_paused": {"type": "boolean"}, "allow_verified_move": {"type": "boolean"}}),
+        {"success": True, "request_id": "req-2018", "data": {"entries": [], "purge_paused": False, "allow_verified_move": False}},
+    ),
+    ("POST", "/api/move/quarantine/{entry_id}/rollback"): (
+        _env_schema({"entry_id": {"type": "integer"}, "state": {"type": "string"}, "rel_path": {"type": "string"}}, message_example="Rollback processed"),
+        {"success": True, "request_id": "req-2019", "message": "Rollback processed", "data": {"entry_id": 1, "state": "ROLLED_BACK", "rel_path": "a.txt"}},
+    ),
+    ("POST", "/api/move/quarantine/job/{job_id}/abort"): (
+        _env_schema({"job_id": {"type": "integer"}, "total": {"type": "integer"}, "rolled_back": {"type": "integer"}, "occupied": {"type": "integer"}, "errors": {"type": "integer"}}, message_example="Job quarantine aborted"),
+        {"success": True, "request_id": "req-2020", "message": "Job quarantine aborted", "data": {"job_id": 1, "total": 0, "rolled_back": 0, "occupied": 0, "errors": 0}},
+    ),
+    ("POST", "/api/move/quarantine/purge-due"): (
+        _env_schema({"paused": {"type": "boolean"}, "checked": {"type": "integer"}, "purged": {"type": "integer"}, "retained": {"type": "integer"}}),
+        {"success": True, "request_id": "req-2021", "data": {"paused": False, "checked": 0, "purged": 0, "retained": 0}},
+    ),
+    ("POST", "/api/move/pause"): (
+        _env_schema({"purge_paused": {"type": "boolean"}}, message_example="Verified Move purging paused"),
+        {"success": True, "request_id": "req-2022", "message": "Verified Move purging paused", "data": {"purge_paused": True}},
+    ),
+    ("POST", "/api/move/resume"): (
+        _env_schema({"purge_paused": {"type": "boolean"}}, message_example="Verified Move purging resumed"),
+        {"success": True, "request_id": "req-2023", "message": "Verified Move purging resumed", "data": {"purge_paused": False}},
+    ),
+    ("GET", "/api/move/audit"): (
+        _env_schema({"events": {"type": "array", "items": {"type": "object"}}}),
+        {"success": True, "request_id": "req-2024", "data": {"events": []}},
     ),
 }
 

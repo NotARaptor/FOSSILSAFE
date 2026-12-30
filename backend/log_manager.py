@@ -29,7 +29,7 @@ class LogManager:
     def __init__(self, db, max_logs=10000, socket_emit_func: Optional[Callable] = None):
         # Database persistence via background worker to avoid connection leaks
         self.db = db
-        self._db_queue = queue.Queue()
+        self._db_queue = queue.Queue(maxsize=10000)
         self._worker_thread = threading.Thread(target=self._db_worker, daemon=True)
         self._worker_thread.start()
         
@@ -67,9 +67,13 @@ class LogManager:
                 time.sleep(1) # Prevent tight loop on error
 
     def _persist_log(self, entry):
-        """Queue a log entry for database persistence."""
+        """Queue a log entry for database persistence without blocking callers."""
         if self._db_queue:
-            self._db_queue.put(entry)
+            try:
+                self._db_queue.put_nowait(entry)
+            except queue.Full:
+                import sys
+                sys.stderr.write('{"level":"warning","component":"log_manager","message":"Log DB queue full; dropping entry"}\n')
     
     def _load_from_db(self):
         """Load recent logs from database on startup."""
@@ -108,8 +112,8 @@ class LogManager:
         Checks in-memory logs first, then falls back to DB if needed for history.
         """
         with self.lock:
-            # Filter in-memory logs
-            filtered = self.logs
+            # Copy in-memory logs before sorting so concurrent writers never race
+            filtered = list(self.logs)
             
             if level and level != 'all':
                 filtered = [l for l in filtered if l.get('level') == level]
@@ -148,14 +152,28 @@ class LogManager:
     def _redact_secrets(self, data: object) -> object:
         """Recursively redact secrets from dicts, lists, or strings."""
         if isinstance(data, str):
-            # Redact common credential patterns in strings (simple version)
-            # This handles case-insensitive matches for password, api_key, etc.
-            lower_data = data.lower()
-            if any(k in lower_data for k in ("password=", "api_key=", "token=", "secret=")):
-                # If it looks like a key-value string, try to redact values
-                import re
-                return re.sub(r'(password|api_key|token|secret|key)=([^&\s,]+)', r'\1=<redacted>', data, flags=re.IGNORECASE)
-            return data
+            import re
+            redacted = re.sub(
+                r'(?i)(authorization\s*[:=]\s*bearer\s+)([^\s"\',;]+)',
+                r'\1<redacted>',
+                data,
+            )
+            redacted = re.sub(
+                r'(?i)((?:x-api-key|x-vault-token)\s*[:=]\s*)([^\s"\',;]+)',
+                r'\1<redacted>',
+                redacted,
+            )
+            redacted = re.sub(
+                r'(?i)("?(?:password|passwd|api_key|apikey|token|secret|vault_token|encryption_password|access_key|secret_key|key_hex|hardware_key)"?\s*[:=]\s*"?)([^&\s,"\'};]+)',
+                r'\1<redacted>',
+                redacted,
+            )
+            redacted = re.sub(
+                r'(?i)(stenc\b[^\n]*?-k\s+)([0-9a-f]{32,128})',
+                r'\1<redacted>',
+                redacted,
+            )
+            return redacted
             
         if isinstance(data, dict):
             redacted = {}
@@ -310,6 +328,27 @@ class LogManager:
             }), file=sys.stderr)
             return 0
     
+    def flush(self, timeout: float = 2.0) -> bool:
+        """Wait for queued log entries to finish persisting, up to timeout seconds."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
+            with self._db_queue.all_tasks_done:
+                if self._db_queue.unfinished_tasks == 0:
+                    return True
+            time.sleep(0.02)
+        with self._db_queue.all_tasks_done:
+            return self._db_queue.unfinished_tasks == 0
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Stop the background persistence worker cleanly after flushing pending logs."""
+        self.flush(timeout=timeout)
+        try:
+            self._db_queue.put_nowait(None)
+        except queue.Full:
+            return
+        if self._worker_thread and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=max(0.1, timeout))
+
     def get_log_stats(self) -> Dict:
         """Get log statistics for monitoring."""
         with self.lock:

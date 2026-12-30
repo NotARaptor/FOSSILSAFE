@@ -36,3 +36,5 @@ FossilSafe targets **LTFS-capable LTO drives** (`mkltfs`, `ltfs`, `ltfsck`) and 
 - **Tape Drive**: Non-rewind SCSI tape device (`/dev/nst*`, or `/dev/fossilsafe-drive-nst`) plus generic SCSI node (`/dev/sg*`) for `sg_logs` / `ltfs`.
 
 See [Library Scanning](SCANNING.md) for verification steps and `tape_cmd` log inspection.
+
+Vendor capability profiles (IBM, Fujitsu, Quantum, HPE, Spectra Logic) and persistent `/dev/tape/by-id/` drift detection are exposed read-only via `GET /api/diagnostics/hardware-probe` (optional `?format=markdown`) and `fsafe-cli system probe`. See [End-of-Media (EOM) Testing](EOM_TESTING.md) for `ENOSPC` rollover simulation status.

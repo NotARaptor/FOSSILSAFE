@@ -141,6 +141,9 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                             key={t}
                                             onClick={() => {
                                                 setType(t)
+                                                setConfig({})
+                                                setTestResult(null)
+                                                setError('')
                                                 if ((t === 'ssh' || t === 'rsync') && !sshPublicKey) {
                                                     fetchSSHKey()
                                                 }
@@ -350,8 +353,9 @@ export default function AddSourceModal({ isOpen, onClose, onSuccess }: AddSource
                                                         className="w-full h-16 bg-black/60 border border-primary/20 rounded px-2 py-1.5 text-[8px] font-mono text-[#a1a1aa] focus:outline-none resize-none"
                                                     />
                                                     <button
+                                                        type="button"
                                                         onClick={() => navigator.clipboard.writeText(sshPublicKey)}
-                                                        className="absolute top-1 right-1 p-1 bg-[#27272a] hover:bg-[#3f3f46] rounded text-[8px] text-white opacity-0 group-hover:opacity-100 transition-opacity"
+                                                        className="absolute top-1 right-1 p-1 bg-[#27272a] hover:bg-[#3f3f46] rounded text-[8px] text-white opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 focus:opacity-100 transition-opacity"
                                                     >
                                                         Copy
                                                     </button>

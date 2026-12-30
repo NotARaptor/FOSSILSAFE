@@ -7,6 +7,7 @@ import EditScheduleModal from "@/components/schedules/EditScheduleModal"
 import { ErrorState } from "@/components/ui/ErrorState"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import { AppIcon } from "@/components/ui/AppIcon"
+import { useToast } from "@/contexts/toastStore"
 
 interface ScheduleEntry {
     id: string
@@ -22,6 +23,7 @@ interface ScheduleEntry {
 
 export default function SchedulesPage() {
     const { isDemoMode } = useDemoMode()
+    const { showToast } = useToast()
     const [schedules, setSchedules] = useState<ScheduleEntry[]>([])
     const [isLoading, setIsLoading] = useState(true)
     const [error, setError] = useState<string | null>(null)
@@ -78,7 +80,24 @@ export default function SchedulesPage() {
 
         const res = await api.deleteSchedule(id)
         if (res.success) {
-            fetchSchedules()
+            showToast('Schedule deleted', 'success')
+            void fetchSchedules()
+        } else {
+            showToast(`Failed to delete schedule: ${res.error || 'Unknown error'}`, 'error')
+        }
+    }
+
+    const handleToggle = async (schedule: ScheduleEntry) => {
+        if (isDemoMode) {
+            setSchedules(prev => prev.map(s => s.id === schedule.id ? { ...s, enabled: !s.enabled } : s))
+            return
+        }
+        const res = await api.toggleSchedule(schedule.id)
+        if (res.success) {
+            showToast(`Schedule ${schedule.enabled ? 'paused' : 'enabled'}`, 'success')
+            void fetchSchedules()
+        } else {
+            showToast(`Failed to toggle schedule: ${res.error || 'Unknown error'}`, 'error')
         }
     }
 
@@ -140,9 +159,14 @@ export default function SchedulesPage() {
                                         {schedule.next_run ? formatLocalTimestamp(schedule.next_run) : (schedule.enabled ? 'Pending' : 'Paused')}
                                     </td>
                                     <td className="px-6 py-4">
-                                        <span className={`px-2 py-1 rounded text-[9px] font-bold uppercase tracking-widest ${schedule.enabled ? 'bg-primary/10 text-primary border border-primary/20' : 'bg-[#27272a] text-[#a1a1aa]'}`}>
+                                        <button
+                                            type="button"
+                                            onClick={() => void handleToggle(schedule)}
+                                            aria-label={`${schedule.enabled ? 'Pause' : 'Enable'} schedule ${schedule.name}`}
+                                            className={`px-2 py-1 rounded text-[9px] font-bold uppercase tracking-widest transition-colors ${schedule.enabled ? 'bg-primary/10 text-primary border border-primary/20 hover:bg-primary/20' : 'bg-[#27272a] text-[#a1a1aa] hover:text-white'}`}
+                                        >
                                             {schedule.enabled ? 'Active' : 'Disabled'}
-                                        </span>
+                                        </button>
                                     </td>
                                     <td className="px-6 py-4 text-right">
                                         <div className="flex justify-end gap-2">

@@ -66,6 +66,8 @@ hardware_acceptance_report.json
 documentation_closure_report.md
 archive_move_implementation_plan.md
 hardware_remediation_closure_report.md
+/features.md
+next_features_holiday_update.md
 
 # Local tools & secrets
 admin_tools/

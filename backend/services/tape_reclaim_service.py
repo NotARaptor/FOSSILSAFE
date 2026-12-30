@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 from backend.config_store import get_data_dir
 from backend.database import Database
+from backend.tape.session import TapeSession
 from backend.tape_controller import TapeLibraryController
 from backend.utils.validation import is_cleaning_media
 from backend.exceptions import ComplianceError
@@ -89,12 +90,16 @@ class TapeReclaimService:
         3. Cleanup.
         """
         from backend.drive_reservations import drive_reservations
+        from backend.tape.drive_allocator import DriveAllocator
         logger.info(f"Starting Reclaim Job {job_id}: Sources={source_barcodes} -> Dest={dest_barcode}")
         owner_id = f"reclaim:{job_id}"
-        acquired, busy_reason = drive_reservations.acquire(0, "reclaim", owner_id, detail=dest_barcode)
-        if not acquired:
-            self.db.update_job_status(job_id, 'failed', error=busy_reason or "Drive 0 is busy")
-            self._emit_progress(job_id, f"Failed: {busy_reason or 'Drive 0 is busy'}", 0)
+        lib_id = getattr(self.tape_controller, 'library_id', None) or 'default'
+        allocator = DriveAllocator(self.tape_controller, drive_reservations)
+        selected_drive = allocator.allocate_drive("reclaim", owner_id, library_id=lib_id)
+        if selected_drive is None:
+            busy_reason = "No available drive for reclaim"
+            self.db.update_job_status(job_id, 'failed', error=busy_reason)
+            self._emit_progress(job_id, f"Failed: {busy_reason}", 0)
             return
 
         self.db.update_job_status(job_id, 'running')
@@ -106,94 +111,98 @@ class TapeReclaimService:
             # Read files from source tapes
             for i, barcode in enumerate(source_barcodes):
                 self._emit_progress(job_id, f"Processing source tape {barcode} ({i+1}/{len(source_barcodes)})", 10 + (i * 20))
-                
-                controller = self.tape_controller
-                if self.library_manager:
-                    found = self.library_manager.find_controller_for_tape(barcode)
-                    if found:
-                        controller = found
-
-                loaded = False
-                mount_point = None
+                src_session = TapeSession(
+                    self.tape_controller,
+                    barcode,
+                    "reclaim",
+                    owner_id,
+                    drive=selected_drive,
+                    library_manager=self.library_manager,
+                    detail=barcode,
+                    existing_reservation_owner=owner_id,
+                )
                 try:
-                    controller.load_tape(barcode)
-                    loaded = True
-                    mount_point = controller.mount_ltfs(barcode)
-                    
-                    for root, _dirs, files in os.walk(mount_point):
-                        for file in files:
-                            src_path = os.path.join(root, file)
-                            rel_path = os.path.relpath(src_path, mount_point)
-                            
-                            dest_path = os.path.join(self.staging_dir, barcode, rel_path)
-                            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-                            
-                            shutil.copy2(src_path, dest_path)
-                            staged_files.append({
-                                'original_barcode': barcode,
-                                'rel_path': rel_path,
-                                'staged_path': dest_path,
-                                'size': os.path.getsize(dest_path)
-                            })
+                    with src_session:
+                        mount_point = src_session.mount_point
+                        for root, _dirs, files in os.walk(mount_point):
+                            for file in files:
+                                src_path = os.path.join(root, file)
+                                rel_path = os.path.relpath(src_path, mount_point)
+
+                                dest_path = os.path.join(self.staging_dir, barcode, rel_path)
+                                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+
+                                shutil.copy2(src_path, dest_path)
+                                staged_files.append({
+                                    'original_barcode': barcode,
+                                    'rel_path': rel_path,
+                                    'staged_path': dest_path,
+                                    'size': os.path.getsize(dest_path)
+                                })
                 except Exception as e:
                     logger.error(f"Error reading tape {barcode}: {e}")
                     raise
                 finally:
-                    if mount_point:
-                        try:
-                            controller.unmount_ltfs(mount_point)
-                        except Exception as unmount_err:
-                            logger.warning(f"Failed to unmount {barcode} during reclaim: {unmount_err}")
-                    if loaded:
-                        try:
-                            controller.unload_tape()
-                        except Exception as unload_err:
-                            logger.warning(f"Failed to unload {barcode} during reclaim: {unload_err}")
+                    if src_session.unmount_error is not None:
+                        logger.warning(f"Failed to unmount {barcode} during reclaim: {src_session.unmount_error}")
+                    if src_session.unload_error is not None:
+                        logger.warning(f"Failed to unload {barcode} during reclaim: {src_session.unload_error}")
+                if src_session.unmount_error is not None:
+                    raise RuntimeError(
+                        f"Failed to unmount {barcode} during reclaim: {src_session.unmount_error}"
+                    ) from src_session.unmount_error
+                if src_session.unload_error is not None:
+                    raise RuntimeError(
+                        f"Failed to unload {barcode} during reclaim: {src_session.unload_error}"
+                    ) from src_session.unload_error
 
             # Write staged files to destination tape
             self._emit_progress(job_id, f"Writing to destination tape {dest_barcode}", 60)
-            
-            dest_controller = self.tape_controller
-            if self.library_manager:
-                found = self.library_manager.find_controller_for_tape(dest_barcode)
-                if found:
-                    dest_controller = found
 
             files_written = []
-            dest_loaded = False
-            dest_mount_point = None
+            dest_session = TapeSession(
+                self.tape_controller,
+                dest_barcode,
+                "reclaim",
+                owner_id,
+                drive=selected_drive,
+                library_manager=self.library_manager,
+                detail=dest_barcode,
+                existing_reservation_owner=owner_id,
+            )
             try:
-                dest_controller.load_tape(dest_barcode)
-                dest_loaded = True
-                dest_mount_point = dest_controller.mount_ltfs(dest_barcode)
+                with dest_session:
+                    dest_mount_point = dest_session.mount_point
+                    for f in staged_files:
+                        src = f['staged_path']
+                        rel = f['rel_path']
+                        final_rel_path = os.path.join('RECLAIM', f['original_barcode'], rel)
+                        dest = os.path.join(dest_mount_point, final_rel_path)
 
-                for f in staged_files:
-                    src = f['staged_path']
-                    rel = f['rel_path']
-                    final_rel_path = os.path.join('RECLAIM', f['original_barcode'], rel)
-                    dest = os.path.join(dest_mount_point, final_rel_path)
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        shutil.copy2(src, dest)
 
-                    os.makedirs(os.path.dirname(dest), exist_ok=True)
-                    shutil.copy2(src, dest)
-
-                    files_written.append({
-                        'job_id': job_id,
-                        'tape_barcode': dest_barcode,
-                        'file_path': final_rel_path,
-                        'file_size': f['size'],
-                        'archived_at': datetime.now(timezone.utc).isoformat()
-                    })
+                        files_written.append({
+                            'job_id': job_id,
+                            'tape_barcode': dest_barcode,
+                            'file_path': final_rel_path,
+                            'file_size': f['size'],
+                            'archived_at': datetime.now(timezone.utc).isoformat()
+                        })
             finally:
-                if dest_mount_point:
-                    try:
-                        dest_controller.unmount_ltfs(dest_mount_point)
-                    except Exception as unmount_err:
-                        logger.warning(f"Failed to unmount {dest_barcode} during reclaim: {unmount_err}")
-                if dest_loaded:
-                    try:
-                        dest_controller.unload_tape()
-                    except Exception as unload_err:
-                        logger.warning(f"Failed to unload {dest_barcode} during reclaim: {unload_err}")
+                if dest_session.unmount_error is not None:
+                    logger.warning(f"Failed to unmount {dest_barcode} during reclaim: {dest_session.unmount_error}")
+                if dest_session.unload_error is not None:
+                    logger.warning(f"Failed to unload {dest_barcode} during reclaim: {dest_session.unload_error}")
+
+            if dest_session.unmount_error is not None:
+                raise RuntimeError(
+                    f"Failed to unmount {dest_barcode} during reclaim: {dest_session.unmount_error}"
+                ) from dest_session.unmount_error
+            if dest_session.unload_error is not None:
+                raise RuntimeError(
+                    f"Failed to unload {dest_barcode} during reclaim: {dest_session.unload_error}"
+                ) from dest_session.unload_error
             
             # Update catalog database
             self._emit_progress(job_id, "Updating catalog...", 90)
@@ -218,7 +227,7 @@ class TapeReclaimService:
             self.db.update_job_status(job_id, 'failed', error=str(e))
             self._emit_progress(job_id, f"Failed: {e}", 0)
         finally:
-            drive_reservations.release(0, owner_id)
+            allocator.release_drive(selected_drive, owner_id, library_id=lib_id)
             if hasattr(self.db, 'release_connection'):
                 self.db.release_connection()
 

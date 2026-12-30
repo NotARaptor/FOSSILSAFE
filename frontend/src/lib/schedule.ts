@@ -66,6 +66,8 @@ export function getSourceType(source: ScheduleSourceLike | null | undefined): st
     return String(source?.source_type || source?.type || 'smb').toLowerCase();
 }
 
+const SUPPORTED_SCHEDULE_SOURCE_TYPES = new Set(['smb', 'local', 'nfs']);
+
 export function isScheduleSupportedSource(source: ScheduleSourceLike | null | undefined): boolean {
-    return getSourceType(source) === 'smb';
+    return SUPPORTED_SCHEDULE_SOURCE_TYPES.has(getSourceType(source));
 }

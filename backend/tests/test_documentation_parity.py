@@ -221,9 +221,9 @@ touch "${MOCK_LOG_DIR}/tar.called"
 if [ "${MOCK_FAIL:-none}" = "tar" ]; then
   exit 2
 fi
-mkdir -p fossilsafe-1.0.1
-printf '#!/usr/bin/env bash\\nexit 0\\n' > fossilsafe-1.0.1/install.sh
-chmod +x fossilsafe-1.0.1/install.sh
+mkdir -p fossilsafe-1.1.0
+printf '#!/usr/bin/env bash\\nexit 0\\n' > fossilsafe-1.1.0/install.sh
+chmod +x fossilsafe-1.1.0/install.sh
 exit 0
 """,
     )
@@ -239,9 +239,9 @@ exit 0
     )
 
     stale_cwd = tmp_path / "stale_cwd"
-    stale_release = stale_cwd / "fossilsafe-1.0.1"
+    stale_release = stale_cwd / "fossilsafe-1.1.0"
     stale_release.mkdir(parents=True)
-    for decoy_name in ("get-fossilsafe.sh", "fossilsafe-1.0.1/install.sh"):
+    for decoy_name in ("get-fossilsafe.sh", "fossilsafe-1.1.0/install.sh"):
         decoy = stale_cwd / decoy_name
         decoy.write_text("#!/usr/bin/env bash\ntouch \"${MOCK_LOG_DIR}/decoy.executed\"\nexit 99\n", encoding="utf-8")
         decoy.chmod(0o755)

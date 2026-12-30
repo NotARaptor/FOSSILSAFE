@@ -199,10 +199,10 @@ def check(response):
 
 # User-facing navigation. More operations come from the installed API definition.
 GROUPS = {
-    "Jobs": "jobs spanning",
+    "Jobs": "jobs spanning move",
     "Tapes": "tapes tape library drive drive-only",
-    "Restore": "restore files search verification backup-sets",
-    "Schedules": "schedules maintenance autopilot locks",
+    "Restore": "restore files search verification backup-sets media",
+    "Schedules": "schedules maintenance autopilot locks retention",
     "Sources": "sources uploads nfs ssh rclone external-media",
     "Recovery": "recovery catalog",
     "Diagnostics": "diagnostics logs system database healthz status banner stats",
@@ -219,7 +219,11 @@ SHORTCUTS = {
 }
 CUSTOM = {"POST /jobs", "POST /restore", "POST /restore/start", "POST /sources", "POST /schedules",
           "POST /recovery/rebuild", "POST /recovery/import", "POST /uploads/session",
-          "POST /uploads/chunk/{session_id}", "POST /uploads/finalize/{session_id}"}
+          "POST /uploads/chunk/{session_id}", "POST /uploads/finalize/{session_id}",
+          "GET /media/assets/{asset_id}/thumbnail", "GET /media/assets/{asset_id}/proxy",
+          "GET /jobs/{job_id}/report.pdf", "GET /jobs/{job_id}/report.csv",
+          "GET /tapes/{barcode}/manifest.pdf", "GET /tapes/{barcode}/manifest.csv",
+          "GET /verification/reports/{report_id}/report.pdf", "POST /tapes/barcodes/pdf"}
 EXCLUDE = {"auth/login", "auth/logout", "auth/me", "auth/setup", "auth/setup-status",
            "auth/sso/login", "auth/sso/callback", "auth/2fa/verify", "frontend/log", "csrf-token"}
 PRIORITY = {

@@ -46,9 +46,11 @@ class TestLibraryManagerIntegration:
         manager = LibraryManager(mock_db)
         
         c1 = MagicMock(spec=TapeLibraryController)
+        c1.scan_library.return_value = [{'barcode': 'TAPE_A', 'slot': 1}]
         c1.inventory.return_value = [{'barcode': 'TAPE_A', 'slot': 1}]
         
         c2 = MagicMock(spec=TapeLibraryController)
+        c2.scan_library.return_value = [{'barcode': 'TAPE_B', 'slot': 1}]
         c2.inventory.return_value = [{'barcode': 'TAPE_B', 'slot': 1}]
         
         manager.controllers = {'lib_1': c1, 'lib_2': c2}

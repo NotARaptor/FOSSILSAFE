@@ -299,7 +299,7 @@ export default function SelfTestPage() {
                                                     </div>
 
                                                     <div className="flex items-center gap-2">
-                                                        <div className="hidden group-hover:flex items-center gap-1">
+                                                        <div className="flex items-center gap-1 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity">
                                                             <button
                                                                 onClick={() => downloadReport(report.id, 'json')}
                                                                 className="size-7 flex items-center justify-center rounded bg-black border border-[#27272a] hover:border-primary text-muted-foreground hover:text-primary transition-all"

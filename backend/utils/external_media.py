@@ -198,8 +198,10 @@ def mount_drive(device: str, mount_point: Optional[str] = None) -> Tuple[bool, s
         except OSError as e:
             return False, f"Failed to create mount point: {e}"
 
-        # Enforce nosuid,nodev to match sudoers-fossilsafe
-        success, output = _run_command(['sudo', 'mount', '-o', 'nosuid,nodev', device, mount_point])
+        # Enforce nosuid,nodev,noexec via root-owned helper when installed
+        from backend.utils.privileged import priv_cmd
+        cmd = priv_cmd('mount-external', [device, mount_point], ['sudo', 'mount', '-o', 'nosuid,nodev,noexec', device, mount_point])
+        success, output = _run_command(cmd)
         if success:
             return True, mount_point
         else:
@@ -242,7 +244,8 @@ def unmount_drive(device: str) -> Tuple[bool, str]:
         cand = Path(mount_point).resolve()
         if root_resolved not in cand.parents:
             return False, f"Refusing to unmount path outside {_EXT_MOUNT_ROOT}"
-        success, output = _run_command(['sudo', 'umount', str(cand)])
+        from backend.utils.privileged import priv_cmd
+        success, output = _run_command(priv_cmd('umount', [str(cand)], ['sudo', 'umount', str(cand)]))
         if success:
             return True, "Drive unmounted successfully"
         else:

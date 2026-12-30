@@ -85,9 +85,15 @@ def _scsi_tape_info(st_path: str) -> Tuple[Optional[str], Optional[str], Optiona
 
 def _scsi_tape_sg_path(st_path: str) -> Optional[str]:
     st_name = os.path.basename(st_path)
-    sg_link = f"/sys/class/scsi_tape/{st_name}/device/scsi_generic"
+    sg_dir = f"/sys/class/scsi_tape/{st_name}/device/scsi_generic"
     try:
-        target = os.path.basename(os.path.realpath(sg_link))
+        if os.path.isdir(sg_dir):
+            for entry in sorted(os.listdir(sg_dir)):
+                if entry.startswith("sg"):
+                    sg_path = f"/dev/{entry}"
+                    if os.path.exists(sg_path):
+                        return sg_path
+        target = os.path.basename(os.path.realpath(sg_dir))
     except OSError:
         return None
     if target.startswith("sg"):
@@ -210,14 +216,14 @@ def _resolve_drive_path(
     configured_drive: Optional[str],
     drives: List[DeviceInfo],
 ) -> Tuple[Optional[str], Optional[str]]:
-    if _is_valid_char_device(FOSSILSAFE_DRIVE_NST_SYMLINK):
-        return FOSSILSAFE_DRIVE_NST_SYMLINK, "symlink"
     if configured_drive and _is_valid_char_device(configured_drive):
         if configured_drive.startswith("/dev/st"):
             nst_path = configured_drive.replace("/dev/st", "/dev/nst", 1)
             if os.path.exists(nst_path):
                 return nst_path, "configured_nst_fallback"
         return configured_drive, "configured"
+    if _is_valid_char_device(FOSSILSAFE_DRIVE_NST_SYMLINK):
+        return FOSSILSAFE_DRIVE_NST_SYMLINK, "symlink"
     if drives:
         return drives[0].path, "discovered"
     return None, None
@@ -227,6 +233,13 @@ def _resolve_changer_path(
     configured_changer: Optional[str],
     changers: List[DeviceInfo],
 ) -> Tuple[Optional[str], Optional[str]]:
+    if configured_changer and _is_valid_char_device(configured_changer):
+        scsi_type = _scsi_generic_type(configured_changer)
+        if scsi_type == "8":
+            return configured_changer, "configured"
+        if changers:
+            return changers[0].path, "discovered_fallback"
+        return configured_changer, "configured_unverified"
     if _is_valid_char_device(FOSSILSAFE_CHANGER_SYMLINK):
         scsi_type = _scsi_generic_type(FOSSILSAFE_CHANGER_SYMLINK)
         if scsi_type == "8":
@@ -236,13 +249,6 @@ def _resolve_changer_path(
             FOSSILSAFE_CHANGER_SYMLINK,
             scsi_type,
         )
-    if configured_changer and _is_valid_char_device(configured_changer):
-        scsi_type = _scsi_generic_type(configured_changer)
-        if scsi_type == "8":
-            return configured_changer, "configured"
-        if changers:
-            return changers[0].path, "discovered_fallback"
-        return configured_changer, "configured_unverified"
     if changers:
         return changers[0].path, "discovered"
     return None, None

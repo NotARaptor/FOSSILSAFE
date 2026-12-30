@@ -8,7 +8,7 @@ set -e
 INSTALL_DIR="${FOSSILSAFE_INSTALL_DIR:-/opt/fossilsafe}"
 SERVICE_USER="${FOSSILSAFE_SERVICE_USER:-fossilsafe}"
 SERVICE_GROUP="${FOSSILSAFE_SERVICE_GROUP:-fossilsafe}"
-TAPE_GROUP="${FOSSILSAFE_TAPE_GROUP:-tape}"
+TAPE_GROUP="${FOSSILSAFE_TAPE_GROUP:-fossilsafe-tape}"
 CONFIG_PATH="${FOSSILSAFE_CONFIG_PATH:-/etc/fossilsafe}"
 DATA_DIR="${FOSSILSAFE_DATA_DIR:-/var/lib/fossilsafe}"
 BIND_ADDRESS="${FOSSILSAFE_BACKEND_BIND:-127.0.0.1}"
@@ -28,7 +28,7 @@ usage() {
     echo "  --install-dir DIR     Installation directory (default: /opt/fossilsafe)"
     echo "  --user USER           Service user (default: fossilsafe)"
     echo "  --group GROUP         Service group (default: fossilsafe)"
-    echo "  --tape-group GROUP    Tape device group (default: tape)"
+    echo "  --tape-group GROUP    Tape device group (default: fossilsafe-tape)"
     echo "  --config-path DIR     Config directory (default: /etc/fossilsafe)"
     echo "  --data-dir DIR        Data directory (default: /var/lib/fossilsafe)"
     echo "  --help                Show this help"
@@ -105,15 +105,28 @@ sed \
 
 chmod 644 "$OUTPUT"
 
-# Install sudoers if present
+# Install privileged wrapper and sudoers if present
+PRIV_SRC="${SCRIPT_DIR}/fossilsafe-priv"
+if [[ -f "$PRIV_SRC" ]]; then
+    echo "Installing privileged helper..."
+    mkdir -p /usr/local/libexec
+    install -o root -g root -m 0755 "$PRIV_SRC" /usr/local/libexec/fossilsafe-priv
+fi
 SUDOERS_SRC="${SCRIPT_DIR}/sudoers-fossilsafe"
 if [[ -f "$SUDOERS_SRC" ]]; then
     echo "Installing sudoers rules..."
-    sed -e "s|^fossilsafe |$SERVICE_USER |" "$SUDOERS_SRC" > /etc/sudoers.d/fossilsafe
-    chmod 440 /etc/sudoers.d/fossilsafe
+    TMP_SUDOERS="$(mktemp /etc/sudoers.d/.fossilsafe.XXXXXX)"
+    trap 'rm -f "$TMP_SUDOERS"' EXIT
+    sed -e "s|^fossilsafe |$SERVICE_USER |" "$SUDOERS_SRC" > "$TMP_SUDOERS"
+    chmod 440 "$TMP_SUDOERS"
     if command -v visudo >/dev/null 2>&1; then
-        visudo -cf /etc/sudoers.d/fossilsafe
+        if ! visudo -cf "$TMP_SUDOERS"; then
+            rm -f "$TMP_SUDOERS"
+            exit 1
+        fi
     fi
+    mv -f "$TMP_SUDOERS" /etc/sudoers.d/fossilsafe
+    trap - EXIT
 fi
 
 # Reload systemd

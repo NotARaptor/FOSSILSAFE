@@ -13,6 +13,12 @@ def get_default_config_path() -> str:
 def get_default_data_dir() -> str:
     return os.environ.get('FOSSILSAFE_DATA_DIR', '/var/lib/fossilsafe')
 
+def get_runtime_config_path() -> str:
+    return os.environ.get(
+        'FOSSILSAFE_RUNTIME_CONFIG_PATH',
+        os.path.join(get_default_data_dir(), 'config.json')
+    )
+
 def get_default_credential_key_path() -> str:
     return os.environ.get(
         'FOSSILSAFE_CREDENTIAL_KEY_PATH',
@@ -134,6 +140,18 @@ def load_config(path: str = None) -> Dict:
         except Exception as e:
             print(f"Warning: Failed to scan config overlay directory {overlay_dir}: {e}")
 
+    # 3. Overlay runtime-mutable config under data dir when loading default config
+    if path is None:
+        runtime_path = get_runtime_config_path()
+        if runtime_path != config_path and os.path.exists(runtime_path):
+            try:
+                with open(runtime_path, 'r') as handle:
+                    runtime_data = json.load(handle)
+                    if isinstance(runtime_data, dict):
+                        _recursive_merge(config, runtime_data)
+            except (json.JSONDecodeError, OSError):
+                pass
+
     return config
 
 
@@ -184,8 +202,21 @@ def _write_json_atomic(target_path: str, payload: Dict) -> None:
                 pass
 
 
+def _resolve_writable_config_path(path: str = None) -> str:
+    if path is not None:
+        return path
+    default_path = get_default_config_path()
+    explicit_env = os.environ.get('FOSSILSAFE_CONFIG_PATH')
+    default_dir = os.path.dirname(os.path.abspath(default_path)) or '.'
+    if explicit_env and os.path.isdir(default_dir) and os.access(default_dir, os.W_OK):
+        return default_path
+    if os.path.isdir(default_dir) and os.access(default_dir, os.W_OK):
+        return default_path
+    return get_runtime_config_path()
+
+
 def save_config(config: Dict, path: str = None) -> None:
-    config_path = path or get_default_config_path()
+    config_path = _resolve_writable_config_path(path)
     with _config_lock:
         _write_json_atomic(config_path, config)
 
@@ -198,6 +229,21 @@ def save_state(state: Dict, path: str = None) -> None:
 
 def update_config(updates: Dict, path: str = None) -> Dict:
     with _config_lock:
+        target_path = _resolve_writable_config_path(path)
+        if path is None and target_path != get_default_config_path():
+            overlay = {}
+            if os.path.exists(target_path):
+                try:
+                    with open(target_path, 'r') as handle:
+                        data = json.load(handle)
+                        if isinstance(data, dict):
+                            overlay = data
+                except (json.JSONDecodeError, OSError):
+                    overlay = {}
+            _recursive_merge(overlay, updates)
+            _write_json_atomic(target_path, overlay)
+            return load_config()
+
         config = load_config(path)
         _recursive_merge(config, updates)
         save_config(config, path)
@@ -240,20 +286,11 @@ def get_last_seen_timestamp() -> int:
         return 0
 
 def update_last_seen_timestamp(ts: int) -> None:
-    """Update the last recorded system timestamp."""
-    state_path = get_state_path()
+    """Update the last recorded system timestamp atomically."""
     try:
-        data = {}
-        if os.path.exists(state_path):
-            with open(state_path, 'r') as f:
-                data = json.load(f)
-        
-        data['last_seen_timestamp'] = ts
-        
-        with open(state_path, 'w') as f:
-            json.dump(data, f)
-    except:
-        pass # Best effort
+        update_state({'last_seen_timestamp': ts})
+    except Exception:
+        pass  # Best effort
 
 
 

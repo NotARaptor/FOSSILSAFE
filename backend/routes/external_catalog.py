@@ -134,7 +134,7 @@ def import_external_catalog_file():
         if not isinstance(backup_sets, list) and not isinstance(files, list):
             return error_response("Invalid catalog schema: expected 'backup_sets' or 'files' array", code="invalid_request", status_code=400)
 
-        if 'security' in catalog_data and not payload.get('allow_untrusted', False):
+        if not payload.get('allow_untrusted', False):
             is_valid, verify_msg = verify_catalog(catalog_data)
             if not is_valid:
                 return error_response(f"Catalog verification failed: {verify_msg}", code="untrusted_catalog", status_code=400)

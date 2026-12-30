@@ -1,4 +1,4 @@
-import { useState, useRef, ReactNode } from 'react';
+import { useState, useRef, useCallback, useMemo, useEffect, ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 import { AppIcon } from '@/components/ui/AppIcon';
 import { ToastContext, Toast, ToastType } from './toastStore';
@@ -6,20 +6,38 @@ import { ToastContext, Toast, ToastType } from './toastStore';
 export const ToastProvider = ({ children }: { children: ReactNode }) => {
     const [toasts, setToasts] = useState<Toast[]>([]);
     const nextIdRef = useRef(0);
+    const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
 
-    const removeToast = (id: string) => {
+    useEffect(() => {
+        const timers = timersRef.current;
+        return () => {
+            timers.forEach((timer) => clearTimeout(timer));
+            timers.clear();
+        };
+    }, []);
+
+    const removeToast = useCallback((id: string) => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
-    };
+    }, []);
 
-    const showToast = (message: string, type: ToastType = 'info') => {
+    const showToast = useCallback((message: string, type: ToastType = 'info') => {
         nextIdRef.current += 1;
         const id = `toast-${nextIdRef.current}`;
         setToasts((prev) => [...prev, { id, message, type }]);
-        setTimeout(() => removeToast(id), 5000);
-    };
+        const timer = setTimeout(() => {
+            timersRef.current.delete(timer);
+            removeToast(id);
+        }, 5000);
+        timersRef.current.add(timer);
+    }, [removeToast]);
+
+    const contextValue = useMemo(
+        () => ({ toasts, showToast, removeToast }),
+        [toasts, showToast, removeToast]
+    );
 
     return (
-        <ToastContext.Provider value={{ toasts, showToast, removeToast }}>
+        <ToastContext.Provider value={contextValue}>
             {children}
             <div className="fixed bottom-4 right-4 z-[200] flex flex-col gap-2 pointer-events-none" aria-live="polite" aria-atomic="true">
                 {toasts.map((toast) => (

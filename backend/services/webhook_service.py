@@ -105,9 +105,14 @@ class WebhookService:
             'X-FossilSafe-Event': 'true'
         }
 
-        # Add HMAC signature if secret is provided
+        # Add HMAC signature if secret is provided (decrypt transparently, allowing legacy plaintext)
         if secret:
-            signature = hmac.new(secret.encode(), payload_bytes, hashlib.sha256).hexdigest()
+            from backend.utils.encryption import decrypt_secret
+            try:
+                plain_secret = decrypt_secret(secret) or secret
+            except Exception:
+                plain_secret = secret
+            signature = hmac.new(plain_secret.encode(), payload_bytes, hashlib.sha256).hexdigest()
             headers['X-FossilSafe-Signature'] = f"sha256={signature}"
 
         try:

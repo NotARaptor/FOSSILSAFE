@@ -16,10 +16,11 @@ FossilSafe is designed for **trusted LAN or VPN deployments**. Do not expose the
 
 ## Authentication, Sessions, CSRF & RBAC
 
-- **API Key & Sessions**: All `/api/*` routes and Socket.IO connections enforce a valid `X-API-Key`, `Authorization: Bearer <token>`, or `HttpOnly` `session_token` cookie (`24h` TTL) in production (`FOSSILSAFE_REQUIRE_API_KEY=false` is honored only in Flask `TESTING` mode).
+- **API Key & Sessions**: All `/api/*` routes and Socket.IO connections enforce a valid `X-API-Key`, `Authorization: Bearer <token>`, or `HttpOnly` `session_token` cookie (`24h` TTL) in production (`FOSSILSAFE_REQUIRE_API_KEY=false` is honored only in Flask `TESTING` mode). Scoped `fsk_...` API keys are stored as SHA-256 hashes with role scoping, optional expiry, and revocation; managing API keys requires an interactive admin user session.
+- **Persistent Lockouts**: Login, 2FA, password-change, and API-key rate limiters enforce lockouts backed by SQLite (`rate_limit_lockouts`) so lockouts survive service restarts.
 - **Password Hashing**: Argon2id (`time_cost=3`, `memory_cost=65536`, `parallelism=4`).
 - **CSRF (`_ApiKeyAwareCSRF`)**: Cookie-authenticated mutating requests require `X-CSRFToken` from `GET /api/csrf-token`. Requests presenting a valid API key or `Bearer` token bypass CSRF.
-- **RBAC**: `admin` > `operator` > `viewer`, plus optional TOTP 2FA and OIDC/SSO (see [Administration](ADMINISTRATION.md) for current alpha caveats).
+- **RBAC**: `admin` > `operator` > `viewer`, plus optional TOTP 2FA with single-use Argon2-hashed backup recovery codes, self-service password change, admin password reset (both revoking all sessions and Socket.IO connections), and OIDC/SSO (see [Administration](ADMINISTRATION.md) for current alpha caveats).
 - **Rate Limiting**: 5 failed login or API key attempts in `300s` triggers a `900s` HTTP `429` lockout (in-memory; bypassed when `TEST_MODE=1`).
 
 ---

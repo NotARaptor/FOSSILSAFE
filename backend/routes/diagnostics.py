@@ -176,3 +176,20 @@ def download_diagnostics_report(report_id):
         
     filename = f"diagnostics_report_{report_id}.{kind}"
     return send_file(path, as_attachment=True, download_name=filename)
+
+
+@diagnostics_bp.route('/api/diagnostics/hardware-probe', methods=['GET'])
+@require_role('viewer')
+def get_hardware_probe():
+    """Run a read-only hardware compatibility and device-binding probe."""
+    from flask import Response
+    from backend.tape.probe import render_hardware_probe_markdown, run_hardware_probe
+
+    try:
+        report = run_hardware_probe()
+        fmt = (request.args.get('format') or 'json').strip().lower()
+        if fmt == 'markdown':
+            return Response(render_hardware_probe_markdown(report), mimetype='text/markdown')
+        return success_response(data=report)
+    except Exception as e:
+        return error_response(str(e))

@@ -63,10 +63,12 @@ def test_ssh_rsync_rclone_reject_injection_and_keep_dotfiles(tmp_path, monkeypat
             stdout="12|deadbeef|./.env\n20|cafebabe|./dir/file.txt\n",
         )
         SSHSource.ensure_ssh_key = classmethod(lambda cls: (True, "ok"))
-        files = SSHSource.list_files_with_hashes("backup.internal", "alice", "/data/dir;rm -rf /")
+        with pytest.raises(ValueError):
+            SSHSource.list_files_with_hashes("backup.internal", "alice", "/data/dir;rm -rf /")
+        files = SSHSource.list_files_with_hashes("backup.internal", "alice", "/data/my dir")
         cmd_passed = mock_run.call_args[0][0]
         assert "--" in cmd_passed
-        assert "'/data/dir;rm -rf /'" in cmd_passed[-1]
+        assert "'/data/my dir'" in cmd_passed[-1]
         assert [f["path"] for f in files] == [".env", "dir/file.txt"]
 
 
@@ -384,6 +386,7 @@ def test_tape_controller_lifecycle_methods_and_call_sites():
     ctrl.unmount_ltfs = MagicMock(return_value=True)
     ctrl.unload_tape = MagicMock(return_value=True)
     ctrl.force_unload_tape = MagicMock(return_value=True)
+    ctrl._changer_lock = __import__("threading").RLock()
 
     assert ctrl.get_drive_device(1) == "/dev/nst1"
     ok, mnt = ctrl.load_and_mount_tape("TAPE01", drive=0)
@@ -843,7 +846,7 @@ def test_ltfs_daemon_exit_wait_and_verify_cleanup(tmp_path, monkeypatch):
     assert res["status"] == "completed", res
     assert res["files_verified"] == 1
     assert res["files_failed"] == 0
-    mock_ctrl.unmount_ltfs.assert_called_once_with(str(mnt))
+    mock_ctrl.unmount_ltfs.assert_called_once_with(str(mnt), 0)
     mock_ctrl.unload_tape.assert_called_once_with(drive=0)
     assert drive_reservations.get_reservation(0) is None
 
@@ -1328,7 +1331,7 @@ def test_verification_service_detects_checksum_mismatch_and_missing_file(tmp_pat
         report = svc._verify_single_tape(jid, "TV1")
         assert report["files_failed"] == 2
         assert len(report["failure_details"]) == 2
-        ctrl.unmount_ltfs.assert_called_once_with(str(mnt))
+        ctrl.unmount_ltfs.assert_called_once_with(str(mnt), 0)
         ctrl.unload_tape.assert_called_once()
         assert drive_reservations.get_reservation(0) is None
     finally:
@@ -1476,8 +1479,8 @@ def test_verify_tape_integrity_encrypted_compressed_payload(tmp_path, monkeypatc
     assert res["status"] == "completed", res
     assert res["files_verified"] == 1
     assert res["files_failed"] == 0
-    mock_ctrl.load_tape.assert_called_once_with("TENC99")
-    mock_ctrl.unmount_ltfs.assert_called_once_with(str(mnt))
+    mock_ctrl.load_tape.assert_called_once_with("TENC99", 0)
+    mock_ctrl.unmount_ltfs.assert_called_once_with(str(mnt), 0)
     mock_ctrl.unload_tape.assert_called_once_with(drive=0)
 
 

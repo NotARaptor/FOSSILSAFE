@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+# Root-owned privileged command wrapper for FossilSafe.
+# Strictly validates arguments, canonical paths, devices, and mount options
+# before executing host mount/umount/LTFS/SCSI commands.
+set -euo pipefail
+
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+export LC_ALL="C"
+IFS=$'\n\t'
+
+die() {
+  echo "fossilsafe-priv: $*" >&2
+  exit 1
+}
+
+require_args() {
+  local expected="$1"
+  local actual="$2"
+  [[ "${actual}" -eq "${expected}" ]] || die "expected ${expected} arguments, got ${actual}"
+}
+
+validate_no_ctrl_or_space() {
+  local val="$1"
+  local label="$2"
+  [[ -n "${val}" ]] || die "${label} is empty"
+  [[ "${val}" != *$'\n'* && "${val}" != *$'\r'* && "${val}" != *$'\t'* && "${val}" != *" "* ]] \
+    || die "${label} contains invalid whitespace or control characters"
+}
+
+resolve_tape_device() {
+  local raw="$1"
+  local allow_sg="${2:-1}"
+  local allow_nst="${3:-1}"
+  validate_no_ctrl_or_space "${raw}" "device"
+  [[ "${raw}" == /dev/* ]] || die "device must reside under /dev"
+  local real
+  real="$(readlink -f -- "${raw}")" || die "cannot resolve device ${raw}"
+  if [[ "${allow_sg}" -eq 1 && "${real}" =~ ^/dev/sg[0-9]+$ ]]; then
+    [[ -c "${real}" ]] || die "${real} is not a character device"
+    sg_name="$(basename -- "${real}")"
+    sg_type_file="/sys/class/scsi_generic/${sg_name}/device/type"
+    if [[ -r "${sg_type_file}" ]]; then
+      sg_type="$(tr -d '[:space:]' < "${sg_type_file}")"
+      [[ "${sg_type}" == "1" ]] || die "${real} is not a SCSI tape drive (type=${sg_type})"
+    fi
+    printf '%s\n' "${real}"
+    return 0
+  fi
+  if [[ "${allow_nst}" -eq 1 && "${real}" =~ ^/dev/n?st[0-9]+$ ]]; then
+    [[ -c "${real}" ]] || die "${real} is not a character device"
+    printf '%s\n' "${real}"
+    return 0
+  fi
+  die "device ${raw} (resolved: ${real}) is not an allowed tape device"
+}
+
+resolve_mount_target() {
+  local raw="$1"
+  local kind="$2"
+  validate_no_ctrl_or_space "${raw}" "mountpoint"
+  [[ "${raw}" == /* ]] || die "mountpoint must be absolute"
+  [[ "${raw}" != *"/../"* && "${raw}" != */.. && "${raw}" != *".."* ]] || die "mountpoint contains traversal"
+  [[ ! -L "${raw}" ]] || die "mountpoint must not be a symlink"
+  local real
+  real="$(realpath -m -- "${raw}")" || die "cannot resolve mountpoint ${raw}"
+  case "${kind}" in
+    nfs)
+      [[ "${real}" == /mnt/fossilsafe/nfs/* ]] || die "mountpoint must be under /mnt/fossilsafe/nfs/"
+      ;;
+    smb)
+      [[ "${real}" == /mnt/fossilsafe/smb/* ]] || die "mountpoint must be under /mnt/fossilsafe/smb/"
+      ;;
+    external)
+      [[ "${real}" == /mnt/fossilsafe/external/* ]] || die "mountpoint must be under /mnt/fossilsafe/external/"
+      ;;
+    ltfs)
+      if [[ ! "${real}" =~ ^/var/lib/fossilsafe/mnt/drive_[0-9]+$ && ! "${real}" =~ ^/mnt/ltfs(/[A-Za-z0-9._-]+)?$ ]]; then
+        die "LTFS mountpoint ${real} is not allowed"
+      fi
+      ;;
+    any)
+      if [[ "${real}" != /mnt/fossilsafe/nfs/* \
+         && "${real}" != /mnt/fossilsafe/smb/* \
+         && "${real}" != /mnt/fossilsafe/external/* \
+         && ! "${real}" =~ ^/var/lib/fossilsafe/mnt/drive_[0-9]+$ \
+         && ! "${real}" =~ ^/mnt/ltfs(/[A-Za-z0-9._-]+)?$ ]]; then
+        die "mountpoint ${real} is not managed by FossilSafe"
+      fi
+      ;;
+    *)
+      die "unknown mountpoint kind: ${kind}"
+      ;;
+  esac
+  printf '%s\n' "${real}"
+}
+
+sanitize_mount_options() {
+  local raw="$1"
+  local required="nosuid,nodev,noexec"
+  if [[ -z "${raw}" ]]; then
+    printf '%s\n' "${required}"
+    return 0
+  fi
+  local IFS=','
+  local -a out=()
+  local opt
+  for opt in ${raw}; do
+    case "${opt}" in
+      ""|suid|dev|exec|nosuid|nodev|noexec)
+        ;;
+      ro|rw|soft|hard|intr|nointr|nofail|noatime|nolock|tcp|udp|noauto|_netdev)
+        out+=("${opt}")
+        ;;
+      vers=[0-9.]*|timeo=[0-9]*|retrans=[0-9]*|rsize=[0-9]*|wsize=[0-9]*|uid=[0-9]*|gid=[0-9]*|file_mode=0[0-7][0-7][0-7]|dir_mode=0[0-7][0-7][0-7]|iocharset=[A-Za-z0-9_-]*|domain=[A-Za-z0-9._-]*|sec=[A-Za-z0-9+_-]*)
+        out+=("${opt}")
+        ;;
+      *)
+        die "mount option not allowed: ${opt}"
+        ;;
+    esac
+  done
+  out+=("nosuid" "nodev" "noexec")
+  local joined
+  joined="$(IFS=','; echo "${out[*]}")"
+  printf '%s\n' "${joined}"
+}
+
+assert_device_unmounted() {
+  local dev="$1"
+  [[ -r /proc/mounts ]] || die "cannot read /proc/mounts to verify unmounted state"
+  local dev_base
+  dev_base="$(basename -- "${dev}")"
+  local -a check_devs=("${dev}")
+  local sys_dev=""
+  if [[ "${dev_base}" =~ ^sg[0-9]+$ ]]; then
+    sys_dev="/sys/class/scsi_generic/${dev_base}/device"
+  elif [[ "${dev_base}" =~ ^n?st([0-9]+)$ ]]; then
+    sys_dev="/sys/class/scsi_tape/st${BASH_REMATCH[1]}/device"
+  fi
+  if [[ -n "${sys_dev}" && -d "${sys_dev}" ]]; then
+    local target_real
+    target_real="$(readlink -f -- "${sys_dev}")" || target_real=""
+    if [[ -n "${target_real}" ]]; then
+      for p in "${target_real}"/scsi_generic/sg*; do
+        [[ -e "$p" ]] && check_devs+=("/dev/$(basename -- "$p")")
+      done
+      for p in "${target_real}"/scsi_tape/st*; do
+        if [[ -e "$p" ]]; then
+          local sn
+          sn="$(basename -- "$p")"
+          check_devs+=("/dev/${sn}" "/dev/n${sn}")
+        fi
+      done
+    fi
+  fi
+  local d
+  for d in "${check_devs[@]}"; do
+    if grep -qE "(^|[:[:space:]])${d}([:[:space:],]|$)" /proc/mounts; then
+      die "refusing ltfsck: device ${d} (alias of ${dev}) appears mounted"
+    fi
+  done
+}
+
+[[ $# -ge 1 ]] || die "missing subcommand"
+cmd="$1"
+shift
+
+case "${cmd}" in
+  mount-nfs)
+    [[ $# -eq 2 || $# -eq 3 ]] || die "usage: mount-nfs <server:/export> <mountpoint> [options]"
+    src="$1"
+    validate_no_ctrl_or_space "${src}" "nfs source"
+    [[ "${src}" =~ ^[A-Za-z0-9._-]+:/.*$ && "${src}" != *".."* ]] || die "invalid NFS source"
+    mp="$(resolve_mount_target "$2" nfs)"
+    opts="$(sanitize_mount_options "${3:-ro,soft,timeo=100,retrans=2}")"
+    exec /usr/bin/mount -t nfs -o "${opts}" -- "${src}" "${mp}"
+    ;;
+
+  mount-cifs)
+    [[ $# -eq 3 || $# -eq 4 ]] || die "usage: mount-cifs <//host/share> <mountpoint> <credfile> [options]"
+    src="$1"
+    validate_no_ctrl_or_space "${src}" "cifs source"
+    [[ "${src}" =~ ^//[A-Za-z0-9._-]+/[^/].*$ && "${src}" != *".."* ]] || die "invalid CIFS source"
+    mp="$(resolve_mount_target "$2" smb)"
+    cred="$3"
+    validate_no_ctrl_or_space "${cred}" "credentials file"
+    [[ -f "${cred}" && ! -L "${cred}" ]] || die "credentials file must be a regular non-symlink file"
+    cred_real="$(realpath -- "${cred}")" || die "cannot resolve credentials file"
+    [[ "${cred_real}" == /var/lib/fossilsafe/* ]] \
+      || die "credentials file location not allowed (must be under /var/lib/fossilsafe/)"
+    cred_uid="$(stat -c '%u' -- "${cred_real}")" || die "cannot stat credentials file"
+    cred_mode="$(stat -c '%a' -- "${cred_real}")" || die "cannot stat credentials file mode"
+    if [[ "${cred_uid}" != "0" && ( -z "${SUDO_UID:-}" || "${cred_uid}" != "${SUDO_UID}" ) ]]; then
+      die "credentials file must be owned by root or invoking user"
+    fi
+    if (( (8#${cred_mode} & 0077) != 0 )); then
+      die "credentials file must not be group/world accessible (got mode ${cred_mode})"
+    fi
+    opts="$(sanitize_mount_options "${4:-ro}")"
+    exec /usr/bin/mount -t cifs -o "credentials=${cred_real},${opts}" -- "${src}" "${mp}"
+    ;;
+
+  mount-external)
+    require_args 2 $#
+    dev="$1"
+    validate_no_ctrl_or_space "${dev}" "external device"
+    [[ ! -L "${dev}" ]] || die "external device must not be a symlink"
+    [[ "${dev}" =~ ^/dev/(sd[a-z][0-9]+|nvme[0-9]+n[0-9]+p[0-9]+)$ ]] \
+      || die "external device ${dev} is not an allowed partition"
+    [[ -b "${dev}" ]] || die "${dev} is not a block device"
+    mp="$(resolve_mount_target "$2" external)"
+    exec /usr/bin/mount -o nosuid,nodev,noexec -- "${dev}" "${mp}"
+    ;;
+
+  umount)
+    require_args 1 $#
+    mp="$(resolve_mount_target "$1" any)"
+    exec /usr/bin/umount -- "${mp}"
+    ;;
+
+  umount-force)
+    require_args 1 $#
+    mp="$(resolve_mount_target "$1" any)"
+    exec /usr/bin/umount -f -- "${mp}"
+    ;;
+
+  fuser)
+    require_args 1 $#
+    dev="$(resolve_tape_device "$1" 1 1)"
+    exec /usr/bin/fuser -a "${dev}"
+    ;;
+
+  mt)
+    require_args 2 $#
+    dev="$(resolve_tape_device "$1" 0 1)"
+    op="$2"
+    case "${op}" in
+      status|load|offline)
+        mt_bin="/usr/bin/mt"
+        [[ -x "${mt_bin}" ]] || mt_bin="/bin/mt"
+        exec "${mt_bin}" -f "${dev}" "${op}"
+        ;;
+      *)
+        die "mt operation not allowed: ${op}"
+        ;;
+    esac
+    ;;
+
+  sg)
+    require_args 2 $#
+    op="$1"
+    dev="$(resolve_tape_device "$2" 1 0)"
+    case "${op}" in
+      logs)
+        exec /usr/bin/sg_logs --page=0x38 "${dev}"
+        ;;
+      requests)
+        exec /usr/bin/sg_requests --progress "${dev}"
+        ;;
+      prevent-allow)
+        exec /usr/bin/sg_prevent --allow "${dev}"
+        ;;
+      read-attr)
+        exec /usr/bin/sg_read_attr "${dev}"
+        ;;
+      *)
+        die "sg operation not allowed: ${op}"
+        ;;
+    esac
+    ;;
+
+  tapeinfo)
+    require_args 1 $#
+    dev="$(resolve_tape_device "$1" 1 1)"
+    ti_bin="/usr/sbin/tapeinfo"
+    [[ -x "${ti_bin}" ]] || ti_bin="/usr/bin/tapeinfo"
+    exec "${ti_bin}" -f "${dev}"
+    ;;
+
+  ltfs-mount)
+    [[ $# -eq 2 || $# -eq 3 ]] || die "usage: ltfs-mount <mountpoint> <device> [umask]"
+    mp="$(resolve_mount_target "$1" ltfs)"
+    dev="$(resolve_tape_device "$2" 1 1)"
+    umask_val="${3:-027}"
+    [[ "${umask_val}" =~ ^[0-7][0-7][1-7]$ ]] || die "invalid or world-writable umask: ${umask_val}"
+    ltfs_bin="/usr/local/bin/ltfs"
+    [[ -x "${ltfs_bin}" ]] || ltfs_bin="/usr/bin/ltfs"
+    exec "${ltfs_bin}" "${mp}" -o "devname=${dev}" -o "umask=${umask_val}" -o "nosuid,nodev,noexec"
+    ;;
+
+  mkltfs)
+    [[ $# -ge 1 ]] || die "usage: mkltfs <device> [--force] [--volume-name <name>] [--tape-serial <serial>]"
+    dev="$(resolve_tape_device "$1" 1 1)"
+    shift
+    mkltfs_bin="/usr/local/bin/mkltfs"
+    [[ -x "${mkltfs_bin}" ]] || mkltfs_bin="/usr/bin/mkltfs"
+    args=("-d" "${dev}")
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --force)
+          args+=("--force")
+          shift
+          ;;
+        --volume-name)
+          [[ $# -ge 2 ]] || die "missing value for --volume-name"
+          [[ "$2" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "invalid --volume-name"
+          args+=("--volume-name" "$2")
+          shift 2
+          ;;
+        --tape-serial)
+          [[ $# -ge 2 ]] || die "missing value for --tape-serial"
+          [[ "$2" =~ ^[A-Za-z0-9]{1,8}$ ]] || die "invalid --tape-serial"
+          args+=("--tape-serial" "$2")
+          shift 2
+          ;;
+        *)
+          die "mkltfs flag not allowed: $1"
+          ;;
+      esac
+    done
+    exec "${mkltfs_bin}" "${args[@]}"
+    ;;
+
+  ltfsck)
+    require_args 1 $#
+    dev="$(resolve_tape_device "$1" 1 1)"
+    assert_device_unmounted "${dev}"
+    ltfsck_bin="/usr/local/bin/ltfsck"
+    [[ -x "${ltfsck_bin}" ]] || ltfsck_bin="/usr/bin/ltfsck"
+    exec "${ltfsck_bin}" "${dev}"
+    ;;
+
+  ltfsck-list)
+    require_args 1 $#
+    dev="$(resolve_tape_device "$1" 1 1)"
+    assert_device_unmounted "${dev}"
+    ltfsck_bin="/usr/local/bin/ltfsck"
+    [[ -x "${ltfsck_bin}" ]] || ltfsck_bin="/usr/bin/ltfsck"
+    exec "${ltfsck_bin}" --list-rollback-points "${dev}"
+    ;;
+
+  ltfsck-rollback)
+    require_args 2 $#
+    dev="$(resolve_tape_device "$1" 1 1)"
+    gen="$2"
+    [[ "${gen}" =~ ^[0-9]+$ ]] || die "invalid generation number: ${gen}"
+    assert_device_unmounted "${dev}"
+    ltfsck_bin="/usr/local/bin/ltfsck"
+    [[ -x "${ltfsck_bin}" ]] || ltfsck_bin="/usr/bin/ltfsck"
+    exec "${ltfsck_bin}" -g "${gen}" -r -k "${dev}"
+    ;;
+
+  stenc-status)
+    require_args 1 $#
+    dev="$(resolve_tape_device "$1" 1 1)"
+    stenc_bin="/usr/sbin/stenc"
+    [[ -x "${stenc_bin}" ]] || stenc_bin="/usr/bin/stenc"
+    exec "${stenc_bin}" -f "${dev}"
+    ;;
+
+  stenc-enable)
+    require_args 1 $#
+    dev="$(resolve_tape_device "$1" 1 1)"
+    stenc_bin="/usr/sbin/stenc"
+    [[ -x "${stenc_bin}" ]] || stenc_bin="/usr/bin/stenc"
+    umask 077
+    key_data="$(head -c 66 | tr -d '\r\n')"
+    [[ "${key_data}" =~ ^[0-9a-fA-F]{64}$ ]] || die "invalid hardware encryption key format (expected 64 hex chars)"
+    key_tmp="$(mktemp /run/fossilsafe-stenc.XXXXXX)"
+    trap 'rm -f -- "${key_tmp}"' EXIT INT TERM
+    printf '%s' "${key_data}" > "${key_tmp}"
+    unset key_data
+    set +e
+    "${stenc_bin}" -f "${dev}" -e on -a 1 --ckod -k "${key_tmp}"
+    rc=$?
+    set -e
+    rm -f -- "${key_tmp}"
+    exit "${rc}"
+    ;;
+
+  stenc-disable)
+    require_args 1 $#
+    dev="$(resolve_tape_device "$1" 1 1)"
+    stenc_bin="/usr/sbin/stenc"
+    [[ -x "${stenc_bin}" ]] || stenc_bin="/usr/bin/stenc"
+    exec "${stenc_bin}" -f "${dev}" -e off
+    ;;
+
+  *)
+    die "unknown subcommand: ${cmd}"
+    ;;
+esac

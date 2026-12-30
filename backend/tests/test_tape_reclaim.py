@@ -83,10 +83,10 @@ def test_execute_reclaim_logic(mock_rmtree, mock_makedirs, mock_walk, mock_copy,
         service._execute_reclaim_logic(job_id, source_barcodes, dest_barcode)
     
     # Verify mounting/unmounting
-    mock_tape_controller.load_tape.assert_any_call('A001')
-    mock_tape_controller.load_tape.assert_any_call('B001')
-    mock_tape_controller.mount_ltfs.assert_any_call('A001')
-    mock_tape_controller.mount_ltfs.assert_any_call('B001')
+    mock_tape_controller.load_tape.assert_any_call('A001', 0)
+    mock_tape_controller.load_tape.assert_any_call('B001', 0)
+    mock_tape_controller.mount_ltfs.assert_any_call('A001', 0)
+    mock_tape_controller.mount_ltfs.assert_any_call('B001', 0)
     mock_tape_controller.unmount_ltfs.assert_called()
     mock_tape_controller.unload_tape.assert_called()
     

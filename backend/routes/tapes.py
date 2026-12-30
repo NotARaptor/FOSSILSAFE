@@ -7,7 +7,7 @@ import time
 import hashlib
 import threading
 from datetime import datetime
-from flask import Blueprint, current_app, request, jsonify, send_file, g
+from flask import Blueprint, current_app, request, jsonify, send_file, g, Response
 from backend.utils.responses import success_response, error_response
 from backend.utils.validation import validate_tape_identifier
 from backend.utils.datetime import now_utc_iso
@@ -871,7 +871,11 @@ def wipe_tape(barcode=None):
                                 job_service.db.update_job_info(job_id, {"total_size": 100, "bytes_written": 0})
                                 while is_wiping[0]:
                                     try:
-                                        out = subprocess.check_output(['sudo', '-n', '/usr/bin/sg_requests', '--progress', target_sg], stderr=subprocess.STDOUT, text=True)
+                                        from backend.utils.privileged import priv_cmd
+                                        out = subprocess.check_output(
+                                            priv_cmd('sg', ['requests', target_sg], ['/usr/bin/sg_requests', '--progress', target_sg]),
+                                            stderr=subprocess.STDOUT, text=True,
+                                        )
                                         match = re.search(r'Progress indication:\s*([\d\.]+)%', out)
                                         if match:
                                             pct = float(match.group(1))
@@ -1098,12 +1102,13 @@ def export_tape_manifest(barcode):
         
         manifest_str = json.dumps(manifest, indent=2, sort_keys=True)
         manifest['hash'] = hashlib.sha256(manifest_str.encode()).hexdigest()
-        
-        manifest_path = os.path.join(tempfile.gettempdir(), f'manifest_{barcode}_{datetime.now().strftime("%Y%m%d")}.json')
-        with open(manifest_path, 'w') as f:
-            json.dump(manifest, f, indent=2)
-        
-        return send_file(manifest_path, as_attachment=True, download_name=f'manifest_{barcode}.json')
+        import re as _re
+        safe_bc = _re.sub(r'[^A-Za-z0-9._-]', '_', barcode)
+        resp = Response(json.dumps(manifest, indent=2).encode('utf-8'), mimetype='application/json')
+        resp.headers['Content-Disposition'] = f'attachment; filename="manifest_{safe_bc}.json"'
+        resp.headers['X-Content-Type-Options'] = 'nosniff'
+        resp.headers['Cache-Control'] = 'private, no-store'
+        return resp
     except Exception as e:
         return error_response(str(e))
 
@@ -1410,3 +1415,455 @@ def save_calibration_mapping():
         return success_response(message="Calibration saved successfully. Please restart the service to apply changes.")
     except Exception as e:
         return error_response(str(e))
+
+
+@tapes_bp.route('/api/tapes/<barcode>/vault', methods=['PUT'])
+@require_role('operator')
+def update_tape_vault(barcode):
+    """Update offsite vault location and container metadata for a cartridge."""
+    db = cast(Any, getattr(current_app, 'db', None))
+    if not db:
+        return error_response("Database unavailable", status_code=503)
+    valid, err = validate_tape_identifier(barcode)
+    if not valid:
+        return error_response(err, status_code=400)
+    data = request.get_json(silent=True) or {}
+    location = str(data.get('location') or '').strip().lower()
+    if location not in ('library', 'offsite', 'transit', 'retired'):
+        return error_response("location must be one of: library, offsite, transit, retired", status_code=400)
+    vault_container = data.get('vault_container')
+    if vault_container is not None:
+        vault_container = str(vault_container).strip()[:128] or None
+    if not db.update_tape_vault(barcode, location, vault_container):
+        return error_response("Tape not found", status_code=404)
+    actor = getattr(getattr(g, 'session', None), 'username', None) or 'operator'
+    try:
+        db.add_audit_log(
+            action='tape.vault_updated',
+            username=actor,
+            message=f"Updated vault location for {barcode} to {location}",
+            category='tape',
+            detail={'barcode': barcode, 'location': location, 'vault_container': vault_container},
+        )
+    except Exception:
+        pass
+    return success_response(data={'barcode': barcode, 'location': location, 'vault_container': vault_container})
+
+
+@tapes_bp.route('/api/tapes/mailslot/batch-export', methods=['POST'])
+@require_role('operator')
+def batch_export_mailslot():
+    """Export one or more data cartridges to mailslot/I/E slots."""
+    db = cast(Any, getattr(current_app, 'db', None))
+    tape_controller = cast(Any, _get_controller())
+    if not db or not tape_controller:
+        return error_response("Services unavailable", status_code=503)
+    data = request.get_json(silent=True) or {}
+    barcodes = data.get('barcodes') or []
+    if not isinstance(barcodes, list) or not barcodes:
+        return error_response("barcodes must be a non-empty list", status_code=400)
+    ok, reason = validate_data_tape_eligibility(barcodes, db, 'export')
+    if not ok:
+        return error_response(reason, status_code=400)
+    try:
+        inventory = tape_controller.scan_library("fast") or []
+    except Exception as exc:
+        return error_response(f"Failed to scan library inventory: {exc}", status_code=503)
+    empty_mailslots = [
+        t for t in inventory if t.get('location_type') == 'mailslot' and t.get('status') == 'empty'
+    ]
+    results = []
+    for bc in barcodes:
+        src_tape = next((t for t in inventory if t.get('barcode') == bc), None)
+        if not src_tape:
+            results.append({'barcode': bc, 'success': False, 'error': 'Tape not found in library'})
+            continue
+        if src_tape.get('location_type') == 'mailslot':
+            results.append({'barcode': bc, 'success': True, 'message': 'Already in mailslot'})
+            continue
+        if not empty_mailslots:
+            results.append({'barcode': bc, 'success': False, 'error': 'No empty mailslot available'})
+            continue
+        dest_ms = empty_mailslots.pop(0)
+        dest_slot = int(dest_ms['slot'])
+        try:
+            if src_tape.get('location_type') == 'drive':
+                tape_controller.unload_tape(drive=int(src_tape.get('drive_index', 0)), dest_slot=dest_slot)
+            else:
+                tape_controller.move_tape(
+                    source={'type': 'slot', 'value': src_tape.get('slot')},
+                    destination={'type': 'mailslot', 'value': dest_slot},
+                )
+            db.update_tape_vault(bc, 'transit', data.get('vault_container'))
+            results.append({'barcode': bc, 'success': True, 'mailslot': dest_slot})
+        except Exception as exc:
+            results.append({'barcode': bc, 'success': False, 'error': str(exc)})
+    actor = getattr(getattr(g, 'session', None), 'username', None) or 'operator'
+    try:
+        db.add_audit_log(
+            action='tape.mailslot_batch_export',
+            username=actor,
+            message=f"Batch mailslot export requested for {len(barcodes)} tape(s)",
+            category='tape',
+            detail={'barcodes': barcodes, 'results': results},
+        )
+    except Exception:
+        pass
+    return success_response(data={'results': results})
+
+
+@tapes_bp.route('/api/tapes/mailslot/batch-import', methods=['POST'])
+@require_role('operator')
+def batch_import_mailslot():
+    """Import one or more cartridges from mailslot/I/E slots back into the library."""
+    db = cast(Any, getattr(current_app, 'db', None))
+    tape_controller = cast(Any, _get_controller())
+    if not db or not tape_controller:
+        return error_response("Services unavailable", status_code=503)
+    data = request.get_json(silent=True) or {}
+    barcodes = data.get('barcodes') or []
+    if not isinstance(barcodes, list) or not barcodes:
+        return error_response("barcodes must be a non-empty list", status_code=400)
+    try:
+        inventory = tape_controller.scan_library("fast") or []
+    except Exception as exc:
+        return error_response(f"Failed to scan library inventory: {exc}", status_code=503)
+    empty_slots = [
+        t for t in inventory if t.get('location_type') == 'slot' and t.get('status') == 'empty'
+    ]
+    results = []
+    for bc in barcodes:
+        src_tape = next((t for t in inventory if t.get('barcode') == bc), None)
+        if not src_tape:
+            results.append({'barcode': bc, 'success': False, 'error': 'Tape not found in library'})
+            continue
+        if src_tape.get('location_type') != 'mailslot':
+            results.append({'barcode': bc, 'success': False, 'error': 'Tape is not in a mailslot'})
+            continue
+        if not empty_slots:
+            results.append({'barcode': bc, 'success': False, 'error': 'No empty storage slot available'})
+            continue
+        dest_slot = int(empty_slots.pop(0)['slot'])
+        try:
+            tape_controller.move_tape(
+                source={'type': 'mailslot', 'value': src_tape.get('slot')},
+                destination={'type': 'slot', 'value': dest_slot},
+            )
+            db.update_tape_vault(bc, 'library', None)
+            results.append({'barcode': bc, 'success': True, 'slot': dest_slot})
+        except Exception as exc:
+            results.append({'barcode': bc, 'success': False, 'error': str(exc)})
+    actor = getattr(getattr(g, 'session', None), 'username', None) or 'operator'
+    try:
+        db.add_audit_log(
+            action='tape.mailslot_batch_import',
+            username=actor,
+            message=f"Batch mailslot import requested for {len(barcodes)} tape(s)",
+            category='tape',
+            detail={'barcodes': barcodes, 'results': results},
+        )
+    except Exception:
+        pass
+    return success_response(data={'results': results})
+
+
+@tapes_bp.route('/api/tapes/<barcode>/telemetry', methods=['GET'])
+@require_role('viewer')
+def get_tape_telemetry(barcode):
+    """Return cartridge lifecycle counters and recent telemetry samples."""
+    db = cast(Any, getattr(current_app, 'db', None))
+    if not db:
+        return error_response("Database unavailable", status_code=503)
+    tape = db.get_tape(barcode)
+    if not tape:
+        return error_response("Tape not found", status_code=404)
+    limit = max(1, min(int(request.args.get('limit', 50) or 50), 500))
+    samples = db.get_tape_telemetry(barcode, limit=limit)
+    t = dict(tape)
+    return success_response(data={
+        'barcode': barcode,
+        'lifecycle': {
+            'location': t.get('location') or 'library',
+            'vault_container': t.get('vault_container'),
+            'media_pool': t.get('media_pool') or 'default',
+            'load_count': t.get('load_count') or 0,
+            'mount_count': t.get('mount_count') or 0,
+            'lifetime_bytes_written': t.get('lifetime_bytes_written') or 0,
+            'error_count': t.get('error_count') or 0,
+            'last_verified_at': t.get('last_verified_at'),
+        },
+        'samples': samples,
+    })
+
+
+@tapes_bp.route('/api/tapes/<barcode>/manifest.pdf', methods=['GET'])
+@require_role('viewer')
+def download_tape_manifest_pdf(barcode):
+    """Download an offline-rendered PDF manifest for a cartridge."""
+    db = cast(Any, getattr(current_app, 'db', None))
+    if not db:
+        return error_response("Database unavailable", status_code=503)
+    valid, err = validate_tape_identifier(barcode)
+    if not valid:
+        return error_response(err, status_code=400)
+    tape = db.get_tape(barcode)
+    if not tape:
+        return error_response("Tape not found", status_code=404)
+    files = db.get_files_on_tape(barcode) or []
+    from backend.utils.pdf_reports import generate_tape_manifest_pdf
+    import re as _re
+    safe_bc = _re.sub(r'[^A-Za-z0-9._-]', '_', barcode)
+    pdf_bytes = generate_tape_manifest_pdf(dict(tape), [dict(f) for f in files])
+    resp = Response(pdf_bytes, mimetype='application/pdf')
+    resp.headers['Content-Disposition'] = f'attachment; filename="fossilsafe-tape-{safe_bc}-manifest.pdf"'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['Cache-Control'] = 'private, no-store'
+    return resp
+
+
+@tapes_bp.route('/api/tapes/<barcode>/manifest.csv', methods=['GET'])
+@require_role('viewer')
+def download_tape_manifest_csv(barcode):
+    """Download a formula-safe CSV manifest for a cartridge."""
+    db = cast(Any, getattr(current_app, 'db', None))
+    if not db:
+        return error_response("Database unavailable", status_code=503)
+    valid, err = validate_tape_identifier(barcode)
+    if not valid:
+        return error_response(err, status_code=400)
+    files = db.get_files_on_tape(barcode) or []
+    from backend.utils.pdf_reports import format_report_csv
+    csv_text = format_report_csv(
+        ['tape_barcode', 'job_id', 'file_path', 'file_size', 'checksum_algorithm', 'checksum_sha256', 'checksum_xxhash64', 'bundle_path'],
+        [
+            [
+                barcode,
+                f.get('job_id') or '',
+                f.get('file_path') or '',
+                f.get('file_size') or 0,
+                f.get('checksum_algorithm') or 'sha256',
+                f.get('checksum_sha256') or f.get('checksum') or '',
+                f.get('checksum_xxhash64') or '',
+                f.get('bundle_path') or '',
+            ]
+            for f in files
+        ],
+    )
+    import re as _re
+    safe_bc = _re.sub(r'[^A-Za-z0-9._-]', '_', barcode)
+    resp = Response(csv_text.encode('utf-8'), mimetype='text/csv; charset=utf-8')
+    resp.headers['Content-Disposition'] = f'attachment; filename="fossilsafe-tape-{safe_bc}-manifest.csv"'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['Cache-Control'] = 'private, no-store'
+    return resp
+
+
+@tapes_bp.route('/api/tapes/barcodes/pdf', methods=['POST'])
+@require_role('operator')
+def generate_barcodes_pdf_route():
+    """Generate a printable Code 39 LTO barcode label sheet PDF."""
+    data = request.get_json(silent=True) or {}
+    layout = str(data.get('layout') or 'avery_5160').strip().lower()
+    color_coded = bool(data.get('color_coded', True))
+    from backend.utils.pdf_reports import expand_barcode_spec, generate_barcode_labels_pdf
+    try:
+        barcodes = expand_barcode_spec(
+            data.get('barcodes'),
+            prefix=data.get('prefix'),
+            start=int(data.get('start', 1)),
+            count=int(data.get('count', 0) or 0),
+            media_suffix=str(data.get('media_suffix') or 'L8'),
+        )
+        pdf_bytes = generate_barcode_labels_pdf(barcodes, layout=layout, color_coded=color_coded)
+    except (ValueError, TypeError) as exc:
+        return error_response(str(exc), code="invalid_barcode_spec", status_code=400)
+    resp = Response(pdf_bytes, mimetype='application/pdf')
+    resp.headers['Content-Disposition'] = f'attachment; filename="fossilsafe-barcodes-{layout}.pdf"'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['Cache-Control'] = 'private, no-store'
+    return resp
+
+
+def _resolve_drive_for_ltfsck(db, tape_controller, barcode):
+    active_jobs = db.get_active_jobs() if hasattr(db, 'get_active_jobs') else []
+    for j in active_jobs or []:
+        tapes = j.get('tapes') or []
+        if isinstance(tapes, str):
+            try:
+                tapes = json.loads(tapes)
+            except Exception:
+                tapes = [tapes]
+        if barcode in tapes or j.get('status') in ('running', 'pausing'):
+            return None, ("Refusing ltfsck while a job is active on the appliance", 409)
+    tape = db.get_tape(barcode) if hasattr(db, 'get_tape') else None
+    raw_drive = request.args.get('drive', (request.get_json(silent=True) or {}).get('drive', 0))
+    try:
+        drive = int(raw_drive)
+    except (TypeError, ValueError):
+        return None, ("drive must be a non-negative integer", 400)
+    if drive < 0:
+        return None, ("drive must be a non-negative integer", 400)
+    if tape and tape.get('location_type') == 'drive' and tape.get('drive_index') is not None:
+        drive = int(tape['drive_index'])
+    if hasattr(tape_controller, '_is_ltfs_mounted') and tape_controller._is_ltfs_mounted(drive=drive):
+        return None, (f"Drive {drive} is currently mounted; unmount cartridge before running ltfsck", 409)
+    # Fail closed if the controller can report what cartridge is loaded and it doesn't match barcode.
+    if hasattr(tape_controller, '_get_mounted_tape'):
+        try:
+            loaded_bc = tape_controller._get_mounted_tape(drive=drive)
+        except TypeError:
+            try:
+                loaded_bc = tape_controller._get_mounted_tape(drive)
+            except Exception:
+                loaded_bc = None
+        except Exception:
+            loaded_bc = None
+        if loaded_bc and loaded_bc != barcode:
+            return None, (f"Drive {drive} contains '{loaded_bc}', expected '{barcode}'", 409)
+    return drive, None
+
+
+@tapes_bp.route('/api/tapes/<barcode>/ltfs-generations', methods=['GET'])
+@require_role('admin')
+def list_ltfs_generations_route(barcode):
+    """Read-only inspection of LTFS index generations for an unmounted cartridge (admin only)."""
+    db = cast(Any, getattr(current_app, 'db', None))
+    tape_controller = cast(Any, _get_controller())
+    if not db or not tape_controller:
+        return error_response("Services unavailable", status_code=503)
+    valid, err = validate_tape_identifier(barcode)
+    if not valid:
+        return error_response(err, status_code=400)
+    drive, conflict = _resolve_drive_for_ltfsck(db, tape_controller, barcode)
+    if conflict:
+        msg, code = conflict
+        return error_response(msg, code="ltfsck_precondition_failed", status_code=code)
+    from backend.drive_reservations import drive_reservations
+    res_owner = f"ltfsck_list:{barcode}"
+    acquired, busy_reason = drive_reservations.acquire(drive, "ltfsck_list", res_owner, detail=barcode)
+    if not acquired:
+        return error_response(busy_reason or f"Drive {drive} is currently reserved", code="drive_busy", status_code=409)
+    try:
+        info = tape_controller.list_ltfs_index_generations(drive=drive, barcode=barcode)
+        return success_response(data=info)
+    except Exception as exc:
+        return error_response(str(exc), code="ltfsck_list_failed", status_code=400)
+    finally:
+        drive_reservations.release(drive, owner_id=res_owner)
+
+
+@tapes_bp.route('/api/tapes/<barcode>/ltfs-rollback', methods=['POST'])
+@require_role('admin')
+def rollback_ltfs_index_route(barcode):
+    """Roll back an unmounted LTFS cartridge to an explicit index generation (admin only)."""
+    db = cast(Any, getattr(current_app, 'db', None))
+    tape_controller = cast(Any, _get_controller())
+    if not db or not tape_controller:
+        return error_response("Services unavailable", status_code=503)
+    valid, err = validate_tape_identifier(barcode)
+    if not valid:
+        return error_response(err, status_code=400)
+    data = request.get_json(silent=True) or {}
+    if data.get('confirm') is not True:
+        return error_response("Explicit confirmation (confirm=true) is required", code="confirmation_required", status_code=400)
+    generation = data.get('generation')
+    if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+        return error_response("generation must be a non-negative integer", code="invalid_generation", status_code=400)
+    expected_phrase = f"ROLLBACK {barcode.upper()} GEN {generation}"
+    if str(data.get('confirm_phrase') or '').strip().upper() != expected_phrase:
+        return error_response(
+            f"Type confirmation phrase exactly: {expected_phrase}",
+            code="confirmation_phrase_mismatch",
+            status_code=400,
+        )
+    drive, conflict = _resolve_drive_for_ltfsck(db, tape_controller, barcode)
+    if conflict:
+        msg, code = conflict
+        return error_response(msg, code="ltfsck_precondition_failed", status_code=code)
+    from backend.drive_reservations import drive_reservations
+    res_owner = f"ltfsck_rollback:{barcode}"
+    acquired, busy_reason = drive_reservations.acquire(drive, "ltfsck_rollback", res_owner, detail=barcode)
+    if not acquired:
+        return error_response(busy_reason or f"Drive {drive} is currently reserved", code="drive_busy", status_code=409)
+    actor = getattr(getattr(g, 'session', None), 'username', None) or 'admin'
+    before_gen = None
+    try:
+        try:
+            before_info = tape_controller.list_ltfs_index_generations(drive=drive, barcode=barcode)
+            before_gen = before_info.get('latest_generation')
+        except Exception:
+            before_gen = None
+        result = tape_controller.rollback_ltfs_index(generation=generation, drive=drive, barcode=barcode)
+        try:
+            db.add_audit_log(
+                action='tape.ltfs_rollback',
+                username=actor,
+                message=f"Rolled back LTFS index on {barcode} (drive {drive}) from gen {before_gen} to gen {generation}",
+                category='tape',
+                detail={'barcode': barcode, 'drive': drive, 'before_generation': before_gen, 'target_generation': generation, 'returncode': result.get('returncode')},
+            )
+        except Exception:
+            pass
+        return success_response(data={**result, 'before_generation': before_gen}, message="LTFS index rollback completed")
+    except Exception as exc:
+        try:
+            db.add_audit_log(
+                action='tape.ltfs_rollback_failed',
+                username=actor,
+                message=f"Failed LTFS rollback on {barcode} to gen {generation}: {exc}",
+                category='tape',
+                detail={'barcode': barcode, 'drive': drive, 'before_generation': before_gen, 'target_generation': generation, 'error': str(exc)},
+            )
+        except Exception:
+            pass
+        return error_response(str(exc), code="ltfsck_rollback_failed", status_code=400)
+    finally:
+        drive_reservations.release(drive, owner_id=res_owner)
+
+
+@tapes_bp.route('/api/tapes/<barcode>/ltfs-repair', methods=['POST'])
+@require_role('admin')
+def repair_ltfs_route(barcode):
+    """Guided ltfsck consistency repair for an unmounted cartridge (admin only)."""
+    db = cast(Any, getattr(current_app, 'db', None))
+    tape_controller = cast(Any, _get_controller())
+    if not db or not tape_controller:
+        return error_response("Services unavailable", status_code=503)
+    valid, err = validate_tape_identifier(barcode)
+    if not valid:
+        return error_response(err, status_code=400)
+    data = request.get_json(silent=True) or {}
+    expected_phrase = f"REPAIR {barcode.upper()}"
+    if data.get('confirm') is not True or str(data.get('confirm_phrase') or '').strip().upper() != expected_phrase:
+        return error_response(
+            f"Explicit confirmation required (confirm=true and confirm_phrase='{expected_phrase}')",
+            code="confirmation_required",
+            status_code=400,
+        )
+    drive, conflict = _resolve_drive_for_ltfsck(db, tape_controller, barcode)
+    if conflict:
+        msg, code = conflict
+        return error_response(msg, code="ltfsck_precondition_failed", status_code=code)
+    from backend.drive_reservations import drive_reservations
+    res_owner = f"ltfsck_repair:{barcode}"
+    acquired, busy_reason = drive_reservations.acquire(drive, "ltfsck_repair", res_owner, detail=barcode)
+    if not acquired:
+        return error_response(busy_reason or f"Drive {drive} is currently reserved", code="drive_busy", status_code=409)
+    actor = getattr(getattr(g, 'session', None), 'username', None) or 'admin'
+    try:
+        result = tape_controller.repair_ltfs_consistency(drive=drive, barcode=barcode)
+        try:
+            db.add_audit_log(
+                action='tape.ltfs_repair',
+                username=actor,
+                message=f"Ran ltfsck consistency repair on {barcode} (drive {drive})",
+                category='tape',
+                detail={'barcode': barcode, 'drive': drive, 'returncode': result.get('returncode')},
+            )
+        except Exception:
+            pass
+        return success_response(data=result, message="LTFS consistency repair completed")
+    except Exception as exc:
+        return error_response(str(exc), code="ltfsck_repair_failed", status_code=400)
+    finally:
+        drive_reservations.release(drive, owner_id=res_owner)

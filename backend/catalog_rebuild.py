@@ -103,15 +103,22 @@ class CatalogRebuildEngine:
         legacy root FOSSILSAFE_CATALOG.json), and verify each signature.
         """
         from backend.drive_reservations import drive_reservations
+        from backend.tape.drive_allocator import DriveAllocator
         mounted = False
+        loaded_only = False
+        lib_id = getattr(self.tape_controller, 'library_id', None) or 'default'
         owner_id = f"catalog_scan:{tape_barcode}"
-        existing_res = drive_reservations.get_reservation(0)
+        allocator = DriveAllocator(self.tape_controller, drive_reservations)
+        existing_res = drive_reservations.get_reservation(0, library_id=lib_id)
         acquired_here = False
+        selected_drive = 0
         if not (existing_res and existing_res.get('owner_type') in ('recovery_rebuild', 'recovery_scan')):
-            acquired_here, busy_reason = drive_reservations.acquire(0, "catalog_scan", owner_id, detail=tape_barcode)
-            if not acquired_here:
-                logger.warning(f"Skipping catalog scan for {tape_barcode}: {busy_reason}")
+            allocated = allocator.allocate_drive("catalog_scan", owner_id, library_id=lib_id)
+            if allocated is None:
+                logger.warning(f"Skipping catalog scan for {tape_barcode}: no available drive")
                 return []
+            selected_drive = allocated
+            acquired_here = True
 
         try:
             logger.info(f"Scanning tape {tape_barcode} for catalogs")
@@ -119,6 +126,7 @@ class CatalogRebuildEngine:
             success, mount_point = self.tape_controller.load_and_mount_tape(tape_barcode)
             if not success:
                 logger.error(f"Failed to mount tape {tape_barcode}: {mount_point}")
+                loaded_only = True
                 return []
             mounted = True
 
@@ -221,10 +229,15 @@ class CatalogRebuildEngine:
                         raise RuntimeError("Cartridge cleanup failed")
                 except Exception as unmount_err:
                     if acquired_here:
-                        drive_reservations.release(0, owner_id)
+                        allocator.release_drive(selected_drive, owner_id, library_id=lib_id)
                     raise RuntimeError(f"Failed to unmount tape {tape_barcode}") from unmount_err
+            elif loaded_only and hasattr(self.tape_controller, 'unload_tape'):
+                try:
+                    self.tape_controller.unload_tape(drive=selected_drive)
+                except Exception as unload_err:
+                    logger.warning(f"Failed to unload tape {tape_barcode} after mount failure: {unload_err}")
             if acquired_here:
-                drive_reservations.release(0, owner_id)
+                allocator.release_drive(selected_drive, owner_id, library_id=lib_id)
     
     def scan_tape_for_catalog(self, tape_barcode: str) -> Optional[Dict]:
         """
@@ -287,7 +300,7 @@ class CatalogRebuildEngine:
             'catalogs_found': len(self.discovered_catalogs),
             'incomplete_or_invalid': sorted(rejected),
             'verified_runs': len(accepted),
-            'missing_dependencies': self.missing_dependencies(accepted),
+            'missing_dependencies': self.missing_dependencies(accepted, db=self.db),
             'legacy_sequence_unknown': any(c.get('version') != '2.0' for c in self.discovered_catalogs),
             'backup_sets': len(backup_sets),
             'total_files': total_files,
@@ -368,11 +381,29 @@ class CatalogRebuildEngine:
         return accepted, rejected
 
     @staticmethod
-    def missing_dependencies(groups):
+    def missing_dependencies(groups, db=None):
         # Only a verified reference to matching bytes in the same backup set
         # can satisfy a skipped incremental file. Never infer it from job IDs.
         available = {(cat['backup_set_id'], item.get('path'), item.get('checksum'))
                      for group in groups for cat in group for item in cat.get('files', [])}
+        if db is not None and hasattr(db, '_get_conn'):
+            set_ids = {cat['backup_set_id'] for group in groups for cat in group if cat.get('backup_set_id')}
+            if set_ids:
+                try:
+                    conn = db._get_conn()
+                    placeholders = ','.join('?' for _ in set_ids)
+                    rows = conn.execute(
+                        f"SELECT backup_set_id, file_path, file_path_on_tape, checksum FROM archived_files WHERE backup_set_id IN ({placeholders})",
+                        tuple(set_ids),
+                    ).fetchall()
+                    for row in rows:
+                        bs_id, fp, fpt, csum = row[0], row[1], row[2], row[3]
+                        if fp:
+                            available.add((bs_id, fp, csum))
+                        if fpt:
+                            available.add((bs_id, fpt, csum))
+                except Exception as db_err:
+                    logger.warning(f"Could not query existing archived_files for dependencies: {db_err}")
         return [{'run_id': cat['run_id'], 'path': ref['path']}
                 for group in groups for cat in group for ref in cat.get('inherited_files', [])
                 if (cat['backup_set_id'], ref['path'], ref['checksum']) not in available]
@@ -388,7 +419,9 @@ class CatalogRebuildEngine:
             raise ValueError("Discovery snapshot has changed since rebuild; re-scan tapes before importing")
 
         groups, rejected = self._validated_runs()
-        incomplete_entries = self.missing_dependencies(groups)
+        if rejected and not allow_untrusted:
+            logger.warning(f"Skipping {len(rejected)} rejected tape(s) during catalog import: {sorted(rejected)}")
+        incomplete_entries = self.missing_dependencies(groups, db=self.db)
         incomplete = {entry['run_id'] for entry in incomplete_entries}
         stats = {
             'created': 0,
@@ -590,10 +623,11 @@ class CatalogRebuildEngine:
                             """
                             INSERT INTO archived_files
                             (job_id, file_path, file_name, file_extension, file_size, file_mtime,
-                             checksum, tape_barcode, file_path_on_tape, tape_position, is_encrypted,
+                             checksum, checksum_algorithm, checksum_xxhash64,
+                             tape_barcode, file_path_on_tape, tape_position, is_encrypted,
                              backup_set_id, compression, encryption_algorithm, catalog_run, source_job_id,
-                             file_mode)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             file_mode, bundle_path, bundle_member_offset, bundle_member_length, hardware_key_id)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 local_job_id,
@@ -603,6 +637,8 @@ class CatalogRebuildEngine:
                                 item.get('file_size', item.get('size', 0)),
                                 item.get('file_mtime') or item.get('mtime') or item.get('date'),
                                 item.get('checksum'),
+                                item.get('checksum_algorithm') or catalog.get('checksum_algorithm') or 'sha256',
+                                item.get('checksum_xxhash64') or item.get('xxhash64'),
                                 barcode,
                                 stored,
                                 item.get('tape_position'),
@@ -613,6 +649,10 @@ class CatalogRebuildEngine:
                                 catalog.get('run_id') or run_id,
                                 source_id,
                                 file_mode,
+                                item.get('bundle_path'),
+                                item.get('bundle_member_offset'),
+                                item.get('bundle_member_length'),
+                                item.get('hardware_key_id') or (catalog.get('encryption') or {}).get('key_id'),
                             ),
                         )
                         group_created += 1

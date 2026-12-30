@@ -16,12 +16,12 @@ Backup sources are managed in **Settings > Sources** (`/api/sources`) with crede
 
 | Source Type | `POST /api/sources` & Test | `POST /api/jobs` Backup Execution | Prerequisites & Caveats |
 |---|---|---|---|
-| **SMB / CIFS** (`smb`) | Supported | **Supported** | Uses `smbclient` / `smbget` / CIFS mount (`cifs-utils`). Only source type accepted by `POST /api/schedules`. |
-| **Local Path** (`local`) | Supported (`test` returns 400) | **Supported** | Validated via `validate_local_path`. Also used for browser chunked uploads (`//browser/<path>`). |
-| **NFS** (`nfs`) | Supported | **Supported** | Uses `showmount -e` and `sudo mount -t nfs -o ro,soft,timeo=10,nosuid,nodev` under `/mnt/fossilsafe/nfs/` (requires host `nfs-common`). |
-| **SSH / SCP** (`ssh`) | Supported | **Alpha-blocked in `JobService`** | `JobService.create_job()` currently rejects `source_type` outside `('smb', 'local', 'nfs')`. Engine code uses appliance Ed25519 key (`<data_dir>/ssh/appliance_ssh_key`) + `ssh`/`scp` (requires remote `stat` & `sha256sum`). |
-| **Rsync** (`rsync`) | Test/dry-run only | **Alpha-blocked / Partial** | Rejected by `JobService.create_job()`. Engine routes `rsync` through `SSHSource` + `scp` with field-name mismatches (`rsync_host` vs `host`). |
-| **S3 / B2 / rclone** (`s3`, `b2`) | Ephemeral env test only | **Alpha-blocked / Incomplete** | Rejected by `JobService.create_job()`. `POST /api/sources` does not persist S3/B2 credentials or write `rclone.conf`; `b2` is unsupported for backups. |
+| **SMB / CIFS** (`smb`) | Supported | **Supported** | Uses `smbclient` / `smbget` / CIFS mount (`cifs-utils`). Accepted by `POST /api/schedules`. |
+| **Local Path** (`local`) | Supported (`test` returns 400) | **Supported** | Validated via `validate_local_path`. Accepted by `POST /api/schedules`. Also used for browser chunked uploads (`//browser/<path>`). |
+| **NFS** (`nfs`) | Supported | **Supported** | Uses `showmount -e` and `sudo mount -t nfs -o ro,soft,timeo=10,nosuid,nodev` under `/mnt/fossilsafe/nfs/` (requires host `nfs-common`). Accepted by `POST /api/schedules`. |
+| **SSH / SCP** (`ssh`) | Supported | **Supported** | Requires admin-verified SSH host-key pinning (`GET/POST /api/sources/ssh-host-keys*`, `StrictHostKeyChecking=yes`). Schedules return `HTTP 501`. |
+| **Rsync** (`rsync`) | Supported | **Supported** | Normalized config keys with admin-verified SSH host-key pinning. Schedules return `HTTP 501`. |
+| **S3 / B2 / rclone** (`s3`, `b2`) | Supported | **Supported** | Encrypted credentials at rest rendered to ephemeral per-job `0600` `rclone.conf` (removed in `finally`). Schedules return `HTTP 501`. |
 
 Browser file uploads (`POST /api/uploads/session`, `/chunk/{id}`, `/finalize/{id}`) stage uploaded files locally in `<data_dir>/staging/` (`16 MiB` max per HTTP request).
 
@@ -36,24 +36,25 @@ Browser file uploads (`POST /api/uploads/session`, `/chunk/{id}`, `/finalize/{id
 - **Multi-Tape Spanning (`multi_tape_mode` DB setting)**:
   - `ltfs` (default): Packs whole files sequentially across selected LTFS tapes. Files larger than a single cartridge's free capacity fail (`file_too_large`).
   - `tar` uses an experimental multi-volume stream with a private per-job helper and authenticated change events. It does not produce ordinary LTFS files. Keep LTFS media separate. See [recovery and volume sequencing](RESTORE_AND_DR.md).
-- **Tape Duplication (`duplicate: true`)**: Writes sequential A/B copies to two tapes linked by `copy_set_id`. Currently limited to SMB/local/pre-mounted paths and does **not** apply compression or encryption.
+- **Tape Duplication (`duplicate: true`)**: Writes sequential A/B copies to two tapes linked by `copy_set_id`, routing Copy B through `PayloadCodec.encode_file` (compression + encryption), all supported source adapters, and signed v2 catalogs (`FOSSILSAFE_CATALOGS/job_{id}_{copy_type}.json`) on both primary and secondary tapes.
 - **Streaming Pipeline**: Feature-flagged **OFF** by default (`streaming_backup_enabled='false'` in SQLite `settings`). Tune `streaming_max_queue_gb` (`10`), `streaming_max_queue_files` (`1000`), and `streaming_producer_threads` (`2`) via `POST /api/system/streaming`.
 
 ---
 
-## Scheduling (6-Field Cron & SMB Restriction)
+## Scheduling (6-Field Cron)
 
 FossilSafe runs APScheduler (`BackgroundScheduler` in **UTC**, `coalesce=True`, `max_instances=1`, `misfire_grace_time=3600`):
 
 - **Strict 6-field cron expression**: `second minute hour day month day_of_week` (for example `0 0 2 * * *` for `02:00:00 UTC` daily). Standard 5-field expressions are rejected by `validate_cron_expression()`.
-- **Source restriction**: `POST /api/schedules` and `PUT/PATCH /api/schedules/{id}` currently reject non-SMB sources with `HTTP 501` (`"Schedules currently require SMB sources"`).
+- **Supported sources**: `POST /api/schedules` and `PUT/PATCH /api/schedules/{id}` support `smb`, `local`, and `nfs` sources. Other source types (`ssh`, `rsync`, `s3`, `b2`) return `HTTP 501`.
+- **Bandwidth throttling**: Optional `bandwidth_limit_mibps` (1–10000 MiB/s, or `null`/`0` for unlimited) is supported on both jobs and schedules (applies to `_write_to_tape` and `PayloadCodec` reads; experimental tar and disabled streaming pipeline are unthrottled).
 - **System catalog sync**: Internal `system_catalog_sync` runs periodically every `catalog_sync_interval_hours` (default `24`).
 
 ---
 
 ## Retention & Tape Reclamation
 
-- **Rolling GFS Retention (`backend/rolling_backup.py`)**: Currently a **status-only stub** reading `rolling_backup_enabled` (`false`), `rolling_daily_retention` (`7`), `rolling_weekly_retention` (`4`), and `rolling_monthly_retention` (`12`) without automatically expiring or deleting tapes/backups.
+- **Rolling GFS Retention (`backend/rolling_backup.py`)**: Evaluates GFS pools (`daily`, `weekly`, `monthly`, `archive`) non-destructively using `rolling_backup_enabled` (`false`), `rolling_daily_retention` (`7`), `rolling_weekly_retention` (`4`), and `rolling_monthly_retention` (`12`), protecting WORM locks, archive jobs, and incremental dependency chains before transitioning eligible media to `reclaimable`. Inspect or trigger evaluation via `GET /api/retention/status` and `POST /api/retention/evaluate`.
 - **Tape Reclamation (`/api/tapes/reclaim/*`)**: Manually consolidates tapes below a utilization threshold (`50%` default) onto a destination tape under `RECLAIM/<orig_barcode>/`, respecting WORM locks.
 
 ---
@@ -87,3 +88,13 @@ The following applies when an archive job is configured with `"job_type": "archi
 The file-based backup engine checks the staged payload size against current free space before writing, keeping a 1 GiB reserve for metadata and overhead. If the file cannot fit or the destination reports ENOSPC, FossilSafe attempts to finalize the current volume and retry the entire file on the next selected tape. It never splits a single file across tapes. A full staging disk is a separate failure.
 
 FossilSafe checks the signed catalog and waits for clean unmount and unload before recording new archive rows and advancing the volume checkpoint. A failed catalog or release stops the job. Keep the sources and all member tapes, inspect job logs and drive status, then verify the signed catalogs and restore before reclaiming anything. Removing a partial file does not guarantee that LTFS can reuse physical tape space.
+
+---
+
+## Optional Archiving Enhancements
+
+- **Small-File Auto-Bundling (opt-in, default off):** Set `small_file_bundling_enabled` with `bundle_file_threshold_bytes` (default `16 MiB`) and `bundle_target_size_bytes` (default `4 GiB`) to pack small files into deterministic POSIX PAX tar bundles under `FOSSILSAFE_BUNDLES/`. Files above the threshold remain directly 1:1 on LTFS. Each bundled member's `bundle_path`, `bundle_member_offset`, and `bundle_member_length` are recorded in SQLite, signed v2 catalogs, and `FOSSILSAFE_MANIFEST.csv` for direct single-file restore.
+- **Checksums & ASC MHL:** Select `sha256` (default), `xxhash64`, or `sha256+xxhash64` per job for payload hashing. Catalog signing and audit hash chains always use Ed25519 + SHA-256 regardless of payload hash choice. Optional `ascmhl/` v2 XML manifests provide chain-of-custody verification (`POST /api/verification/ascmhl/verify`).
+- **Simultaneous Dual-Drive Cloning:** When two or more compatible drives are available, `TapeDuplicationEngine` reads each source file once and writes concurrently to Copy A and Copy B with independently signed v2 catalogs. Single-drive libraries fall back automatically to sequential two-pass duplication. Partial failures preserve the healthy copy with status `warning` and support `POST /api/jobs/<id>/retry-copy`.
+- **Offline Media Indexing (opt-in, default off):** Uses sandboxed `ffprobe`/`ffmpeg`/`mediainfo` (`shell=False`, `-protocol_whitelist file,pipe`, timeouts, resource limits) to store searchable metadata and quota-bounded thumbnails/proxies without loading tapes.
+- **Verified Move Mode (disabled by default):** `allow_verified_move` remains `false` globally and is strictly refused on remote backends (`smb`, `cifs`, `nfs`, `nfs3`, `ssh`, `rsync`, `s3`, `b2`). Local Linux hosts require kernel primitive verification, full read-back verification, non-overwriting quarantine, grace period re-verification, and typed confirmation.

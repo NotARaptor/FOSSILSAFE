@@ -40,9 +40,9 @@ class SnmpNotifier(NotificationProvider):
         'job_id': f'{OBJECTS_OID}.2'
     }
 
-    def send(self, event_type: str, data: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+    def send(self, event_type: str, data: Dict[str, Any], allow_disabled: bool = False) -> Tuple[bool, Optional[str]]:
         """Send SNMP trap."""
-        if not self.is_enabled():
+        if not allow_disabled and not self.is_enabled():
             return False, "SNMP notifier is disabled"
 
         try:
@@ -120,7 +120,7 @@ class SnmpNotifier(NotificationProvider):
             if not target_ip:
                 return False, "Target IP not configured"
 
-            success, error = self.send('default', {'status': 'Test Trap', 'message': 'FossilSafe SNMP Test'})
+            success, error = self.send('default', {'status': 'Test Trap', 'message': 'FossilSafe SNMP Test'}, allow_disabled=True)
 
             if success:
                 return True, "Test trap sent successfully"

@@ -869,9 +869,17 @@ try:
     if "jobs" in tables:
         count_row = conn.execute(
             "SELECT COUNT(*) FROM jobs WHERE status IN "
-            "('running', 'pending', 'queued', 'verifying', 'paused', 'waiting_for_drive', 'queued_waiting_media')"
+            "('running', 'pending', 'queued', 'verifying', 'paused', 'waiting_for_drive', "
+            "'queued_waiting_media', 'cancelling', 'initializing', 'waiting_for_tape', 'cancel_requested')"
         ).fetchone()
-        print(int(count_row[0]) if count_row else 0)
+        active_total = int(count_row[0]) if count_row else 0
+        if "restore_jobs" in tables:
+            r_row = conn.execute(
+                "SELECT COUNT(*) FROM restore_jobs WHERE status IN "
+                "('running', 'pending', 'waiting_for_tape', 'in_progress')"
+            ).fetchone()
+            active_total += int(r_row[0]) if r_row else 0
+        print(active_total)
     elif len(tables) == 0:
         print(0)
     else:
@@ -1537,6 +1545,12 @@ PY
     if [[ -e "${NGINX_SITES_ENABLED}/fossilsafe.conf" || -L "${NGINX_SITES_ENABLED}/fossilsafe.conf" ]]; then
       : > "${UPGRADE_SNAPSHOT_DIR}/nginx-enabled"
     fi
+    if [[ -n "${SUDOERS_PATH:-}" && -f "${SUDOERS_PATH}" ]]; then
+      cp -a "${SUDOERS_PATH}" "${UPGRADE_SNAPSHOT_DIR}/sudoers-fossilsafe"
+    fi
+    if [[ -f "/usr/local/libexec/fossilsafe-priv" ]]; then
+      cp -a "/usr/local/libexec/fossilsafe-priv" "${UPGRADE_SNAPSHOT_DIR}/fossilsafe-priv"
+    fi
     ok "Created full upgrade snapshot at ${UPGRADE_SNAPSHOT_DIR}"
   fi
 }
@@ -1903,6 +1917,16 @@ rollback_upgrade() {
       rollback_record_error "Failed to set ownership/permissions on ${DATA_DIR}/.flask_secret."
     fi
   fi
+  if [[ -n "${SUDOERS_PATH:-}" && -f "${UPGRADE_SNAPSHOT_DIR}/sudoers-fossilsafe" ]]; then
+    if ! cp -a "${UPGRADE_SNAPSHOT_DIR}/sudoers-fossilsafe" "${SUDOERS_PATH}" || ! chmod 0440 "${SUDOERS_PATH}"; then
+      rollback_record_error "Failed to restore ${SUDOERS_PATH} from snapshot."
+    fi
+  fi
+  if [[ -f "${UPGRADE_SNAPSHOT_DIR}/fossilsafe-priv" ]]; then
+    if ! mkdir -p /usr/local/libexec || ! cp -a "${UPGRADE_SNAPSHOT_DIR}/fossilsafe-priv" /usr/local/libexec/fossilsafe-priv || ! chown root:root /usr/local/libexec/fossilsafe-priv || ! chmod 0755 /usr/local/libexec/fossilsafe-priv; then
+      rollback_record_error "Failed to restore /usr/local/libexec/fossilsafe-priv from snapshot."
+    fi
+  fi
   if [[ -d "${CERT_DIR}" ]]; then
     if ! chown -R root:root "${CERT_DIR}" >/dev/null 2>&1 || ! chmod 0700 "${CERT_DIR}" >/dev/null 2>&1; then
       rollback_record_error "Failed to set ownership/permissions on ${CERT_DIR}."
@@ -2008,7 +2032,26 @@ purge_installation() {
     systemctl disable fossilsafe.service >/dev/null 2>&1 || true
   fi
 
+  # Abort purge rather than deleting recursively through an active LTFS or source mount.
+  if [[ -r /proc/mounts ]]; then
+    local _dev _mp _rest
+    while read -r _dev _mp _rest; do
+      case "${_mp}" in
+        "${DATA_DIR}/mnt"|"${DATA_DIR}/mnt/"*|/mnt/ltfs|/mnt/ltfs/*|/mnt/fossilsafe|/mnt/fossilsafe/*)
+          warn "Unmounting active mount before purge: ${_mp}"
+          if ! umount -- "${_mp}"; then
+            fail "Active mount ${_mp} could not be unmounted; aborting purge to protect mounted media."
+          fi
+          ;;
+      esac
+    done < /proc/mounts
+  fi
+
   rm -f "${SYSTEMD_UNIT_DIR}/${SERVICE_NAME}"
+  rm -f "${SUDOERS_PATH}"
+  rm -f "/usr/local/libexec/fossilsafe-priv"
+  rm -f "/etc/needrestart/conf.d/fossilsafe.conf"
+  rm -f "/etc/logrotate.d/fossilsafe"
   rm -f "${BIN_DIR}/fossilsafe-rotate-key"
   rm -f "${BIN_DIR}/fsafe-cli"
   rm -f "${UDEV_RULES_FILE}"
@@ -3130,6 +3173,7 @@ SYSTEM_PACKAGES=(
   acl
   coreutils
   curl
+  ffmpeg
   fuse3
   gzip
   zstd
@@ -3145,6 +3189,7 @@ SYSTEM_PACKAGES=(
   sg3-utils
   smbclient
   cifs-utils
+  stenc
   sudo
   tar
   util-linux
@@ -3161,6 +3206,7 @@ if [[ "${HEADLESS}" -eq 1 ]]; then
     acl
     coreutils
     curl
+    ffmpeg
     fuse3
     gzip
     zstd
@@ -3174,6 +3220,7 @@ if [[ "${HEADLESS}" -eq 1 ]]; then
     sg3-utils
     smbclient
     cifs-utils
+    stenc
     sudo
     tar
     util-linux
@@ -3211,20 +3258,36 @@ step_header "[5/${STEP_TOTAL}] Configuring sudoers hardening" \
   "Failed to install sudoers rule." \
   "Verify /etc/sudoers.d permissions."
 
-SUDOERS_SRC="${SOURCE_ROOT}/scripts/setup/sudoers-fossilsafe"
-if [[ -f "$SUDOERS_SRC" ]]; then
-    mkdir -p "$(dirname "${SUDOERS_PATH}")"
-    sed -e "s|^fossilsafe |${SERVICE_USER} |" "$SUDOERS_SRC" > "${SUDOERS_PATH}"
-    chmod 440 "${SUDOERS_PATH}"
-    if command -v visudo >/dev/null 2>&1; then
-      if ! visudo -cf "${SUDOERS_PATH}" >/dev/null 2>&1; then
-        rm -f "${SUDOERS_PATH}"
-        fail "Generated sudoers rule failed visudo syntax validation."
+install_sudoers_and_priv_helper() {
+  local priv_src="${SOURCE_ROOT}/scripts/setup/fossilsafe-priv"
+  if [[ -f "$priv_src" ]]; then
+    mkdir -p /usr/local/libexec
+    install -o root -g root -m 0755 "$priv_src" /usr/local/libexec/fossilsafe-priv
+  fi
+  local sudoers_src="${SOURCE_ROOT}/scripts/setup/sudoers-fossilsafe"
+  if [[ -f "$sudoers_src" ]]; then
+      mkdir -p "$(dirname "${SUDOERS_PATH}")"
+      local tmp_sudoers
+      tmp_sudoers="$(mktemp "$(dirname "${SUDOERS_PATH}")/.fossilsafe.XXXXXX")"
+      sed -e "s|^fossilsafe |${SERVICE_USER} |" "$sudoers_src" > "${tmp_sudoers}"
+      chmod 440 "${tmp_sudoers}"
+      if command -v visudo >/dev/null 2>&1; then
+        if ! visudo -cf "${tmp_sudoers}" >/dev/null 2>&1; then
+          rm -f "${tmp_sudoers}"
+          fail "Generated sudoers rule failed visudo syntax validation."
+        fi
       fi
-    fi
-    ok "Sudoers rules installed."
+      mv -f "${tmp_sudoers}" "${SUDOERS_PATH}"
+      ok "Sudoers rules installed."
+  else
+      warn "Sudoers source not found at ${sudoers_src}; skipping hardening."
+  fi
+}
+
+if [[ "${INSTALL_MODE}" != "upgrade" ]]; then
+  install_sudoers_and_priv_helper
 else
-    warn "Sudoers source not found at ${SUDOERS_SRC}; skipping hardening."
+  info "Deferring sudoers/helper update until after service stop and upgrade snapshot."
 fi
 check_fuse_requirements
 
@@ -3288,7 +3351,7 @@ else
 fi
 
 install -d -m 0750 -o root -g "${SERVICE_USER}" "$(dirname "${CONFIG_PATH}")"
-install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "$(dirname "${CONFIG_PATH}")/hooks.d"
+install -d -m 0750 -o root -g "${SERVICE_USER}" "$(dirname "${CONFIG_PATH}")/hooks.d"
 install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DATA_DIR}"
 DB_DIR="$(dirname "${DB_PATH}")"
 install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DB_DIR}"
@@ -3477,6 +3540,7 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
   backup_existing_install
   SERVICE_STOPPED_FOR_UPGRADE=0
   UPGRADE_IN_PROGRESS=1
+  install_sudoers_and_priv_helper
   write_appliance_config
   rm -rf "${VENV_DIR}"
   python3 -m venv "${VENV_DIR}"
@@ -3702,11 +3766,36 @@ cat > "${ROTATE_SCRIPT}" <<'EOF'
 set -euo pipefail
 
 CONFIG_PATH="${FOSSILSAFE_CONFIG_PATH:-/etc/fossilsafe/config.json}"
+DB_PATH="${FOSSILSAFE_DB_PATH:-/var/lib/fossilsafe/lto_backup.db}"
 SERVICE_USER="${FOSSILSAFE_SERVICE_USER:-fossilsafe}"
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "This command must be run as root. Try: sudo fossilsafe-rotate-key" >&2
   exit 1
+fi
+
+if [[ -f "${DB_PATH}" ]]; then
+  DB_PATH="${DB_PATH}" python3 - <<'PY'
+import os, sqlite3, sys
+try:
+    conn = sqlite3.connect(f"file:{os.environ['DB_PATH']}?mode=ro", uri=True, timeout=5.0)
+    active = conn.execute(
+        "SELECT COUNT(*) FROM jobs WHERE status IN ('pending','queued','running','paused','resuming','waiting_for_drive','waiting_for_tape','cancelling')"
+    ).fetchone()[0]
+    try:
+        r_active = conn.execute(
+            "SELECT COUNT(*) FROM restore_jobs WHERE status IN ('pending','queued','running','paused','waiting_for_tape')"
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        r_active = 0
+    conn.close()
+    if active or r_active:
+        print(f"Cannot rotate API key while {active} job(s) and {r_active} restore(s) are active.", file=sys.stderr)
+        sys.exit(1)
+except sqlite3.Error as exc:
+    print(f"Warning: could not verify active jobs before key rotation: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
 fi
 
 NEW_KEY="$(python3 - <<'PY'
@@ -3719,6 +3808,7 @@ CONFIG_PATH="${CONFIG_PATH}" NEW_KEY="${NEW_KEY}" python3 - <<'PY'
 import json
 import os
 import sys
+import tempfile
 
 config_path = os.environ["CONFIG_PATH"]
 new_key = os.environ["NEW_KEY"]
@@ -3732,12 +3822,23 @@ with open(config_path, "r") as handle:
 data.pop("API_KEY", None)
 data["api_key"] = new_key
 
-with open(config_path, "w") as handle:
-    json.dump(data, handle, indent=2, sort_keys=True)
+config_dir = os.path.dirname(os.path.abspath(config_path))
+fd, tmp_path = tempfile.mkstemp(prefix=".config.rotate.", dir=config_dir)
+try:
+    with os.fdopen(fd, "w") as handle:
+        json.dump(data, handle, indent=2, sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(tmp_path, 0o640)
+    os.replace(tmp_path, config_path)
+except Exception:
+    if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
+    raise
 PY
 
-chmod 0640 "${CONFIG_PATH}"
 chown root:"${SERVICE_USER}" "${CONFIG_PATH}"
+chmod 0640 "${CONFIG_PATH}"
 
 systemctl restart fossilsafe.service
 echo "New API key (save this now): ${NEW_KEY}"
@@ -3748,10 +3849,26 @@ TAPE_GROUP="fossilsafe-tape"
 mkdir -p "$(dirname "${UDEV_RULES_FILE}")"
 cat > "${UDEV_RULES_FILE}" <<EOF
 SUBSYSTEM=="scsi_generic", ATTRS{type}=="8", SYMLINK+="fossilsafe-changer", GROUP="${TAPE_GROUP}", MODE="0660"
-SUBSYSTEM=="scsi_generic", ATTRS{type}=="1", SYMLINK+="fossilsafe-drive-sg", GROUP="${TAPE_GROUP}", MODE="0660"
-SUBSYSTEM=="scsi_tape", KERNEL=="nst*", SYMLINK+="fossilsafe-drive-nst", GROUP="${TAPE_GROUP}", MODE="0660"
+SUBSYSTEM=="scsi_generic", ATTRS{type}=="1", SYMLINK+="fossilsafe-drive-sg fossilsafe-drive-sg-%n", GROUP="${TAPE_GROUP}", MODE="0660"
+SUBSYSTEM=="scsi_tape", KERNEL=="nst*", SYMLINK+="fossilsafe-drive-nst fossilsafe-drive-nst-%n", GROUP="${TAPE_GROUP}", MODE="0660"
 SUBSYSTEM=="scsi_tape", KERNEL=="st*", GROUP="${TAPE_GROUP}", MODE="0660"
 EOF
+
+if [[ -d "/etc/logrotate.d" ]]; then
+  cat > "/etc/logrotate.d/fossilsafe" <<EOF
+/var/log/fossilsafe/*.log {
+  daily
+  rotate 14
+  compress
+  delaycompress
+  missingok
+  notifempty
+  copytruncate
+  su ${SERVICE_USER} ${SERVICE_USER}
+}
+EOF
+  chmod 0644 "/etc/logrotate.d/fossilsafe"
+fi
 
 if ! getent group "${TAPE_GROUP}" >/dev/null 2>&1; then
   groupadd --system "${TAPE_GROUP}"
@@ -3824,6 +3941,14 @@ service_path.write_text(content)
 PY
 
 if [[ "${HAVE_SYSTEMD}" -eq 1 && "${SKIP_SYSTEM_SERVICES}" -eq 0 ]]; then
+  # Prevent apt / unattended-upgrades needrestart from killing active LTO writes.
+  if [[ -d /etc/needrestart/conf.d ]]; then
+    cat > /etc/needrestart/conf.d/fossilsafe.conf <<'NR_EOF'
+# Keep FossilSafe running during unattended package updates so active LTFS writes are not aborted.
+$nrconf{override_rc}{qr(^fossilsafe\.service$)} = 0;
+NR_EOF
+    chmod 0644 /etc/needrestart/conf.d/fossilsafe.conf
+  fi
   systemctl daemon-reload
 fi
 
@@ -3890,6 +4015,12 @@ if [[ "${HEADLESS}" -eq 0 ]]; then
     FOSSILSAFE_CERT_DIR="${CERT_DIR}" bash "${SOURCE_ROOT}/scripts/setup/generate-cert.sh" "${DOMAIN}"
   fi
 
+  if [[ "${UI_PORT}" != "443" ]]; then
+    REDIRECT_TARGET="https://\$host:${UI_PORT}\$request_uri"
+  else
+    REDIRECT_TARGET="https://\$host\$request_uri"
+  fi
+
   {
     # Always redirect HTTP to HTTPS
     cat <<EOF
@@ -3897,7 +4028,7 @@ server {
   listen 80 default_server;
   listen [::]:80 default_server;
   server_name ${DOMAIN} _;
-  return 301 https://\$host\$request_uri;
+  return 301 ${REDIRECT_TARGET};
 }
 EOF
 
@@ -3935,10 +4066,13 @@ server {
 
   location /api/ {
     proxy_pass http://127.0.0.1:${BACKEND_PORT};
-    proxy_set_header Host \$host;
+    proxy_set_header Host \$http_host;
     proxy_set_header X-Real-IP \$remote_addr;
     proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto \$scheme;
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+    proxy_request_buffering off;
   }
 
   location /socket.io/ {
@@ -3946,10 +4080,12 @@ server {
     proxy_http_version 1.1;
     proxy_set_header Upgrade \$http_upgrade;
     proxy_set_header Connection "upgrade";
-    proxy_set_header Host \$host;
+    proxy_set_header Host \$http_host;
     proxy_set_header X-Real-IP \$remote_addr;
     proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto \$scheme;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
   }
 }
 EOF

@@ -21,6 +21,7 @@ This index organizes all authoritative operational, API, security, and developer
 - [Tape Hardware, Media Lifecycle & Calibration](HARDWARE.md) — Library vs. drive-only mode, udev symlinks, drive path calibration, LTFS lifecycle, WORM locks, tape reclamation, cleaning, TapeAlerts, and VTL simulator mode.
 - [Library Scanning](SCANNING.md) — Fast (`mtx status`) vs. deep (`mtx inventory` + `mtx status`) scans, rate limiting, and verification logs.
 - [Compatibility Matrix](COMPATIBILITY.md) — Verified hardware baseline, `mtx`/`mt`/LTFS expectations, and configurable vendor behaviors.
+- [End-of-Media (EOM) Testing](EOM_TESTING.md) — `ENOSPC` handling, index-partition reserve headroom, offline simulation harness, and physical testing status.
 
 ## Backup, Archival & Restore
 

@@ -2,8 +2,10 @@ import json
 import logging
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple, Any
+from backend.utils.posix_atomic import QUARANTINE_DIR_NAME
 from backend.utils.validation import validate_job_name, validate_smb_path, validate_data_tape_eligibility
 from backend.utils.datetime import now_utc_iso
 from backend.utils.formatting import format_bytes, format_duration
@@ -24,9 +26,14 @@ class JobService:
         
     def cleanup_orphaned_jobs(self):
         """Mark active/queued/paused jobs and restore jobs as failed when no worker is running."""
-        orphan_statuses = (
-            'running', 'pending', 'waiting_for_tape', 'waiting_for_drive',
-            'queued', 'paused', 'blocked', 'cancel_requested',
+        orphan_statuses = getattr(
+            self.db,
+            'ACTIVE_JOB_STATUSES',
+            (
+                'running', 'pending', 'waiting_for_tape', 'waiting_for_drive',
+                'queued', 'queued_waiting_media', 'paused', 'resuming',
+                'blocked', 'cancel_requested',
+            ),
         )
         try:
             active_engine_jobs = (
@@ -153,9 +160,9 @@ class JobService:
                 if not source:
                     return False, f"Source '{source_id}' not found"
                 
-                source_type = source.get('source_type') or 'smb'
+                source_type = (source.get('source_type') or 'smb').strip().lower()
                 source_path = source.get('source_path') or ''
-                if source_type not in ('smb', 'local', 'nfs'):
+                if source_type not in ('smb', 'local', 'nfs', 'ssh', 'rsync', 's3', 'b2'):
                     return False, f"Source type '{source_type}' is not implemented for backups"
             else:
                 # Manual path or browser upload
@@ -167,11 +174,16 @@ class JobService:
                 else:
                     source_type = 'local' # Default for paths provided directly
             
-            if not source_path:
+            if not source_path and source_type not in ('nfs', 's3', 'b2'):
                 return False, "Selected source has no path configured"
                 
             if source_type == 'smb':
                 valid, error = validate_smb_path(source_path)
+                if not valid:
+                    return False, error
+            elif source_type == 'local':
+                from backend.utils.validation import validate_local_path
+                valid, error = validate_local_path(source_path)
                 if not valid:
                     return False, error
 
@@ -221,6 +233,21 @@ class JobService:
         except ValueError as policy_err:
             return False, str(policy_err)
 
+        from backend.utils.bandwidth import validate_bandwidth_limit_mibps
+        try:
+            bandwidth_limit_mibps = validate_bandwidth_limit_mibps(data.get('bandwidth_limit_mibps'))
+        except ValueError as bw_err:
+            return False, str(bw_err)
+
+        from backend.utils.glob_filter import validate_glob_patterns
+        try:
+            include_patterns = validate_glob_patterns(data.get('include_patterns'))
+            exclude_patterns = validate_glob_patterns(data.get('exclude_patterns'))
+        except ValueError as pat_err:
+            return False, str(pat_err)
+
+        library_id = str(data.get('library_id') or 'default').strip() or 'default'
+
         # Persistence
         job_id = self.db.create_job(
             name=data['name'],
@@ -238,7 +265,11 @@ class JobService:
             archival_policy=archival_policy,
             pre_job_hook=data.get('pre_job_hook'),
             post_job_hook=data.get('post_job_hook'),
-            source_path=source_path
+            source_path=source_path,
+            bandwidth_limit_mibps=bandwidth_limit_mibps,
+            library_id=library_id,
+            include_patterns=include_patterns or None,
+            exclude_patterns=exclude_patterns or None,
         )
         
         # Start if not scheduled
@@ -339,11 +370,184 @@ class JobService:
     def run_preflight(self, data: Dict) -> Dict:
         return self.preflight_checker.run_all(data)
 
+    @staticmethod
+    def _walk_local_directory(
+        root_path: str,
+        scan_mode: str,
+        scan_limit_value: Optional[int],
+        method: str,
+        include_patterns: Optional[List[str]] = None,
+        exclude_patterns: Optional[List[str]] = None,
+    ) -> Dict:
+        """Walk a local or mounted POSIX directory using lstat, skipping symlinks/non-regular files."""
+        import stat
+        from backend.utils.glob_filter import should_include_path
+        file_count = 0
+        dir_count = 0
+        total_size = 0
+        sample_paths: List[str] = []
+        warnings: List[str] = []
+        partial = False
+        start_time = time.monotonic()
+
+        for root, dirs, files in os.walk(root_path, followlinks=False, onerror=lambda err: warnings.append(str(err))):
+            dirs[:] = [d for d in dirs if d != QUARANTINE_DIR_NAME]
+            dir_count += len(dirs)
+            for fname in files:
+                full_path = os.path.join(root, fname)
+                rel_path = os.path.relpath(full_path, root_path).replace('\\', '/')
+                if (include_patterns or exclude_patterns) and not should_include_path(rel_path, include_patterns, exclude_patterns):
+                    continue
+                try:
+                    st = os.lstat(full_path)
+                except OSError as exc:
+                    warnings.append(f"Skipping unreadable entry {full_path}: {exc}")
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                file_count += 1
+                total_size += st.st_size
+                if len(sample_paths) < 10:
+                    sample_paths.append(rel_path)
+                if scan_limit_value and file_count >= scan_limit_value:
+                    partial = True
+                    break
+            if partial:
+                break
+
+        duration_ms = int((time.monotonic() - start_time) * 1000)
+        return {
+            'file_count': file_count,
+            'total_size': total_size,
+            'duration_ms': duration_ms,
+            'sample_paths': sample_paths,
+            'method': method,
+            'dir_count': dir_count,
+            'warnings': warnings,
+            'partial': partial,
+            'scan_mode': scan_mode,
+        }
+
+    def _enumerate_dry_run_source(
+        self,
+        source_type: str,
+        source_path: str,
+        source: Optional[Dict],
+        username: str,
+        password: str,
+        domain: str,
+        scan_mode: str,
+        scan_limit_value: Optional[int],
+    ) -> Tuple[bool, Any]:
+        stype = (source_type or 'smb').strip().lower()
+        if stype == 'smb':
+            if not self.smb_client:
+                return False, {"code": "service_unavailable", "message": "SMB client unavailable"}
+            if not source_path:
+                return False, {"code": "source_required", "message": "Source path required"}
+            return True, self.smb_client.scan_directory(
+                source_path, username, password, domain,
+                scan_mode=scan_mode, max_files=scan_limit_value
+            )
+
+        if stype == 'local':
+            from backend.utils.validation import validate_local_path
+            valid, error = validate_local_path(source_path)
+            if not valid:
+                return False, {"code": "invalid_source", "message": error or "Invalid local path"}
+            if not source_path or not os.path.exists(source_path):
+                return False, {"code": "invalid_path", "message": f"Local path '{source_path}' does not exist"}
+            try:
+                return True, self._walk_local_directory(source_path, scan_mode, scan_limit_value, 'local_scan')
+            except Exception as exc:
+                return False, {"code": "scan_failed", "message": f"Local scan failed: {exc}"}
+
+        if stype == 'nfs':
+            from backend.sources.nfs_source import NFSSource
+            nfs_server = (source or {}).get('nfs_server') or ''
+            nfs_export = (source or {}).get('nfs_export') or ''
+            if not nfs_server or not nfs_export:
+                return False, {"code": "source_incomplete", "message": "NFS source missing server or export path"}
+            ok, mount_result = NFSSource.mount(nfs_server, nfs_export)
+            if not ok:
+                return False, {"code": "mount_failed", "message": f"NFS mount failed: {mount_result}"}
+            mount_point = mount_result
+            scan_result: Optional[Dict] = None
+            scan_error: Optional[str] = None
+            try:
+                scan_result = self._walk_local_directory(mount_point, scan_mode, scan_limit_value, 'nfs_scan')
+            except Exception as exc:
+                scan_error = f"NFS scan failed: {exc}"
+            finally:
+                try:
+                    unmount_res = NFSSource.unmount(mount_point)
+                    if isinstance(unmount_res, tuple) and not unmount_res[0]:
+                        msg = f"NFS unmount warning for {mount_point}: {unmount_res[1]}"
+                        if scan_result is not None:
+                            scan_result.setdefault('warnings', []).append(msg)
+                        else:
+                            scan_error = f"{scan_error}; {msg}" if scan_error else msg
+                except Exception as unmount_exc:
+                    msg = f"NFS unmount warning for {mount_point}: {unmount_exc}"
+                    if scan_result is not None:
+                        scan_result.setdefault('warnings', []).append(msg)
+                    else:
+                        scan_error = f"{scan_error}; {msg}" if scan_error else msg
+            if scan_error is not None:
+                return False, {"code": "scan_failed", "message": scan_error}
+            return True, scan_result
+
+        if stype in ('ssh', 'rsync'):
+            from backend.sources.ssh_source import SSHSource
+            from backend.sources.rsync_source import RsyncSource
+            norm = RsyncSource.normalize_config(source or {'source_path': source_path})
+            if not norm['host'] or not norm['user']:
+                return False, {"code": "source_incomplete", "message": "SSH/Rsync source missing host or username"}
+            try:
+                with SSHSource.build_verified_known_hosts_file(self.db, norm['host'], norm['port']) as kh_path:
+                    stats = RsyncSource.dry_run_sync(norm['host'], norm['user'], norm['path'] or source_path, norm['port'], known_hosts_path=kh_path)
+                return True, {
+                    'file_count': stats.get('file_count', 0),
+                    'total_size': stats.get('total_size', 0),
+                    'duration_ms': stats.get('duration_ms', 0),
+                    'sample_paths': [],
+                    'method': f'{stype}_scan',
+                    'dir_count': 0,
+                    'warnings': [],
+                    'partial': False,
+                    'scan_mode': scan_mode,
+                }
+            except Exception as exc:
+                return False, {"code": "scan_failed", "message": str(exc)}
+
+        if stype in ('s3', 'b2'):
+            from backend.sources.rclone_source import RcloneSource
+            cfg = dict((source or {}).get('config_secret') or {})
+            if (source or {}).get('s3_bucket') and not cfg.get('bucket'):
+                cfg['bucket'] = source['s3_bucket']
+            if (source or {}).get('s3_region') and not cfg.get('region'):
+                cfg['region'] = source['s3_region']
+            try:
+                entries = RcloneSource.list_files_with_config(stype, cfg, source_path or '')
+                total = sum(int(e.get('size', 0) or 0) for e in entries)
+                return True, {
+                    'file_count': len(entries),
+                    'total_size': total,
+                    'duration_ms': 0,
+                    'sample_paths': [e['path'] for e in entries[:10]],
+                    'method': f'{stype}_rclone_scan',
+                    'dir_count': 0,
+                    'warnings': [],
+                    'partial': False,
+                    'scan_mode': scan_mode,
+                }
+            except Exception as exc:
+                return False, {"code": "scan_failed", "message": str(exc)}
+
+        return False, {"code": "unsupported_source", "message": f"Source type '{stype}' is not supported for dry run"}
+
     def dry_run(self, data: Dict) -> Tuple[bool, Any]:
         """Perform a dry-run to estimate job requirements."""
-        if not self.smb_client:
-            return False, {"code": "service_unavailable", "message": "SMB client unavailable"}
-
         source_id = str(data.get('source_id') or '').strip()
         smb_path = str(data.get('source_path') or data.get('smb_path') or data.get('share_path') or '').strip()
         username = data.get('username', '')
@@ -351,6 +555,7 @@ class JobService:
         domain = data.get('domain', '')
         scan_mode = str(data.get('scan_mode') or 'quick').strip().lower()
         scan_limit = data.get('scan_limit')
+        source = None
         
         source_type = data.get('source_type', 'smb')
         if source_id:
@@ -361,7 +566,7 @@ class JobService:
                 username = source.get('username', username)
                 password = source.get('password', password)
                 domain = source.get('domain', domain)
-                if not smb_path:
+                if source_type in ('smb', 'local') and not smb_path:
                     return False, {"code": "source_incomplete", "message": "Selected source has no path configured"}
             else:
                 return False, {"code": "source_not_found", "message": f"Source '{source_id}' not found"}
@@ -384,41 +589,18 @@ class JobService:
             except (TypeError, ValueError):
                 return False, {"code": "invalid_request", "message": "scan_limit must be a positive integer"}
 
-        if source_type == 'smb':
-            if not smb_path:
-                return False, {"code": "source_required", "message": "Source path required"}
-            scan_result = self.smb_client.scan_directory(
-                smb_path, username, password, domain,
-                scan_mode=scan_mode, max_files=scan_limit_value
-            )
-        else:
-            local_path = smb_path
-            if not local_path or not os.path.exists(local_path):
-                 return False, {"code": "invalid_path", "message": f"Local path '{local_path}' does not exist"}
-            try:
-                 file_count = 0
-                 total_size = 0
-                 for root, dirs, files in os.walk(local_path):
-                      for f in files:
-                           file_count += 1
-                           total_size += os.path.getsize(os.path.join(root, f))
-                           if scan_limit_value and file_count >= scan_limit_value:
-                                break
-                      if scan_limit_value and file_count >= scan_limit_value:
-                           break
-                 scan_result = {
-                      'file_count': file_count,
-                      'total_size': total_size,
-                      'duration_ms': 0,
-                      'sample_paths': [],
-                      'method': 'local_scan',
-                      'dir_count': 0,
-                      'warnings': [],
-                      'partial': False,
-                      'scan_mode': scan_mode
-                 }
-            except Exception as e:
-                 return False, {"code": "scan_failed", "message": f"Local scan failed: {e}"}
+        enum_ok, scan_result = self._enumerate_dry_run_source(
+            source_type=source_type,
+            source_path=smb_path,
+            source=source,
+            username=username,
+            password=password,
+            domain=domain,
+            scan_mode=scan_mode,
+            scan_limit_value=scan_limit_value,
+        )
+        if not enum_ok:
+            return False, scan_result
 
         try:
             result = {

@@ -162,6 +162,7 @@ class AuthManager:
         self.db = db
         self._ensure_users_table()
         self._ensure_sessions_table()
+        self._ensure_recovery_codes_table()
 
     def _ensure_sessions_table(self):
         """Create sessions table if it doesn't exist."""
@@ -217,7 +218,77 @@ class AuthManager:
             pass # Column already exists
             
         self.db.commit()
-    
+
+    def _ensure_recovery_codes_table(self):
+        """Ensure single-use TOTP recovery codes table exists."""
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS user_recovery_codes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                code_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                used_at TEXT
+            )
+        """)
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_user_recovery_codes_user ON user_recovery_codes(user_id)"
+        )
+        self.db.commit()
+
+    def generate_recovery_codes(self, user_id: int, count: int = 10) -> list:
+        """Replace a user's recovery codes with fresh single-use Argon2-hashed codes."""
+        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        plaintext_codes = []
+        hashed_rows = []
+        now_iso = datetime.now().isoformat()
+        for _ in range(count):
+            raw = "".join(secrets.choice(alphabet) for _ in range(10))
+            formatted = f"{raw[:5]}-{raw[5:]}"
+            plaintext_codes.append(formatted)
+            hashed_rows.append((user_id, ph.hash(raw), now_iso))
+
+        with self.db.batch_transaction() as conn:
+            conn.execute("DELETE FROM user_recovery_codes WHERE user_id = ?", (user_id,))
+            for uid, code_hash, created_at in hashed_rows:
+                conn.execute(
+                    "INSERT INTO user_recovery_codes (user_id, code_hash, created_at) VALUES (?, ?, ?)",
+                    (uid, code_hash, created_at),
+                )
+        return plaintext_codes
+
+    def verify_recovery_code(self, user_id: int, code: str) -> bool:
+        """Verify and atomically consume a single-use recovery code."""
+        if not code or not isinstance(code, str):
+            return False
+        normalized = code.upper().replace("-", "").replace(" ", "").strip()
+        if not normalized or len(normalized) < 8:
+            return False
+        rows = self.db.execute(
+            "SELECT id, code_hash FROM user_recovery_codes WHERE user_id = ? AND used_at IS NULL",
+            (user_id,),
+        ).fetchall()
+        for row in rows:
+            try:
+                if ph.verify(row["code_hash"], normalized):
+                    cur = self.db.execute(
+                        "UPDATE user_recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL",
+                        (datetime.now().isoformat(), row["id"]),
+                    )
+                    self.db.commit()
+                    return cur.rowcount == 1
+            except argon2.exceptions.VerifyMismatchError:
+                continue
+            except Exception:
+                continue
+        return False
+
+    def count_unused_recovery_codes(self, user_id: int) -> int:
+        row = self.db.execute(
+            "SELECT COUNT(*) as count FROM user_recovery_codes WHERE user_id = ? AND used_at IS NULL",
+            (user_id,),
+        ).fetchone()
+        return int(row["count"]) if row else 0
+
     def has_permission(self, user_id: int, permission: str) -> bool:
         """Check if a user has a specific permission."""
         user = self.get_user_by_id(user_id)
@@ -388,6 +459,12 @@ class AuthManager:
             if role is not None or is_active is False:
                 self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             self.db.commit()
+            if role is not None or is_active is False:
+                try:
+                    from backend.utils.socketio_auth import revoke_socketio_sessions
+                    revoke_socketio_sessions(user_id=user_id)
+                except Exception:
+                    pass
             return True
         except Exception:
             return False
@@ -407,6 +484,11 @@ class AuthManager:
             )
             self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             self.db.commit()
+            try:
+                from backend.utils.socketio_auth import revoke_socketio_sessions
+                revoke_socketio_sessions(user_id=user_id)
+            except Exception:
+                pass
             return True
         except Exception:
             return False
@@ -416,6 +498,11 @@ class AuthManager:
         try:
             self.db.execute("DELETE FROM users WHERE id = ?", (user_id,))
             self.db.commit()
+            try:
+                from backend.utils.socketio_auth import revoke_socketio_sessions
+                revoke_socketio_sessions(user_id=user_id)
+            except Exception:
+                pass
             return True
         except Exception:
             return False
@@ -646,10 +733,14 @@ class AuthManager:
         return False
 
     def disable_2fa(self, user_id: int) -> bool:
-        """Disable 2FA for a user."""
+        """Disable 2FA for a user and remove any remaining recovery codes."""
         try:
             self.db.execute(
                 "UPDATE users SET totp_secret = NULL WHERE id = ?",
+                (user_id,)
+            )
+            self.db.execute(
+                "DELETE FROM user_recovery_codes WHERE user_id = ?",
                 (user_id,)
             )
             self.db.commit()
@@ -711,9 +802,12 @@ def require_auth(f):
     """Decorator to require authentication."""
     @functools.wraps(f)
     def decorated(*args, **kwargs):
-        # Check if session was already set by before_request (e.g., via global API key)
+        # Check if session was already set by before_request (e.g., via global or scoped API key)
         if hasattr(g, 'session') and g.session:
-            if getattr(g.session, 'token', None) == 'global_api_key' and getattr(g.session, 'user_id', None) == 0:
+            sess_token = getattr(g.session, 'token', None) or ''
+            if getattr(g.session, 'user_id', None) == 0 and (
+                sess_token == 'global_api_key' or sess_token.startswith('api_key:')
+            ):
                 return f(*args, **kwargs)
             if _auth_manager:
                 user = _auth_manager.get_user_by_id(g.session.user_id)
@@ -822,7 +916,19 @@ def require_permission(permission: str):
             if not auth_manager:
                 return jsonify({'success': False, 'error': 'Authentication system unavailable'}), 500
             
-            # Check permission
+            # Check permission (handle scoped/global API key sessions)
+            sess_token = getattr(session, 'token', None) or ''
+            if getattr(session, 'user_id', None) == 0 and (
+                sess_token == 'global_api_key' or sess_token.startswith('api_key:')
+            ):
+                role_perms = ROLE_PERMISSIONS.get(session.role, set())
+                if permission not in role_perms:
+                    return jsonify({
+                        'success': False,
+                        'error': f'Permission denied: {permission}',
+                        'required_permission': permission
+                    }), 403
+                return f(*args, **kwargs)
             if not auth_manager.has_permission(session.user_id, permission):
                 return jsonify({
                     'success': False, 

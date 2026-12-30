@@ -29,9 +29,10 @@ from backend.sources.nfs_source import NFSSource
 from backend.sources.ssh_source import SSHSource
 from backend.sources.rclone_source import RcloneSource
 from backend.tape_controller import TapeLibraryController as TapeController
+from backend.tape.session import TapeSession
 from backend.streaming_pipeline import is_streaming_enabled
 from backend.config_store import get_data_dir
-from backend.utils.encryption import EncryptionManager, HEADER_v1, HEADER_v2, is_encrypted_header
+from backend.utils.payload_codec import PayloadCodec, sha256_file
 from dataclasses import dataclass, field
 from enum import Enum
 import logging
@@ -66,6 +67,14 @@ PROGRESS_UPDATE_INTERVAL = 2  # seconds
 
 class _VolumeFull(Exception):
     """Only raised for the destination volume, never staging or the database."""
+
+
+class CatalogSpaceExhausted(OSError):
+    """Raised when catalog or recovery metadata runs out of space on tape."""
+
+    def __init__(self, tape_barcode: str, message: str):
+        super().__init__(errno.ENOSPC, message)
+        self.tape_barcode = tape_barcode
 
 
 # Retry configuration
@@ -272,23 +281,35 @@ class BackupEngine:
                     mount_point = mount_result
                     base_path = mount_point
             elif (source_type == 'rsync' or source_type == 'ssh') and source:
-                rsync_host = source.get('host')
-                rsync_user = source.get('username')
-                rsync_port = source.get('port') or 22
-                source_path = source.get('path', '')
+                from backend.sources.rsync_source import RsyncSource
+                norm = RsyncSource.normalize_config(source)
+                rsync_host = norm['host']
+                rsync_user = norm['user']
+                rsync_port = norm['port']
+                source_path = norm['path']
                 if not rsync_host or not rsync_user:
                     raise Exception("Rsync/SSH host and user are required")
-                
-                return SSHSource.list_files_with_hashes(rsync_host, rsync_user, source_path, rsync_port)
-            elif source_type == 's3' and source:
+                with SSHSource.build_verified_known_hosts_file(self.db, rsync_host, rsync_port) as kh_path:
+                    return SSHSource.list_files_with_hashes(
+                        rsync_host, rsync_user, source_path, rsync_port, known_hosts_path=kh_path
+                    )
+            elif source_type in ('s3', 'b2') and source:
+                cfg = dict(source.get('config_secret') or {})
+                if source.get('s3_bucket') and not cfg.get('bucket'):
+                    cfg['bucket'] = source['s3_bucket']
+                if source.get('s3_region') and not cfg.get('region'):
+                    cfg['region'] = source['s3_region']
+                if cfg:
+                    return RcloneSource.list_files_with_config(source_type, cfg, source.get('source_path', ''))
                 s3_bucket = source.get('s3_bucket')
                 if not s3_bucket:
-                    raise Exception("S3 bucket (remote name) is required")
-                
+                    raise Exception("S3/B2 bucket or remote config is required")
                 result = RcloneSource.list_files(s3_bucket, "")
                 return result.get('entries', [])
 
-            for root, _, filenames in os.walk(base_path):
+            from backend.utils.posix_atomic import QUARANTINE_DIR_NAME
+            for root, dirs, filenames in os.walk(base_path):
+                dirs[:] = [d for d in dirs if d != QUARANTINE_DIR_NAME]
                 for filename in filenames:
                     if cancel_check():
                         raise RuntimeError("Backup cancelled during scan")
@@ -462,6 +483,20 @@ class BackupEngine:
                 mount_point = None
         if not mount_point or not os.path.isdir(mount_point):
             raise RuntimeError(f"Tape {tape_barcode} mount point unavailable for catalog write: {mount_point}")
+        # Never write catalogs onto an unmounted local directory (prevents poisoning future LTFS mounts).
+        ctrl_ref = self.tape_controller
+        if self.library_manager:
+            found_ctrl = self.library_manager.find_controller_for_tape(tape_barcode)
+            if found_ctrl:
+                ctrl_ref = found_ctrl
+        is_mounted_fn = getattr(ctrl_ref, '_is_ltfs_mounted', None)
+        if callable(is_mounted_fn):
+            try:
+                mounted_check = is_mounted_fn(drive=job.get('drive', 0), mount_point=mount_point)
+            except TypeError:
+                mounted_check = is_mounted_fn(drive=job.get('drive', 0))
+            if mounted_check is False:
+                raise RuntimeError(f"Refusing to write catalog for {tape_barcode}: {mount_point} is not mounted")
 
         # Normalize file entries so both restore and catalog rebuild have complete metadata
         normalized_files = []
@@ -472,11 +507,16 @@ class BackupEngine:
                 'file_path_on_tape': rel_path,
                 'size': int(entry.get('size', 0) or 0),
                 'checksum': entry.get('checksum') or '',
+                'checksum_algorithm': entry.get('checksum_algorithm') or job.get('checksum_algorithm') or 'sha256',
+                **({'checksum_xxhash64': entry['checksum_xxhash64']} if entry.get('checksum_xxhash64') else {}),
                 'stored_sha256': entry.get('stored_sha256') or '',
                 'mtime': entry.get('mtime') or entry.get('date') or manifest.get('generated'),
                 'date': entry.get('date') or entry.get('mtime') or manifest.get('generated'),
                 'tape_position': entry.get('tape_position'),
                 **({'mode': int(entry['mode'])} if entry.get('mode') is not None else {}),
+                **({'bundle_path': entry['bundle_path']} if entry.get('bundle_path') else {}),
+                **({'bundle_member_offset': int(entry['bundle_member_offset'])} if entry.get('bundle_member_offset') is not None else {}),
+                **({'bundle_member_length': int(entry['bundle_member_length'])} if entry.get('bundle_member_length') is not None else {}),
             })
         
         previous = manifest.get('previous_volumes', [])
@@ -485,6 +525,7 @@ class BackupEngine:
         mode = job.get('encryption') or 'none'
         if mode == 'none' and job.get('encrypt'):
             mode = 'software'
+        use_v3_codec = self._is_streaming_codec_v3_enabled()
         catalog_data = {
             'version': '2.0',
             'portable_recovery_version': 1,
@@ -500,10 +541,12 @@ class BackupEngine:
             'total_files': len(normalized_files),
             'total_bytes': sum(f['size'] for f in normalized_files),
             'compression': job.get('compression') or 'none',
+            'checksum_algorithm': job.get('checksum_algorithm') or 'sha256',
             'encryption': {
                 'enabled': mode != 'none',
                 'algorithm': 'AES-256-GCM' if mode == 'software' else mode,
-                'format': 'FSLTO02' if mode == 'software' else mode,
+                'format': ('FSLTO03' if use_v3_codec else 'FSLTO02') if mode == 'software' else mode,
+                **({'key_id': job.get('hardware_key_id')} if mode == 'hardware' and job.get('hardware_key_id') else {}),
             },
             'files': normalized_files,
             # The last volume commits to actual members, not requested tape count.
@@ -613,6 +656,15 @@ class BackupEngine:
 
             logger.info(f"Wrote catalog {job_filename} to tape {tape_barcode}")
             return signed_catalog["security"]["catalog_hash"]
+        except OSError as e:
+            if e.errno == errno.ENOSPC:
+                logger.error(f"Catalog space exhausted on tape {tape_barcode}: {e}")
+                raise CatalogSpaceExhausted(
+                    tape_barcode,
+                    f"Insufficient tape space to write catalog on {tape_barcode}; existing catalogs preserved",
+                ) from e
+            logger.error(f"Failed to write catalog file: {e}")
+            raise
         except Exception as e:
             logger.error(f"Failed to write catalog file: {e}")
             raise
@@ -642,54 +694,67 @@ class BackupEngine:
 
         try:
             for tape_barcode, tape_files in tapes.items():
-                controller = self.tape_controller
-                if self.library_manager:
-                     found = self.library_manager.find_controller_for_tape(tape_barcode)
-                     if found: controller = found
-
-                controller.load_tape(tape_barcode)
-                mount_point = controller.mount_ltfs(tape_barcode)
+                session = TapeSession(
+                    self.tape_controller,
+                    tape_barcode,
+                    "health_check",
+                    f"health_check:{job_id}:{tape_barcode}",
+                    drive=0,
+                    library_manager=self.library_manager,
+                    detail=tape_barcode,
+                )
                 try:
-                    for file_entry in tape_files:
-                        checked += 1
-                        path_on_tape = file_entry.get('file_path_on_tape') or file_entry.get('file_path')
-                        if not path_on_tape:
-                            failures.append({'file': file_entry.get('file_path'), 'error': 'Missing tape path'})
-                            continue
-                        tape_path = os.path.join(mount_point, path_on_tape.lstrip('/'))
-                        if not os.path.exists(tape_path):
-                            failures.append({'file': file_entry.get('file_path'), 'error': 'Missing on tape'})
-                            continue
-                        expected_checksum = file_entry.get('checksum')
-                        if not expected_checksum:
-                            failures.append({'file': file_entry.get('file_path'), 'error': 'Missing checksum'})
-                            continue
-                        checksum_target = tape_path
-                        if compression and compression != 'none':
-                            try:
-                                checksum_target = self._decompress_file(tape_path, compression)
-                            except Exception as e:
-                                failures.append({'file': file_entry.get('file_path'), 'error': f'Decompression failed: {e}'})
+                    with session:
+                        mount_point = session.mount_point
+                        for file_entry in tape_files:
+                            checked += 1
+                            path_on_tape = file_entry.get('file_path_on_tape') or file_entry.get('file_path')
+                            if not path_on_tape:
+                                failures.append({'file': file_entry.get('file_path'), 'error': 'Missing tape path'})
                                 continue
-                        actual_checksum = self.calculate_checksum(checksum_target)
-                        if checksum_target != tape_path:
+                            tape_path = os.path.join(mount_point, path_on_tape.lstrip('/'))
+                            if not os.path.exists(tape_path):
+                                failures.append({'file': file_entry.get('file_path'), 'error': 'Missing on tape'})
+                                continue
+                            expected_checksum = file_entry.get('checksum')
+                            if not expected_checksum:
+                                failures.append({'file': file_entry.get('file_path'), 'error': 'Missing checksum'})
+                                continue
+                            checksum_target = tape_path
+                            temp_dir_ctx = None
+                            if compression and compression != 'none':
+                                temp_dir_ctx = tempfile.TemporaryDirectory(prefix='fossilsafe_hc_')
+                                try:
+                                    staged_hc = os.path.join(temp_dir_ctx.name, os.path.basename(tape_path))
+                                    shutil.copyfile(tape_path, staged_hc)
+                                    checksum_target = PayloadCodec.decompress_file(
+                                        staged_hc,
+                                        compression,
+                                        output_path=os.path.join(temp_dir_ctx.name, os.path.basename(tape_path) + '.decompressed'),
+                                        validate_magic=True,
+                                    )
+                                except Exception as e:
+                                    temp_dir_ctx.cleanup()
+                                    temp_dir_ctx = None
+                                    failures.append({'file': file_entry.get('file_path'), 'error': f'Decompression failed: {e}'})
+                                    continue
                             try:
-                                os.remove(checksum_target)
-                            except Exception:
-                                pass
-                        if actual_checksum != expected_checksum:
-                            failures.append({
-                                'file': file_entry.get('file_path'),
-                                'error': 'Checksum mismatch',
-                                'expected': expected_checksum,
-                                'actual': actual_checksum
-                            })
+                                actual_checksum = self.calculate_checksum(checksum_target)
+                            finally:
+                                if temp_dir_ctx is not None:
+                                    temp_dir_ctx.cleanup()
+                            if actual_checksum != expected_checksum:
+                                failures.append({
+                                    'file': file_entry.get('file_path'),
+                                    'error': 'Checksum mismatch',
+                                    'expected': expected_checksum,
+                                    'actual': actual_checksum
+                                })
                 finally:
-                    try:
-                        controller.unmount_ltfs(mount_point)
-                    except Exception:
-                        pass
-                    controller.unload_tape(drive=0)
+                    if session.unmount_error is not None:
+                        failures.append({'file': tape_barcode, 'error': f'Unmount failed: {session.unmount_error}'})
+                    if session.unload_error is not None:
+                        failures.append({'file': tape_barcode, 'error': f'Unload failed: {session.unload_error}'})
 
             results = {
                 'total_files': len(files),
@@ -1563,9 +1628,10 @@ class BackupEngine:
     
     def calculate_checksum(self, file_path: str, algorithm: str = 'sha256') -> str:
         """Calculate checksum of a file with chunked reading for large files"""
-        hasher = hashlib.new(algorithm)
-        
         try:
+            if algorithm.lower() == 'sha256':
+                return sha256_file(file_path, chunk_size=HASH_CHUNK_SIZE)
+            hasher = hashlib.new(algorithm)
             with open(file_path, 'rb') as f:
                 while True:
                     chunk = f.read(HASH_CHUNK_SIZE)
@@ -1699,8 +1765,18 @@ class BackupEngine:
                 selected_drive = None
                 iteration = 0
                 while selected_drive is None:
-                    # Determine candidate drives
-                    candidate_drives = list(self.drive_locks.keys()) or [0]
+                    # Determine candidate drives from library info (not empty drive_locks keys)
+                    drive_count = 1
+                    try:
+                        if self.tape_controller and hasattr(self.tape_controller, 'get_library_info'):
+                            lib_info = self.tape_controller.get_library_info() or {}
+                            if isinstance(lib_info, dict) and lib_info.get('drives'):
+                                drive_count = max(1, int(lib_info['drives']))
+                    except Exception:
+                        drive_count = 1
+                    candidate_drives = list(self.drive_locks.keys()) or list(range(drive_count))
+                    for d_idx in candidate_drives:
+                        self.drive_locks.setdefault(d_idx, threading.Lock())
                     
                     # Prefer drives that already have matching tape mounted to minimize mechanical wear
                     optimal_drives = []
@@ -1842,119 +1918,184 @@ class BackupEngine:
         if encryption == 'software':
             raise ValueError("Software encryption is not supported with TAR multi-tape spanning")
 
+        from contextlib import nullcontext
+
         temp_list = None
         tar_log_path = None
-        try:
-            # 1. Prepare file list for tar
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.list', delete=False) as f:
-                for file_info in file_list:
-                    # In this mode, we expect source_path to be the local mount point of the source
-                    f.write(file_info['path'] + '\n')
-                temp_list = f.name
-            
-            # 2. Resolve drive device for tar
-            device = "/dev/nst0" # Fallback
-            if hasattr(self.tape_controller, '_get_device'):
-                device = self.tape_controller._get_device(drive)
-            elif hasattr(self.tape_controller, 'get_drive_device'):
-                device = self.tape_controller.get_drive_device(drive)
-            
-            # 3. Build tar command
-            extra_args = []
-            if compression == 'zstd':
-                extra_args.extend(['-I', 'zstd'])
-            elif compression == 'lz4':
-                extra_args.extend(['-I', 'lz4'])
-            elif compression == 'gzip':
-                extra_args.append('-z')
-            
-            cmd = self.spanning_manager.build_tar_command(
-                job_id, device, temp_list, extra_args
+        hw_enc_enabled = False
+        session = (
+            TapeSession(
+                self.tape_controller,
+                tapes[0],
+                "backup",
+                job_id,
+                drive=drive,
+                library_manager=self.library_manager,
+                detail=tapes[0],
+                mount=False,
+                existing_reservation_owner=job_id,
             )
-            
-            self.db.add_job_log(job_id, "info", f"Executing tar spanning command: {' '.join(cmd)}")
-            
-            # 4. Execute tar with file-backed output to avoid undrained PIPE deadlocks
-            with tempfile.NamedTemporaryFile(mode='w+', prefix=f'fossilsafe_tar_{job_id}_', suffix='.log', delete=False) as log_f:
-                tar_log_path = log_f.name
-                process = subprocess.Popen(
-                    cmd,
-                    stdout=log_f,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    cwd=source_path
-                )
-            
-            # Monitor progress
-            while process.poll() is None:
-                # Check for cancellation
-                if self.cancel_flags.get(job_id) and self.cancel_flags[job_id].is_set():
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                    self.spanning_manager.fail_session(job_id, "Cancelled by user")
-                    return False
-                
-                # Check for pause
-                if self.pause_flags.get(job_id) and self.pause_flags[job_id].is_set():
-                    process.send_signal(signal.SIGSTOP)
-                    while self.pause_flags[job_id].is_set() and not self.cancel_flags[job_id].is_set():
-                        time.sleep(1)
-                    process.send_signal(signal.SIGCONT)
+            if tapes
+            else None
+        )
+        controller = session.controller if session else self.tape_controller
+        try:
+            with (session if session is not None else nullcontext()):
+                if session is not None:
+                    controller = session.controller
+                try:
+                    if encryption == 'hardware' and hasattr(controller, 'enable_hardware_encryption'):
+                        if not controller.enable_hardware_encryption(drive=drive):
+                            raise RuntimeError(f"Failed to enable hardware encryption on drive {drive}")
+                        hw_enc_enabled = True
+                        self._verify_hw_encryption_if_available(controller, drive, job_id)
 
-                # Check spanning status
-                status = self.spanning_manager.get_session_status(job_id)
-                if status and status.get('state') == 'failed':
-                    process.terminate()
-                    return False
-                
-                time.sleep(1)
-            
-            if process.returncode != 0:
-                stderr = ""
-                if tar_log_path and os.path.exists(tar_log_path):
+                    # 1. Prepare file list for tar
+                    with tempfile.NamedTemporaryFile(mode='w', suffix='.list', delete=False) as f:
+                        for file_info in file_list:
+                            # In this mode, we expect source_path to be the local mount point of the source
+                            f.write(file_info['path'] + '\n')
+                        temp_list = f.name
+
+                    # 2. Resolve drive device for tar
+                    device = "/dev/nst0"  # Fallback
+                    if hasattr(controller, '_get_device'):
+                        device = controller._get_device(drive)
+                    elif hasattr(controller, 'get_drive_device'):
+                        device = controller.get_drive_device(drive)
+
+                    # 3. Build tar command
+                    extra_args = []
+                    if compression == 'zstd':
+                        extra_args.extend(['-I', 'zstd'])
+                    elif compression == 'lz4':
+                        extra_args.extend(['-I', 'lz4'])
+                    elif compression == 'gzip':
+                        extra_args.append('-z')
+
+                    cmd = self.spanning_manager.build_tar_command(
+                        job_id, device, temp_list, extra_args
+                    )
+
+                    self.db.add_job_log(job_id, "info", f"Executing tar spanning command: {' '.join(cmd)}")
+
+                    # 4. Execute tar in its own process group with file-backed output to avoid PIPE deadlocks
+                    with tempfile.NamedTemporaryFile(mode='w+', prefix=f'fossilsafe_tar_{job_id}_', suffix='.log', delete=False) as log_f:
+                        tar_log_path = log_f.name
+                        process = subprocess.Popen(
+                            cmd,
+                            stdout=log_f,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            cwd=source_path,
+                            start_new_session=True,
+                        )
+
+                    # Monitor progress
+                    while process.poll() is None:
+                        # Check for cancellation
+                        if self.cancel_flags.get(job_id) and self.cancel_flags[job_id].is_set():
+                            try:
+                                os.killpg(process.pid, signal.SIGTERM)
+                            except OSError:
+                                process.terminate()
+                            try:
+                                process.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                try:
+                                    os.killpg(process.pid, signal.SIGKILL)
+                                except OSError:
+                                    process.kill()
+                                process.wait(timeout=5)
+                            self.spanning_manager.fail_session(job_id, "Cancelled by user")
+                            return False
+
+                        # Check for pause
+                        if self.pause_flags.get(job_id) and self.pause_flags[job_id].is_set():
+                            try:
+                                os.killpg(process.pid, signal.SIGSTOP)
+                            except OSError:
+                                process.send_signal(signal.SIGSTOP)
+                            while self.pause_flags[job_id].is_set() and not self.cancel_flags[job_id].is_set():
+                                time.sleep(1)
+                            try:
+                                os.killpg(process.pid, signal.SIGCONT)
+                            except OSError:
+                                process.send_signal(signal.SIGCONT)
+
+                        # Check spanning status
+                        status = self.spanning_manager.get_session_status(job_id)
+                        if status and status.get('state') == 'failed':
+                            try:
+                                os.killpg(process.pid, signal.SIGTERM)
+                            except OSError:
+                                process.terminate()
+                            return False
+
+                        time.sleep(1)
+
+                    if process.returncode != 0:
+                        stderr = ""
+                        if tar_log_path and os.path.exists(tar_log_path):
+                            try:
+                                with open(tar_log_path, 'r', errors='replace') as lf:
+                                    stderr = lf.read()[-4000:]
+                            except Exception:
+                                pass
+                        error_msg = f"tar failed with code {process.returncode}: {stderr}"
+                        self.db.add_job_log(job_id, "error", error_msg)
+                        self.spanning_manager.fail_session(job_id, error_msg)
+                        return False
+
+                    # 5. Mark session complete
+                    self.spanning_manager.complete_session(job_id)
+                    self.db.add_job_log(job_id, "info", "Tar-based spanning backup completed successfully")
+
+                    # 6. Record processed files in database catalog
                     try:
-                        with open(tar_log_path, 'r', errors='replace') as lf:
-                            stderr = lf.read()[-4000:]
-                    except Exception:
-                        pass
-                error_msg = f"tar failed with code {process.returncode}: {stderr}"
-                self.db.add_job_log(job_id, "error", error_msg)
-                self.spanning_manager.fail_session(job_id, error_msg)
-                return False
-            
-            # 5. Mark session complete
-            self.spanning_manager.complete_session(job_id)
-            self.db.add_job_log(job_id, "info", "Tar-based spanning backup completed successfully")
-            
-            # 6. Record processed files in database catalog
-            try:
-                archived_records = []
-                primary_tape = tapes[0] if tapes else "UNKNOWN"
-                for f_info in file_list:
-                    f_path = f_info.get('path', '')
-                    archived_records.append({
-                        'job_id': job_id,
-                        'tape_barcode': primary_tape,
-                        'file_path': os.path.join(source_path, f_path),
-                        'file_name': os.path.basename(f_path),
-                        'file_size': f_info.get('size', 0),
-                        'file_path_on_tape': f_path,
-                        'checksum': f_info.get('checksum', ''),
-                        'tape_position': 0,
-                        'backup_set_id': backup_set_id,
-                        'file_mtime': f_info.get('mtime'),
-                    })
-                if archived_records:
-                    self.db.batch_insert_archived_files(archived_records)
-                    self.db.add_job_log(job_id, "info", f"Cataloged {len(archived_records)} files into database")
-            except Exception as catalog_err:
-                self.db.add_job_log(job_id, "warning", f"Failed to catalog files: {catalog_err}")
+                        archived_records = []
+                        primary_tape = tapes[0] if tapes else "UNKNOWN"
+                        for f_info in file_list:
+                            f_path = f_info.get('path', '')
+                            archived_records.append({
+                                'job_id': job_id,
+                                'tape_barcode': primary_tape,
+                                'file_path': os.path.join(source_path, f_path),
+                                'file_name': os.path.basename(f_path),
+                                'file_size': f_info.get('size', 0),
+                                'file_path_on_tape': f_path,
+                                'checksum': f_info.get('checksum', ''),
+                                'tape_position': 0,
+                                'backup_set_id': backup_set_id,
+                                'file_mtime': f_info.get('mtime'),
+                            })
+                        if archived_records:
+                            self.db.batch_insert_archived_files(archived_records)
+                            self.db.add_job_log(job_id, "info", f"Cataloged {len(archived_records)} files into database")
+                    except Exception as catalog_err:
+                        self.db.add_job_log(job_id, "warning", f"Failed to catalog files: {catalog_err}")
+                finally:
+                    if hw_enc_enabled and hasattr(controller, 'disable_hardware_encryption'):
+                        try:
+                            controller.disable_hardware_encryption(drive=drive)
+                        except Exception as enc_err:
+                            logger.error(f"Failed to disable hardware encryption after tar job {job_id}: {enc_err}")
+
+            if session is not None:
+                cleanup_errors = []
+                if session.unmount_error is not None:
+                    cleanup_errors.append(f"unmount failed: {session.unmount_error}")
+                if session.unload_error is not None:
+                    cleanup_errors.append(f"unload failed: {session.unload_error}")
+                if cleanup_errors:
+                    error_msg = f"Tape cleanup failed after tar job {job_id}: {'; '.join(cleanup_errors)}"
+                    logger.error(error_msg)
+                    self.db.add_job_log(job_id, "error", error_msg)
+                    if self.spanning_manager:
+                        self.spanning_manager.fail_session(job_id, error_msg)
+                    return False
 
             return True
-            
         except Exception as e:
             logger.exception(f"Error in _backup_with_tar for job {job_id}")
             self.db.add_job_log(job_id, "error", f"Spanning backup exception: {e}")
@@ -1962,6 +2103,10 @@ class BackupEngine:
                 self.spanning_manager.fail_session(job_id, str(e))
             return False
         finally:
+            if session is not None and session.unmount_error is not None:
+                logger.error(f"Failed to unmount tape after tar job {job_id}: {session.unmount_error}")
+            if session is not None and session.unload_error is not None:
+                logger.error(f"Failed to unload tape after tar job {job_id}: {session.unload_error}")
             if self.spanning_manager and hasattr(self.spanning_manager, 'cleanup_job_artifacts'):
                 try:
                     self.spanning_manager.cleanup_job_artifacts(job_id)
@@ -1980,6 +2125,8 @@ class BackupEngine:
         smb_path = ''
         source_type = 'smb'
         source = None
+        from backend.utils.bandwidth import BandwidthLimiter
+        bandwidth_limiter = BandwidthLimiter.from_mibps(job.get('bandwidth_limit_mibps'))
 
         if source_id and self.source_manager:
             source = self.source_manager.get_source(source_id, include_password=True)
@@ -2003,6 +2150,11 @@ class BackupEngine:
         
         if source_type == 'smb' and self.smb_client:
              smb_path = self.smb_client._normalize_path(smb_path)
+        elif source_type == 'local':
+            from backend.utils.validation import validate_local_path
+            valid, path_err = validate_local_path(smb_path)
+            if not valid:
+                raise PermissionError(path_err or f"Restricted local source path: {smb_path}")
         
         tapes = json.loads(job.get('tapes', '[]')) if isinstance(job.get('tapes'), str) else job.get('tapes', [])
         verify = job.get('verify', True)
@@ -2047,15 +2199,23 @@ class BackupEngine:
         elif source_type == 'nfs':
             credentials = {} # NFS usually authenticated via IP/Host or mount options
         elif (source_type == 'rsync' or source_type == 'ssh'):
+            from backend.sources.rsync_source import RsyncSource
+            norm = RsyncSource.normalize_config(source or {})
             credentials = {
-                'username': source.get('username'),
-                'host': source.get('host'),
-                'port': source.get('port', 22),
-                'path': source.get('path', '')
+                'username': norm['user'],
+                'host': norm['host'],
+                'port': norm['port'],
+                'path': norm['path'],
             }
-        elif source_type == 's3':
+        elif source_type in ('s3', 'b2'):
+            cfg = dict((source or {}).get('config_secret') or {})
+            if (source or {}).get('s3_bucket') and not cfg.get('bucket'):
+                cfg['bucket'] = source['s3_bucket']
+            if (source or {}).get('s3_region') and not cfg.get('region'):
+                cfg['region'] = source['s3_region']
             credentials = {
-                's3_bucket': source.get('s3_bucket')
+                's3_bucket': (source or {}).get('s3_bucket'),
+                'rclone_config': cfg,
             }
         else:
             raise Exception(f"Source type '{source_type}' not supported for backups")
@@ -2108,6 +2268,11 @@ class BackupEngine:
                     source_type=source_type,
                     source=source
                 )
+                from backend.utils.glob_filter import should_include_path, validate_glob_patterns
+                inc_pats = validate_glob_patterns(job.get('include_patterns') or (source or {}).get('include_patterns'))
+                exc_pats = validate_glob_patterns(job.get('exclude_patterns') or (source or {}).get('exclude_patterns'))
+                if inc_pats or exc_pats:
+                    files = [f for f in files if should_include_path(f.get('path', ''), inc_pats, exc_pats)]
                 progress.total_files = len(files)
                 progress.total_bytes = sum(f.get('size', 0) for f in files)
             except RuntimeError as e:
@@ -2286,8 +2451,8 @@ class BackupEngine:
                     )
                 return
 
-            # Sort files by size for better tape packing
-            files_to_backup.sort(key=lambda f: f.get('size', 0), reverse=True)
+            # Deterministic packing order: largest first, tie-break by relative path
+            files_to_backup.sort(key=lambda f: (-int(f.get('size', 0) or 0), str(f.get('path', ''))))
 
             # Resume handling
             resume_state = resume_state or {}
@@ -2401,6 +2566,8 @@ class BackupEngine:
                 tape_used_measured = False
                 tape_written_files: List[Dict] = []
                 volume_full = False
+                cleanup_ok = True
+                session = None
 
                 try:
                     # Verify cartridge selection & reservation ownership before hardware load
@@ -2438,35 +2605,331 @@ class BackupEngine:
                             current_tape_idx += 1
                             continue
 
-                    # Resolve controller for this tape
-                    controller = self.tape_controller
-                    if self.library_manager:
-                        found = self.library_manager.find_controller_for_tape(tape_barcode)
-                        if found:
-                            controller = found
+                    session = TapeSession(
+                        self.tape_controller,
+                        tape_barcode,
+                        "backup",
+                        job_id,
+                        drive=drive,
+                        library_manager=self.library_manager,
+                        detail=tape_barcode,
+                        mount=False,
+                        existing_reservation_owner=job_id,
+                    )
 
-                    # Load tape
                     try:
-                        load_res = controller.load_tape(tape_barcode, drive)
-                        if load_res is False:
-                            raise RuntimeError(f"load_tape returned False for {tape_barcode}")
-                        tape_loaded = True
-                        handled_tapes.add(tape_barcode)
-                        self.db.update_tape_status(tape_barcode, 'in_use')
+                        with session:
+                            controller = session.controller
+                            tape_loaded = True
+                            handled_tapes.add(tape_barcode)
+                            self.db.update_tape_status(tape_barcode, 'in_use')
 
-                        if hasattr(controller, '_get_mounted_tape'):
-                            mounted_bc = controller._get_mounted_tape(drive)
-                            if isinstance(mounted_bc, str) and mounted_bc.strip() and mounted_bc.strip() != str(tape_barcode).strip():
-                                raise RuntimeError(
-                                    f"Drive {drive} mounted unexpected cartridge '{mounted_bc}' instead of '{tape_barcode}'"
-                                )
+                            hw_enc_enabled = False
+                            try:
+                                if hasattr(controller, '_get_mounted_tape'):
+                                    mounted_bc = controller._get_mounted_tape(drive)
+                                    if isinstance(mounted_bc, str) and mounted_bc.strip() and mounted_bc.strip() != str(tape_barcode).strip():
+                                        raise RuntimeError(
+                                            f"Drive {drive} mounted unexpected cartridge '{mounted_bc}' instead of '{tape_barcode}'"
+                                        )
 
-                        # Enable Hardware Encryption if requested
-                        if encryption == 'hardware':
-                            self.db.add_job_log(job_id, "info", f"Enabling hardware encryption for tape {tape_barcode}")
-                            success = controller.enable_hardware_encryption(drive=drive)
-                            if not success:
-                                raise Exception(f"Failed to enable hardware encryption on drive {drive}")
+                                # Enable Hardware Encryption if requested
+                                if encryption == 'hardware':
+                                    self.db.add_job_log(job_id, "info", f"Enabling hardware encryption for tape {tape_barcode}")
+                                    success = controller.enable_hardware_encryption(drive=drive)
+                                    if not success:
+                                        raise Exception(f"Failed to enable hardware encryption on drive {drive}")
+                                    hw_enc_enabled = True
+                                    self._verify_hw_encryption_if_available(controller, drive, job_id)
+
+                                # Mount LTFS
+                                try:
+                                    mount_point = session.mount_volume()
+                                    if hasattr(controller, '_get_mounted_tape'):
+                                        mounted_bc = controller._get_mounted_tape(drive)
+                                        if isinstance(mounted_bc, str) and mounted_bc.strip() and mounted_bc.strip() != str(tape_barcode).strip():
+                                            raise RuntimeError(
+                                                f"Drive {drive} mounted unexpected cartridge '{mounted_bc}' instead of '{tape_barcode}'"
+                                            )
+                                except Exception as e:
+                                    self.db.add_job_log(job_id, "error", f"Tape mount failed for {tape_barcode}: {e}")
+                                    progress.errors.append({
+                                        'type': 'mount',
+                                        'tape': tape_barcode,
+                                        'error': str(e)
+                                    })
+                                    current_tape_idx += 1
+                                    continue
+
+                                portable_recovery.validate_existing(Path(mount_point), tape_barcode)
+                                # Measure actual LTFS volume capacity and free space
+                                tape_info = self.db.get_tape(tape_barcode)
+                                tape_capacity = tape_info.get('capacity_bytes', 0) if tape_info else 0
+                                tape_used = tape_info.get('used_bytes', 0) if tape_info else 0
+                                try:
+                                    if mount_point and os.path.exists(mount_point):
+                                        st = os.statvfs(mount_point)
+                                        measured_total = int(st.f_frsize * st.f_blocks)
+                                        measured_avail = int(st.f_frsize * st.f_bavail)
+                                        measured_used = max(0, measured_total - measured_avail)
+                                        if measured_total > 0:
+                                            tape_capacity = measured_total
+                                            tape_used = measured_used
+                                            tape_used_measured = True
+                                            try:
+                                                self.db.execute(
+                                                    "UPDATE tapes SET capacity_bytes = ? WHERE barcode = ?",
+                                                    (measured_total, tape_barcode),
+                                                )
+                                                self.db.commit()
+                                            except Exception:
+                                                pass
+                                except Exception as stat_err:
+                                    logger.warning(f"statvfs failed for {mount_point}: {stat_err}")
+
+                                tape_available = self._usable_bytes(tape_capacity, tape_used)
+                                self.db.add_job_log(job_id, "info", f"Tape {tape_barcode}: capacity={tape_capacity}, used={tape_used}, available={tape_available}")
+                                if tape_available <= 0:
+                                    err_msg = f"No usable tape capacity available on {tape_barcode} (capacity={tape_capacity}, used={tape_used})"
+                                    self.db.add_job_log(job_id, "error", err_msg)
+                                    progress.errors.append({'type': 'no_capacity', 'tape': tape_barcode, 'error': err_msg})
+                                    current_tape_idx += 1
+                                    continue
+
+                                if resume_state and tape_barcode == resume_current_tape:
+                                    try:
+                                        tape_bytes_written = self.db.get_archived_size_for_job_tape(
+                                            job_id,
+                                            tape_barcode
+                                        )
+                                    except Exception as e:
+                                        logger.warning(f"Failed to read resume tape usage: {e}")
+
+                                # Backup files to this tape
+                                consecutive_error_msg = None
+                                consecutive_error_count = 0
+                                while file_idx < len(files_to_backup) and tape_bytes_written < tape_available:
+                                    file_info = files_to_backup[file_idx]
+                                    file_path = file_info.get('path', '')
+                                    file_size = file_info.get('size', 0)
+
+                                    # Check if file fits on current tape
+                                    if file_size > tape_available - tape_bytes_written:
+                                        # Try next file or move to next tape
+                                        if file_size > tape_available and current_tape_idx + 1 == len(tapes):
+                                            # File too large for any single tape? Split needed
+                                            err_entry = {
+                                                'type': 'file_too_large',
+                                                'file': file_path,
+                                                'path': file_path,
+                                                'size': file_size,
+                                                'error': 'File exceeds available tape capacity',
+                                            }
+                                            progress.errors.append(err_entry)
+                                            failed_files.append(err_entry)
+                                            file_idx += 1
+                                            continue
+                                        else:
+                                            # Switch to next tape
+                                            break
+
+                                    # Check for cancel/pause
+                                    if self.cancel_flags[job_id].is_set():
+                                        break
+
+                                    while self.pause_flags[job_id].is_set():
+                                        if self.cancel_flags[job_id].is_set():
+                                            break
+                                        time.sleep(1)
+
+                                    if self.cancel_flags[job_id].is_set():
+                                        break
+
+                                    # Backup the file
+                                    progress.current_file = file_path
+                                    self.db.add_job_log(job_id, "info", f"Backing up file {file_idx+1}/{len(files_to_backup)}: {file_path} ({file_size} bytes)")
+                                    self._emit_job_update(job_id, 'running', f'Backing up: {file_path}')
+
+                                    abort_tape_errors = False
+                                    try:
+                                        # Preserve earlier snapshots and reserve catalog paths.
+                                        stored = file_path
+                                        if (Path(file_path).parts[0].startswith('FOSSILSAFE_')
+                                                or os.path.lexists(Path(mount_point) / file_path)):
+                                            stored = f"FOSSILSAFE_VERSIONS/{run_id}/{file_path}"
+                                        file_info['storage_path'] = stored
+                                        success, checksum, tape_position = self._backup_single_file(
+                                            job_id, file_info, smb_path, credentials,
+                                            mount_point, verify, compression, encryption, encryption_password, source_type,
+                                            throttle=bandwidth_limiter,
+                                        )
+
+                                        if success:
+                                            consecutive_error_msg = None
+                                            consecutive_error_count = 0
+                                            tape_written_files.append({
+                                                'path': file_path,
+                                                'file_path_on_tape': stored,
+                                                'stored_sha256': file_info.get('stored_sha256'),
+                                                'size': file_size,
+                                                'checksum': checksum,
+                                                'mtime': file_info.get('mtime'),
+                                                'tape_position': tape_position,
+                                                **({'mode': int(file_info['mode'])} if file_info.get('mode') is not None else {}),
+                                            })
+
+                                            self.db.add_job_log(job_id, "info", f"Payload {file_path} written, catalog pending. Tape pos: {tape_position}")
+                                            tape_bytes_written += file_size
+                                            progress.processed_files += 1
+                                            progress.processed_bytes += file_size
+
+                                            # Update job progress regularly
+                                            if progress.processed_files % 10 == 0:
+                                                self._update_progress(job_id)
+                                        else:
+                                            err_str = str(checksum or '')
+                                            self.db.add_job_log(job_id, "error", f"Backup failed for {file_path}: {checksum}")
+                                            err_entry = {
+                                                'type': 'backup_failed',
+                                                'file': file_path,
+                                                'path': file_path,
+                                                'size': file_size,
+                                                'error': checksum,
+                                            }
+                                            progress.errors.append(err_entry)
+                                            failed_files.append(err_entry)
+                                            if err_str == consecutive_error_msg:
+                                                consecutive_error_count += 1
+                                            else:
+                                                consecutive_error_msg = err_str
+                                                consecutive_error_count = 1
+                                            if consecutive_error_count >= 5:
+                                                self.db.add_job_log(job_id, "error", f"Aborting tape {tape_barcode} after {consecutive_error_count} consecutive identical write errors: {err_str}")
+                                                abort_tape_errors = True
+
+                                    except _VolumeFull as exc:
+                                        volume_full = True
+                                        self.db.add_job_log(job_id, "warning",
+                                            f"Volume {tape_barcode} cannot fit {file_path} ({exc}). Finalizing before retry.")
+                                        break  # Keep file_idx on the unwritten file.
+                                    except Exception as e:
+                                        err_str = str(e)
+                                        logger.exception(f"Exception during backup of {file_path}")
+                                        self.db.add_job_log(job_id, "error", f"Exception backing up {file_path}: {e}")
+                                        err_entry = {
+                                            'type': 'backup_exception',
+                                            'file': file_path,
+                                            'path': file_path,
+                                            'size': file_size,
+                                            'error': err_str,
+                                        }
+                                        progress.errors.append(err_entry)
+                                        failed_files.append(err_entry)
+                                        if err_str == consecutive_error_msg:
+                                            consecutive_error_count += 1
+                                        else:
+                                            consecutive_error_msg = err_str
+                                            consecutive_error_count = 1
+                                        if consecutive_error_count >= 5:
+                                            self.db.add_job_log(job_id, "error", f"Aborting tape {tape_barcode} after {consecutive_error_count} consecutive identical write errors: {err_str}")
+                                            abort_tape_errors = True
+
+                                    file_idx += 1
+                                    if abort_tape_errors:
+                                        break
+
+                                    # Update progress
+                                    self._update_progress(job_id)
+
+                                # Sequential end-of-tape verification BEFORE catalog write and unmount
+                                verify_failed = []
+                                if verify and mount_point and tape_written_files and not self.cancel_flags[job_id].is_set():
+                                    self._emit_job_update(job_id, 'running', f'Verifying {len(tape_written_files)} file(s) on {tape_barcode}...')
+                                    verify_failed = self._verify_tape_contents(
+                                        job_id=job_id,
+                                        tape_barcode=tape_barcode,
+                                        mount_point=mount_point,
+                                        written_files=tape_written_files,
+                                        compression=compression,
+                                        encryption=encryption,
+                                        encryption_password=encryption_password,
+                                    )
+                                if verify_failed:
+                                    failed_set = {f['path'] for f in verify_failed}
+                                    for bad in list(tape_written_files):
+                                        if bad['path'] in failed_set:
+                                            bad_rel = bad.get('file_path_on_tape') or bad['path']
+                                            bad_size = int(bad.get('size', 0) or 0)
+                                            progress.processed_files = max(0, progress.processed_files - 1)
+                                            progress.processed_bytes = max(0, progress.processed_bytes - bad_size)
+                                            tape_bytes_written = max(0, tape_bytes_written - bad_size)
+                                            try:
+                                                bad_full = os.path.join(mount_point, bad_rel.lstrip('/'))
+                                                if os.path.isfile(bad_full) and not os.path.islink(bad_full):
+                                                    os.unlink(bad_full)
+                                            except OSError:
+                                                pass
+                                    tape_written_files = [f for f in tape_written_files if f['path'] not in failed_set]
+                                    succeeded_paths.difference_update(failed_set)
+                                    progress.errors.extend(verify_failed)
+                                    failed_files.extend(verify_failed)
+                                # Write per-job catalog to tape BEFORE unmounting
+                                # Skip publishing unverified payloads if cancelled mid-tape on a verify=True job.
+                                if self.cancel_flags[job_id].is_set() and verify:
+                                    tape_written_files = []
+                                if mount_point and tape_written_files:
+                                    try:
+                                        tape_manifest = {
+                                            "run_id": run_id,
+                                            "previous_volumes": volumes,
+                                            "final_volume": file_idx >= len(files_to_backup) and not self.cancel_flags[job_id].is_set(),
+                                            "partial_failures": len(failed_files),
+                                            "next_candidate": tapes[current_tape_idx+1] if current_tape_idx+1 < len(tapes) else None,
+                                            "inherited_files": [
+                                                {"path": f["path"], "checksum": f["checksum"], "size": f.get("size")}
+                                                for f in plan.get("skipped", [])
+                                            ],
+                                            "job_id": job_id,
+                                            "backup_set_id": backup_set_id,
+                                            "sources": [smb_path],
+                                            "backup_mode": backup_mode,
+                                            "generated": datetime.utcnow().isoformat() + "Z",
+                                            "total_files": len(tape_written_files),
+                                            "total_bytes": sum(int(f.get("size", 0) or 0) for f in tape_written_files),
+                                            "files": tape_written_files,
+                                        }
+                                        tape_map_for_tape = {
+                                            tape_barcode: {
+                                                "files": tape_written_files,
+                                                "total_bytes": tape_manifest["total_bytes"],
+                                            }
+                                        }
+                                        digest = self._write_tape_catalog(
+                                            job_id,
+                                            tape_manifest,
+                                            tape_map_for_tape,
+                                            tape_barcode=tape_barcode,
+                                            mount_point=mount_point,
+                                        )
+                                        volumes.append({'barcode': tape_barcode, 'hash': digest})
+                                    except Exception as cat_err:
+                                        logger.error(f"Failed to write signed on-tape catalog for {tape_barcode}: {cat_err}")
+                                        self.db.add_job_log(job_id, "error", f"Catalog write/signing failed on {tape_barcode}: {cat_err}")
+                                        catalog_or_integrity_failed = True
+                                        progress.errors.append({
+                                            'type': 'catalog',
+                                            'tape': tape_barcode,
+                                            'error': str(cat_err),
+                                        })
+                            finally:
+                                if hw_enc_enabled:
+                                    try:
+                                        self.db.add_job_log(job_id, "info", f"Disabling hardware encryption after job on drive {drive}")
+                                        controller.disable_hardware_encryption(drive=drive)
+                                    except Exception as e:
+                                        cleanup_ok = False
+                                        logger.error(f"Failed to disable hardware encryption on {tape_barcode}: {e}")
+                                        progress.errors.append({'type': 'cleanup', 'tape': tape_barcode, 'error': str(e)})
                     except Exception as e:
                         self.db.add_job_log(job_id, "error", f"Tape load failed for {tape_barcode}: {e}")
                         progress.errors.append({
@@ -2476,302 +2939,20 @@ class BackupEngine:
                         })
                         current_tape_idx += 1
                         continue
-
-                    # Mount LTFS
-                    try:
-                        mount_point = controller.mount_ltfs(tape_barcode, drive)
-                        if not mount_point:
-                            raise RuntimeError(f"mount_ltfs returned empty mount point for {tape_barcode}")
-                        if hasattr(controller, '_get_mounted_tape'):
-                            mounted_bc = controller._get_mounted_tape(drive)
-                            if isinstance(mounted_bc, str) and mounted_bc.strip() and mounted_bc.strip() != str(tape_barcode).strip():
-                                raise RuntimeError(
-                                    f"Drive {drive} mounted unexpected cartridge '{mounted_bc}' instead of '{tape_barcode}'"
-                                )
-                    except Exception as e:
-                        self.db.add_job_log(job_id, "error", f"Tape mount failed for {tape_barcode}: {e}")
-                        progress.errors.append({
-                            'type': 'mount',
-                            'tape': tape_barcode,
-                            'error': str(e)
-                        })
-                        current_tape_idx += 1
-                        continue
-
-                    portable_recovery.validate_existing(Path(mount_point), tape_barcode)
-                    # Measure actual LTFS volume capacity and free space
-                    tape_info = self.db.get_tape(tape_barcode)
-                    tape_capacity = tape_info.get('capacity_bytes', 0) if tape_info else 0
-                    tape_used = tape_info.get('used_bytes', 0) if tape_info else 0
-                    try:
-                        if mount_point and os.path.exists(mount_point):
-                            st = os.statvfs(mount_point)
-                            measured_total = int(st.f_frsize * st.f_blocks)
-                            measured_avail = int(st.f_frsize * st.f_bavail)
-                            measured_used = max(0, measured_total - measured_avail)
-                            if measured_total > 0:
-                                tape_capacity = measured_total
-                                tape_used = measured_used
-                                tape_used_measured = True
-                                try:
-                                    self.db.execute(
-                                        "UPDATE tapes SET capacity_bytes = ? WHERE barcode = ?",
-                                        (measured_total, tape_barcode),
-                                    )
-                                    self.db.commit()
-                                except Exception:
-                                    pass
-                    except Exception as stat_err:
-                        logger.warning(f"statvfs failed for {mount_point}: {stat_err}")
-
-                    tape_available = self._usable_bytes(tape_capacity, tape_used)
-                    self.db.add_job_log(job_id, "info", f"Tape {tape_barcode}: capacity={tape_capacity}, used={tape_used}, available={tape_available}")
-                    if tape_available <= 0:
-                        err_msg = f"No usable tape capacity available on {tape_barcode} (capacity={tape_capacity}, used={tape_used})"
-                        self.db.add_job_log(job_id, "error", err_msg)
-                        progress.errors.append({'type': 'no_capacity', 'tape': tape_barcode, 'error': err_msg})
-                        current_tape_idx += 1
-                        continue
-
-                    if resume_state and tape_barcode == resume_current_tape:
-                        try:
-                            tape_bytes_written = self.db.get_archived_size_for_job_tape(
-                                job_id,
-                                tape_barcode
-                            )
-                        except Exception as e:
-                            logger.warning(f"Failed to read resume tape usage: {e}")
-
-                    # Backup files to this tape
-                    consecutive_error_msg = None
-                    consecutive_error_count = 0
-                    while file_idx < len(files_to_backup) and tape_bytes_written < tape_available:
-                        file_info = files_to_backup[file_idx]
-                        file_path = file_info.get('path', '')
-                        file_size = file_info.get('size', 0)
-
-                        # Check if file fits on current tape
-                        if file_size > tape_available - tape_bytes_written:
-                            # Try next file or move to next tape
-                            if file_size > tape_available and current_tape_idx + 1 == len(tapes):
-                                # File too large for any single tape? Split needed
-                                err_entry = {
-                                    'type': 'file_too_large',
-                                    'file': file_path,
-                                    'path': file_path,
-                                    'size': file_size,
-                                    'error': 'File exceeds available tape capacity',
-                                }
-                                progress.errors.append(err_entry)
-                                failed_files.append(err_entry)
-                                file_idx += 1
-                                continue
-                            else:
-                                # Switch to next tape
-                                break
-
-                        # Check for cancel/pause
-                        if self.cancel_flags[job_id].is_set():
-                            break
-
-                        while self.pause_flags[job_id].is_set():
-                            if self.cancel_flags[job_id].is_set():
-                                break
-                            time.sleep(1)
-
-                        if self.cancel_flags[job_id].is_set():
-                            break
-
-                        # Backup the file
-                        progress.current_file = file_path
-                        self.db.add_job_log(job_id, "info", f"Backing up file {file_idx+1}/{len(files_to_backup)}: {file_path} ({file_size} bytes)")
-                        self._emit_job_update(job_id, 'running', f'Backing up: {file_path}')
-
-                        abort_tape_errors = False
-                        try:
-                            # Preserve earlier snapshots and reserve catalog paths.
-                            stored = file_path
-                            if (Path(file_path).parts[0].startswith('FOSSILSAFE_')
-                                    or os.path.lexists(Path(mount_point) / file_path)):
-                                stored = f"FOSSILSAFE_VERSIONS/{run_id}/{file_path}"
-                            file_info['storage_path'] = stored
-                            success, checksum, tape_position = self._backup_single_file(
-                                job_id, file_info, smb_path, credentials,
-                                mount_point, verify, compression, encryption, encryption_password, source_type
-                            )
-
-                            if success:
-                                consecutive_error_msg = None
-                                consecutive_error_count = 0
-                                tape_written_files.append({
-                                    'path': file_path,
-                                    'file_path_on_tape': stored,
-                                    'stored_sha256': file_info.get('stored_sha256'),
-                                    'size': file_size,
-                                    'checksum': checksum,
-                                    'mtime': file_info.get('mtime'),
-                                    'tape_position': tape_position,
-                                    **({'mode': int(file_info['mode'])} if file_info.get('mode') is not None else {}),
-                                })
-
-                                self.db.add_job_log(job_id, "info", f"Payload {file_path} written, catalog pending. Tape pos: {tape_position}")
-                                tape_bytes_written += file_size
-                                progress.processed_files += 1
-                                progress.processed_bytes += file_size
-                                
-                                # Update job progress regularly
-                                if progress.processed_files % 10 == 0:
-                                    self._update_progress(job_id)
-                            else:
-                                err_str = str(checksum or '')
-                                self.db.add_job_log(job_id, "error", f"Backup failed for {file_path}: {checksum}")
-                                err_entry = {
-                                    'type': 'backup_failed',
-                                    'file': file_path,
-                                    'path': file_path,
-                                    'size': file_size,
-                                    'error': checksum,
-                                }
-                                progress.errors.append(err_entry)
-                                failed_files.append(err_entry)
-                                if err_str == consecutive_error_msg:
-                                    consecutive_error_count += 1
-                                else:
-                                    consecutive_error_msg = err_str
-                                    consecutive_error_count = 1
-                                if consecutive_error_count >= 5:
-                                    self.db.add_job_log(job_id, "error", f"Aborting tape {tape_barcode} after {consecutive_error_count} consecutive identical write errors: {err_str}")
-                                    abort_tape_errors = True
-
-                        except _VolumeFull as exc:
-                            volume_full = True
-                            self.db.add_job_log(job_id, "warning",
-                                f"Volume {tape_barcode} cannot fit {file_path} ({exc}). Finalizing before retry.")
-                            break  # Keep file_idx on the unwritten file.
-                        except Exception as e:
-                            err_str = str(e)
-                            logger.exception(f"Exception during backup of {file_path}")
-                            self.db.add_job_log(job_id, "error", f"Exception backing up {file_path}: {e}")
-                            err_entry = {
-                                'type': 'backup_exception',
-                                'file': file_path,
-                                'path': file_path,
-                                'size': file_size,
-                                'error': err_str,
-                            }
-                            progress.errors.append(err_entry)
-                            failed_files.append(err_entry)
-                            if err_str == consecutive_error_msg:
-                                consecutive_error_count += 1
-                            else:
-                                consecutive_error_msg = err_str
-                                consecutive_error_count = 1
-                            if consecutive_error_count >= 5:
-                                self.db.add_job_log(job_id, "error", f"Aborting tape {tape_barcode} after {consecutive_error_count} consecutive identical write errors: {err_str}")
-                                abort_tape_errors = True
-
-                        file_idx += 1
-                        if abort_tape_errors:
-                            break
-
-                        # Update progress
-                        self._update_progress(job_id)
-
-                    # Sequential end-of-tape verification BEFORE catalog write and unmount
-                    if verify and mount_point and tape_written_files and not self.cancel_flags[job_id].is_set():
-                        self._emit_job_update(job_id, 'running', f'Verifying {len(tape_written_files)} file(s) on {tape_barcode}...')
-                        verify_failed = self._verify_tape_contents(
-                            job_id=job_id,
-                            tape_barcode=tape_barcode,
-                            mount_point=mount_point,
-                            written_files=tape_written_files,
-                            compression=compression,
-                            encryption=encryption,
-                            encryption_password=encryption_password,
-                        )
-                        if verify_failed:
-                            failed_set = {f['path'] for f in verify_failed}
-                            tape_written_files = [f for f in tape_written_files if f['path'] not in failed_set]
-                            succeeded_paths.difference_update(failed_set)
-                            progress.errors.extend(verify_failed)
-                            failed_files.extend(verify_failed)
-                    # Write per-job catalog to tape BEFORE unmounting
-                    if mount_point and tape_written_files:
-                        try:
-                            tape_manifest = {
-                                "run_id": run_id,
-                                "previous_volumes": volumes,
-                                "final_volume": file_idx >= len(files_to_backup) and not failed_files and not self.cancel_flags[job_id].is_set(),
-                                "next_candidate": tapes[current_tape_idx+1] if current_tape_idx+1 < len(tapes) else None,
-                                "inherited_files": [
-                                    {"path": f["path"], "checksum": f["checksum"], "size": f.get("size")}
-                                    for f in plan.get("skipped", [])
-                                ],
-                                "job_id": job_id,
-                                "backup_set_id": backup_set_id,
-                                "sources": [smb_path],
-                                "backup_mode": backup_mode,
-                                "generated": datetime.utcnow().isoformat() + "Z",
-                                "total_files": len(tape_written_files),
-                                "total_bytes": sum(int(f.get("size", 0) or 0) for f in tape_written_files),
-                                "files": tape_written_files,
-                            }
-                            tape_map_for_tape = {
-                                tape_barcode: {
-                                    "files": tape_written_files,
-                                    "total_bytes": tape_manifest["total_bytes"],
-                                }
-                            }
-                            digest = self._write_tape_catalog(
-                                job_id,
-                                tape_manifest,
-                                tape_map_for_tape,
-                                tape_barcode=tape_barcode,
-                                mount_point=mount_point,
-                            )
-                            volumes.append({'barcode': tape_barcode, 'hash': digest})
-                        except Exception as cat_err:
-                            logger.error(f"Failed to write signed on-tape catalog for {tape_barcode}: {cat_err}")
-                            self.db.add_job_log(job_id, "error", f"Catalog write/signing failed on {tape_barcode}: {cat_err}")
-                            catalog_or_integrity_failed = True
-                            progress.errors.append({
-                                'type': 'catalog',
-                                'tape': tape_barcode,
-                                'error': str(cat_err),
-                            })
                 finally:
-                    cleanup_ok = True
-                    if tape_loaded and encryption == 'hardware':
-                        try:
-                            self.db.add_job_log(job_id, "info", f"Disabling hardware encryption after job on drive {drive}")
-                            controller.disable_hardware_encryption(drive=drive)
-                        except Exception as e:
+                    if session is not None:
+                        if session.unmount_error is not None:
                             cleanup_ok = False
-                            logger.error(f"Failed to disable hardware encryption on {tape_barcode}: {e}")
-                            progress.errors.append({'type': 'cleanup', 'tape': tape_barcode, 'error': str(e)})
-                    if mount_point:
-                        try:
-                            unmount_res = controller.unmount_ltfs(drive=drive)
-                            if unmount_res is False:
-                                raise RuntimeError(f"unmount_ltfs returned False for {tape_barcode} on drive {drive}")
-                        except Exception as e:
+                            logger.error(f"Failed to unmount tape {tape_barcode}: {session.unmount_error}")
+                            self.db.add_job_log(job_id, "error", f"Failed to unmount {tape_barcode}: {session.unmount_error}")
+                            progress.errors.append({'type': 'unmount', 'tape': tape_barcode, 'error': str(session.unmount_error)})
+                        if session.unload_error is not None:
                             cleanup_ok = False
-                            logger.error(f"Failed to unmount tape {tape_barcode}: {e}")
-                            self.db.add_job_log(job_id, "error", f"Failed to unmount {tape_barcode}: {e}")
-                            progress.errors.append({'type': 'unmount', 'tape': tape_barcode, 'error': str(e)})
-                    if tape_loaded and cleanup_ok:
-                        try:
-                            eject = controller.should_eject_after_job() if hasattr(controller, 'should_eject_after_job') else None
-                            unload_res = controller.unload_tape(drive=drive, eject=False) if eject is False else controller.unload_tape(drive=drive)
-                            if unload_res is False:
-                                raise RuntimeError(f"unload_tape returned False for {tape_barcode} on drive {drive}")
-                        except Exception as e:
-                            cleanup_ok = False
-                            logger.error(f"Failed to unload tape {tape_barcode}: {e}")
-                            self.db.add_job_log(job_id, "error", f"Failed to unload {tape_barcode}: {e}")
-                            progress.errors.append({'type': 'unload', 'tape': tape_barcode, 'error': str(e)})
+                            logger.error(f"Failed to unload tape {tape_barcode}: {session.unload_error}")
+                            self.db.add_job_log(job_id, "error", f"Failed to unload {tape_barcode}: {session.unload_error}")
+                            progress.errors.append({'type': 'unload', 'tape': tape_barcode, 'error': str(session.unload_error)})
 
-                    if tape_loaded:
+                    if tape_loaded and cleanup_ok:
                         try:
                             if tape_used_measured or tape_bytes_written > 0:
                                 self.db.update_tape_usage(tape_barcode, tape_used + tape_bytes_written)
@@ -2806,7 +2987,10 @@ class BackupEngine:
                             checksum=item['checksum'], tape_position=item['tape_position'],
                             backup_set_id=backup_set_id, file_mtime=item['mtime'],
                             file_mode=item.get('mode'),
-                            is_encrypted=encryption == 'software', copy_type=None,
+                            is_encrypted=encryption == 'software',
+                            compression=(compression or 'none').lower(),
+                            encryption_algorithm=('aes-256-gcm' if encryption == 'software' else (encryption or 'none')),
+                            copy_type=None,
                         ))
                     try:
                         self.db.batch_insert_archived_files(rows)
@@ -2825,6 +3009,61 @@ class BackupEngine:
                             f"Released {tape_barcode}. Next candidate for {file_path}: {tapes[current_tape_idx]}")
                     else:
                         self.db.add_job_log(job_id, "error", f"No remaining volume for {file_path}")
+
+            # Zero-change incremental/differential: write signed empty catalog with inherited_files
+            if (not files_to_backup and plan.get("skipped") and tapes
+                    and not self.cancel_flags[job_id].is_set() and backup_mode != 'full'):
+                tape_barcode = tapes[0]
+                zc_session = TapeSession(
+                    self.tape_controller,
+                    tape_barcode,
+                    "backup",
+                    job_id,
+                    drive=drive,
+                    library_manager=self.library_manager,
+                    detail=tape_barcode,
+                    existing_reservation_owner=job_id,
+                )
+                try:
+                    with zc_session:
+                        mount_point = zc_session.mount_point
+                        tape_manifest = {
+                            "run_id": run_id,
+                            "previous_volumes": [],
+                            "final_volume": True,
+                            "partial_failures": 0,
+                            "next_candidate": None,
+                            "inherited_files": [
+                                {"path": f["path"], "checksum": f["checksum"], "size": f.get("size")}
+                                for f in plan.get("skipped", [])
+                            ],
+                            "job_id": job_id,
+                            "backup_set_id": backup_set_id,
+                            "sources": [smb_path],
+                            "backup_mode": backup_mode,
+                            "generated": datetime.utcnow().isoformat() + "Z",
+                            "total_files": 0,
+                            "total_bytes": 0,
+                            "files": [],
+                        }
+                        digest = self._write_tape_catalog(
+                            job_id,
+                            tape_manifest,
+                            {tape_barcode: {"files": [], "total_bytes": 0}},
+                            tape_barcode=tape_barcode,
+                            mount_point=mount_point,
+                        )
+                        volumes.append({'barcode': tape_barcode, 'hash': digest})
+                except Exception as zc_err:
+                    logger.error(f"Failed to write zero-change incremental catalog on {tape_barcode}: {zc_err}")
+                    self.db.add_job_log(job_id, "error", f"Catalog write failed on {tape_barcode}: {zc_err}")
+                    catalog_or_integrity_failed = True
+                    progress.errors.append({'type': 'catalog', 'tape': tape_barcode, 'error': str(zc_err)})
+                finally:
+                    if zc_session.unmount_error is not None:
+                        progress.errors.append({'type': 'unmount', 'tape': tape_barcode, 'error': str(zc_session.unmount_error)})
+                    if zc_session.unload_error is not None:
+                        progress.errors.append({'type': 'unload', 'tape': tape_barcode, 'error': str(zc_session.unload_error)})
 
             # Record any planned files that were never reached (e.g. out of tape capacity)
             recorded_failed_paths = {f.get('path') for f in failed_files if f.get('path')}
@@ -2972,7 +3211,41 @@ class BackupEngine:
                     logger.error(f"Failed to unmount NFS source: {cleanup_e}")
 
 
-    def _write_to_tape(self, src_path: str, dest_path: str) -> None:
+    def _is_streaming_codec_v3_enabled(self) -> bool:
+        """Return True when single-pass FSLTO03 streaming encoding is explicitly enabled."""
+        if not hasattr(self.db, 'get_setting'):
+            return False
+        raw = self.db.get_setting('streaming_codec_v3_enabled', False)
+        if isinstance(raw, bool):
+            return raw
+        return str(raw or '').strip().lower() in ('true', '1', 'yes', 'enabled')
+
+    def _verify_hw_encryption_if_available(self, controller, drive: int, job_id: int) -> None:
+        """Verify drive encryption state via stenc when installed; fail closed if inactive."""
+        if not shutil.which('stenc'):
+            return
+        drive_dev = None
+        if hasattr(controller, '_get_device'):
+            try:
+                drive_dev = controller._get_device(drive)
+            except Exception:
+                drive_dev = None
+        if not drive_dev:
+            return
+        from backend.kms_provider import verify_hardware_encryption_state
+        status = verify_hardware_encryption_state(drive_dev)
+        if status.get('encrypted') is False:
+            raise RuntimeError(f"Hardware encryption verification failed on {drive_dev}: {status.get('error') or 'inactive'}")
+        if status.get('encrypted') is None:
+            self.db.add_job_log(job_id, "warning", f"Hardware encryption state inconclusive on {drive_dev}: {status.get('error') or status.get('reason') or 'unknown'}")
+
+    @staticmethod
+    def split_large_file(src_path: str, part_capacities: List[int], out_dir_fn, rel_path: str, volume_barcodes: Optional[List[str]] = None) -> Dict:
+        """Split a file exceeding single-volume capacity into ordered LTFS parts."""
+        from backend.tape.chunk_splitter import split_file_into_parts
+        return split_file_into_parts(src_path, part_capacities, out_dir_fn, rel_path, volume_barcodes=volume_barcodes)
+
+    def _write_to_tape(self, src_path: str, dest_path: str, throttle=None) -> None:
         """Copy file contents and mtime to LTFS without preserving restrictive source mode bits."""
         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
         # Only clean up a newly created payload, never an existing version.
@@ -2980,7 +3253,15 @@ class BackupEngine:
         try:
             with open(src_path, 'rb') as src, open(dest_path, 'xb') as dst:
                 created = os.fstat(dst.fileno())
-                shutil.copyfileobj(src, dst, 1024 * 1024)
+                if throttle is None:
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
+                else:
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        throttle.consume(len(chunk))
+                        dst.write(chunk)
         except OSError as exc:
             if created is not None and exc.errno == errno.ENOSPC:
                 try:
@@ -3017,18 +3298,23 @@ class BackupEngine:
             try:
                 if not os.path.exists(dest_path):
                     raise FileNotFoundError(f"Written file missing on tape: {rel_path}")
-                with tempfile.TemporaryDirectory() as verify_tmp:
-                    verify_path = dest_path
-                    if encryption == 'software' and encryption_password:
-                        decrypted_temp = os.path.join(verify_tmp, 'decrypted.tmp')
-                        salt = EncryptionManager.read_salt(dest_path)
-                        key, _ = EncryptionManager.derive_key(encryption_password, salt)
-                        manager = EncryptionManager(key)
-                        manager.decrypt_file(dest_path, decrypted_temp)
-                        verify_path = decrypted_temp
-                    if compression and compression != 'none':
-                        verify_path = self._decompress_file(verify_path, compression, output_dir=verify_tmp)
-                    actual_hash = self.calculate_checksum(verify_path)
+                needs_decode = (encryption == 'software' and encryption_password) or (
+                    compression and compression != 'none'
+                )
+                if needs_decode:
+                    with tempfile.TemporaryDirectory() as verify_tmp:
+                        staged_path = os.path.join(verify_tmp, 'payload')
+                        shutil.copyfile(dest_path, staged_path)
+                        verify_path = PayloadCodec.decode_file(
+                            staged_path,
+                            verify_tmp,
+                            compression=compression or 'none',
+                            encryption_password=encryption_password if encryption == 'software' else None,
+                            validate_magic=True,
+                        )
+                        actual_hash = self.calculate_checksum(verify_path)
+                else:
+                    actual_hash = self.calculate_checksum(dest_path)
                 if not expected_hash or actual_hash != expected_hash:
                     raise ValueError(f"Checksum mismatch for {rel_path}: expected {expected_hash}, got {actual_hash}")
             except Exception as exc:
@@ -3050,7 +3336,8 @@ class BackupEngine:
                            credentials: dict, mount_point: str, 
                            verify: bool, compression: str, encryption: str = 'none',
                            encryption_password: Optional[str] = None, 
-                           source_type: str = 'smb') -> Tuple[bool, str, Optional[int]]:
+                           source_type: str = 'smb',
+                           throttle=None) -> Tuple[bool, str, Optional[int]]:
         """Backup a single file with integrity checks"""
         file_path = file_info.get('path', '')
         file_size = file_info.get('size', 0)
@@ -3077,12 +3364,21 @@ class BackupEngine:
                     user = credentials.get('username')
                     port = credentials.get('port', 22)
                     remote_full_path = os.path.join(smb_path, file_path)
-                    success = SSHSource.download_single_file(host, user, remote_full_path, staged_file, port)
+                    with SSHSource.build_verified_known_hosts_file(self.db, host, port) as kh_path:
+                        if source_type == 'rsync':
+                            from backend.sources.rsync_source import RsyncSource
+                            success = RsyncSource.fetch_file(host, user, remote_full_path, staged_file, port, known_hosts_path=kh_path)
+                        else:
+                            success = SSHSource.fetch_file(host, user, remote_full_path, staged_file, port, known_hosts_path=kh_path)
                     if not success:
-                        raise Exception("SCP download failed")
-                elif source_type == 's3':
-                    bucket = credentials.get('s3_bucket')
-                    success = RcloneSource.download_single_file(bucket, file_path, staged_file)
+                        raise Exception(f"{source_type.upper()} download failed")
+                elif source_type in ('s3', 'b2'):
+                    rclone_cfg = credentials.get('rclone_config') or {}
+                    if rclone_cfg:
+                        success = RcloneSource.fetch_file_with_config(source_type, rclone_cfg, file_path, staged_file)
+                    else:
+                        bucket = credentials.get('s3_bucket')
+                        success = RcloneSource.download_single_file(bucket, file_path, staged_file)
                     if not success:
                         raise Exception("Rclone download failed")
                 else:
@@ -3102,31 +3398,36 @@ class BackupEngine:
             except Exception as e:
                 return False, f"Checksum failed: {e}", None
             
-            # Compress if requested
+            # Compress and/or software-encrypt if requested
             final_file = staged_file
-            if compression and compression != 'none':
-                try:
-                    final_file = self._compress_file(staged_file, compression)
-                except Exception as e:
-                    return False, f"Compression failed: {e}", None
-                    
-            # Encrypt if requested
-            if encryption == 'software':
-                try:
-                    encrypted_path = final_file + '.enc'
-                    key, salt = EncryptionManager.derive_key(encryption_password)
-                    manager = EncryptionManager(key, salt=salt)
-                    manager.encrypt_file(final_file, encrypted_path)
-                    
-                    if final_file != staged_file:
-                        os.remove(final_file)
-                    final_file = encrypted_path
-                except Exception as e:
-                    return False, f"Software encryption failed: {e}", None
-            elif encryption == 'hardware':
-                # Hardware encryption is handled at the drive level (TapeController)
-                # No file-level modification needed here, but we mark it for verification logic
-                pass
+            try:
+                if self._is_streaming_codec_v3_enabled() and (
+                    (encryption or 'none').lower() == 'software'
+                    or (compression or 'none').lower() not in ('', 'none')
+                ):
+                    encoded_path = os.path.join(staging_dir, os.path.basename(staged_file) + '.fslto03')
+                    PayloadCodec.stream_encode(
+                        staged_file,
+                        encoded_path,
+                        compression=compression or 'none',
+                        encryption=encryption or 'none',
+                        encryption_password=encryption_password,
+                        throttle=throttle,
+                    )
+                    final_file = encoded_path
+                else:
+                    final_file = PayloadCodec.encode_file(
+                        staged_file,
+                        staging_dir,
+                        compression=compression or 'none',
+                        encryption=encryption or 'none',
+                        encryption_password=encryption_password,
+                        throttle=throttle,
+                    )
+            except Exception as e:
+                if (encryption or 'none').lower() == 'software':
+                    return False, f"Encoding/encryption failed: {e}", None
+                return False, f"Compression failed: {e}", None
             
             # Copy to tape (content + mtime only, never inherit read-only source mode bits)
             relative = Path(file_info.get('storage_path', file_path))
@@ -3142,7 +3443,7 @@ class BackupEngine:
                 if os.path.getsize(final_file) + MIN_FREE_SPACE_BUFFER > available:
                     raise _VolumeFull("insufficient free space including catalog reserve")
                 file_info['stored_sha256'] = checksum if final_file == staged_file else self.calculate_checksum(final_file)
-                self._write_to_tape(final_file, dest_path)
+                self._write_to_tape(final_file, dest_path, throttle=throttle)
             except _VolumeFull:
                 raise
             except OSError as e:
@@ -3182,19 +3483,10 @@ class BackupEngine:
     
     def _compress_file(self, file_path: str, compression: str) -> str:
         """Compress a file using specified algorithm"""
-        output_path = file_path + '.compressed'
-        
-        if compression == 'zstd':
-            subprocess.run(['zstd', '-f', '-q', file_path, '-o', output_path], check=True)
-        elif compression == 'gzip':
-            with open(output_path, 'wb') as out_file:
-                subprocess.run(['gzip', '-c', file_path], stdout=out_file, check=True)
-        elif compression == 'lz4':
-            subprocess.run(['lz4', '-f', '-q', file_path, output_path], check=True)
-        else:
-            return file_path  # No compression
-        
-        return output_path
+        algo = (compression or 'none').lower()
+        if algo in ('', 'none'):
+            return file_path
+        return PayloadCodec.compress_file(file_path, algo, output_path=file_path + '.compressed')
     
     def _decompress_file(self, file_path: str, compression: str, output_dir: Optional[str] = None) -> str:
         """Decompress a file into output_dir when provided (never alongside read-only/tape media)."""
@@ -3202,16 +3494,7 @@ class BackupEngine:
             output_path = os.path.join(output_dir, os.path.basename(file_path) + '.decompressed')
         else:
             output_path = file_path + '.decompressed'
-        
-        if compression == 'zstd':
-            subprocess.run(['zstd', '-d', '-f', '-q', file_path, '-o', output_path], check=True)
-        elif compression == 'gzip':
-            with open(output_path, 'wb') as out_file:
-                subprocess.run(['gzip', '-d', '-c', file_path], stdout=out_file, check=True)
-        elif compression == 'lz4':
-            subprocess.run(['lz4', '-d', '-f', '-q', file_path, output_path], check=True)
-        
-        return output_path
+        return PayloadCodec.decompress_file(file_path, compression, output_path=output_path, validate_magic=True)
     
     # =========================================================================
     # Restore Operations
@@ -3240,44 +3523,45 @@ class BackupEngine:
         return str(dest_path)
     
     def start_restore_job(self, restore_id: int, encryption_password: Optional[str] = None):
-        """Start a restore job"""
-        # NOTE: Restore jobs use restore_jobs table, NOT jobs table
+        """Start a restore job using an isolated restore:<id> tracking namespace."""
         job = self.db.get_restore_job(restore_id)
         if not job:
             logger.error(f"Restore job {restore_id} not found")
             return
-        
+
+        track_key = f"restore:{restore_id}"
         with self._lock:
-            self.job_locks[restore_id] = threading.Lock()
-            self.pause_flags[restore_id] = threading.Event()
-            self.cancel_flags[restore_id] = threading.Event()
-            self.active_jobs[restore_id] = {
+            self.job_locks[track_key] = threading.Lock()
+            self.pause_flags[track_key] = threading.Event()
+            self.cancel_flags[track_key] = threading.Event()
+            self.active_jobs[track_key] = {
                 'progress': JobProgress(start_time=time.time()),
                 'status': JobStatus.RUNNING
             }
-        
+
         try:
             self.db.update_restore_status(restore_id, 'running')
             self._emit_job_update(restore_id, 'started')
-            
-            self._execute_restore(restore_id, job, encryption_password=encryption_password)
-            
+
+            self._execute_restore(restore_id, job, encryption_password=encryption_password, track_key=track_key)
+
         except Exception as e:
             logger.exception(f"Restore job {restore_id} failed")
             self.db.update_restore_status(restore_id, 'failed')
             self._emit_job_update(restore_id, 'failed', str(e))
-        
+
         finally:
             with self._lock:
-                self.active_jobs.pop(restore_id, None)
-                self.job_locks.pop(restore_id, None)
-                self.pause_flags.pop(restore_id, None)
-                self.cancel_flags.pop(restore_id, None)
+                self.active_jobs.pop(track_key, None)
+                self.job_locks.pop(track_key, None)
+                self.pause_flags.pop(track_key, None)
+                self.cancel_flags.pop(track_key, None)
             if hasattr(self.db, 'release_connection'):
                 self.db.release_connection()
-    
-    def _execute_restore(self, restore_id: int, job: dict, encryption_password: Optional[str] = None):
+
+    def _execute_restore(self, restore_id: int, job: dict, encryption_password: Optional[str] = None, track_key: Optional[str] = None):
         """Execute restore operation"""
+        key = track_key or f"restore:{restore_id}"
         files_to_restore = job.get('files', [])
         if isinstance(files_to_restore, str):
             files_to_restore = json.loads(files_to_restore or '[]')
@@ -3286,8 +3570,8 @@ class BackupEngine:
         metadata = job.get('metadata') or {}
         allow_overwrite = bool(metadata.get('allow_overwrite', False))
         simulation_mode = bool(metadata.get('simulation_mode', False))
-        
-        progress = self.active_jobs[restore_id]['progress']
+
+        progress = self.active_jobs[key]['progress']
         progress.total_files = len(files_to_restore)
         
         # Group files by tape for efficient restore
@@ -3298,7 +3582,7 @@ class BackupEngine:
                 files_by_tape[tape] = []
             files_by_tape[tape].append(file_info)
         
-        # Sort files within each tape by tape position if available (Milestone 4: ordered restore)
+        # Sort files within each tape by tape position if available (ordered restore)
         for tape_barcode in files_by_tape:
             has_positions = all(f.get('tape_position') is not None for f in files_by_tape[tape_barcode])
             if not has_positions:
@@ -3317,76 +3601,79 @@ class BackupEngine:
         
         # Restore from each tape
         for tape_barcode, tape_files in files_by_tape.items():
-            if self.cancel_flags[restore_id].is_set():
+            if self.cancel_flags[key].is_set():
                 break
-            
-            # Load tape
-            try:
-                controller = self.tape_controller
-                if self.library_manager:
-                    found = self.library_manager.find_controller_for_tape(tape_barcode)
-                    if found: controller = found
 
-                controller.load_tape(tape_barcode)
-                mount_point = controller.mount_ltfs(tape_barcode)
+            session = TapeSession(
+                self.tape_controller,
+                tape_barcode,
+                "restore",
+                key,
+                drive=0,
+                library_manager=self.library_manager,
+                detail=tape_barcode,
+            )
+            try:
+                with session:
+                    mount_point = session.mount_point
+
+                    # Restore each file from this tape
+                    for file_info in tape_files:
+                        if self.cancel_flags[key].is_set():
+                            break
+
+                        while self.pause_flags[key].is_set():
+                            time.sleep(1)
+
+                        file_path = file_info.get('file_path', '')
+                        tape_path = file_info.get('file_path_on_tape') or file_path
+                        expected_checksum = file_info.get('checksum', '')
+                        compression = file_info.get('compression', '')
+
+                        progress.current_file = file_path
+                        self._emit_job_update(restore_id, 'running', f'Restoring: {file_path}')
+
+                        try:
+                            success, msg = self._restore_single_file(
+                                mount_point, tape_path, destination,
+                                expected_checksum, compression, verify, allow_overwrite,
+                                encryption_password=encryption_password,
+                                simulation_mode=simulation_mode,
+                            )
+
+                            if success:
+                                progress.processed_files += 1
+                                progress.processed_bytes += file_info.get('file_size', 0)
+                            else:
+                                progress.errors.append({
+                                    'type': 'restore_failed',
+                                    'file': file_path,
+                                    'error': msg
+                                })
+
+                        except Exception as e:
+                            progress.errors.append({
+                                'type': 'exception',
+                                'file': file_path,
+                                'error': str(e)
+                            })
             except Exception as e:
+                err_type = 'drive_busy' if not session.reserved else 'tape_load'
                 progress.errors.append({
-                    'type': 'tape_load',
+                    'type': err_type,
                     'tape': tape_barcode,
                     'error': str(e)
                 })
-                continue
-            
-            # Restore each file from this tape
-            for file_info in tape_files:
-                if self.cancel_flags[restore_id].is_set():
-                    break
-                
-                while self.pause_flags[restore_id].is_set():
-                    time.sleep(1)
-                
-                file_path = file_info.get('file_path', '')
-                tape_path = file_info.get('file_path_on_tape') or file_path
-                expected_checksum = file_info.get('checksum', '')
-                compression = file_info.get('compression', '')
-                
-                progress.current_file = file_path
-                self._emit_job_update(restore_id, 'running', f'Restoring: {file_path}')
-                
-                try:
-                    success, msg = self._restore_single_file(
-                        mount_point, tape_path, destination, 
-                        expected_checksum, compression, verify, allow_overwrite,
-                        encryption_password=encryption_password,
-                        simulation_mode=simulation_mode,
-                    )
-                    
-                    if success:
-                        progress.processed_files += 1
-                        progress.processed_bytes += file_info.get('file_size', 0)
-                    else:
-                        progress.errors.append({
-                            'type': 'restore_failed',
-                            'file': file_path,
-                            'error': msg
-                        })
-                
-                except Exception as e:
-                    progress.errors.append({
-                        'type': 'exception',
-                        'file': file_path,
-                        'error': str(e)
-                    })
-            
-            # Unload tape
-            try:
-                controller.unmount_ltfs(drive=0)
-                controller.unload_tape(drive=0)
-            except Exception as e:
-                logger.error(f"Failed to unload tape: {e}")
+            finally:
+                if session.unmount_error is not None:
+                    logger.error(f"Failed to unmount tape {tape_barcode}: {session.unmount_error}")
+                    progress.errors.append({'type': 'unmount', 'tape': tape_barcode, 'error': str(session.unmount_error)})
+                if session.unload_error is not None:
+                    logger.error(f"Failed to unload tape {tape_barcode}: {session.unload_error}")
+                    progress.errors.append({'type': 'unload', 'tape': tape_barcode, 'error': str(session.unload_error)})
         
         # Final status - use restore-specific status update
-        if self.cancel_flags[restore_id].is_set():
+        if self.cancel_flags[key].is_set():
             self.db.update_restore_status(restore_id, 'cancelled')
             self._emit_job_update(restore_id, 'cancelled', 'Restore cancelled')
         elif progress.errors:
@@ -3411,8 +3698,15 @@ class BackupEngine:
                             allow_overwrite: bool,
                             encryption_password: Optional[str] = None,
                             simulation_mode: bool = False) -> Tuple[bool, str]:
-        """Restore a single file with integrity verification"""
-        source_path = os.path.join(mount_point, tape_path)
+        """Restore a single file with path confinement and integrity verification."""
+        mount_real = os.path.realpath(mount_point)
+        clean_tape_path = (tape_path or "").lstrip('/')
+        source_path = os.path.join(mount_point, clean_tape_path)
+        source_real = os.path.realpath(source_path)
+        if source_real != mount_real and not source_real.startswith(mount_real + os.sep):
+            return False, "Invalid tape path (escapes mount point)"
+        if os.path.islink(source_path):
+            return False, "Refusing to restore symlink from tape"
         
         if not os.path.exists(source_path):
             return False, "File not found on tape"
@@ -3438,33 +3732,19 @@ class BackupEngine:
             except Exception as e:
                 return False, f"Read from tape failed: {e}"
             
-            # Decrypt if needed
-            final_file = staged_file
+            # Decrypt and/or decompress if needed
             try:
-                with open(staged_file, 'rb') as f:
-                    header = f.read(max(len(HEADER_v1), len(HEADER_v2)))
-                    if is_encrypted_header(header):
-                        if not encryption_password:
-                            return False, "File is encrypted but no passphrase provided"
-                        
-                        decrypted_path = staged_file + '.dec'
-                        salt = EncryptionManager.read_salt(staged_file)
-                        key, _ = EncryptionManager.derive_key(encryption_password, salt)
-                        manager = EncryptionManager(key)
-                        manager.decrypt_file(staged_file, decrypted_path)
-                        final_file = decrypted_path
+                if PayloadCodec.is_encrypted_file(staged_file) and not encryption_password:
+                    return False, "File is encrypted but no passphrase provided"
+                final_file = PayloadCodec.decode_file(
+                    staged_file,
+                    staging_dir,
+                    compression=compression or 'none',
+                    encryption_password=encryption_password,
+                    validate_magic=True,
+                )
             except Exception as e:
-                return False, f"Decryption failed: {e}"
-
-            # Decompress if needed
-            if compression and compression != 'none':
-                try:
-                    decompressed = self._decompress_file(final_file, compression)
-                    if final_file != staged_file:
-                        os.remove(final_file)
-                    final_file = decompressed
-                except Exception as e:
-                    return False, f"Decompression failed: {e}"
+                return False, f"Decode failed: {e}"
             
             # Verify checksum
             if verify and expected_checksum:

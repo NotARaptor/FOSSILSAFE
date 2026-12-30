@@ -1,5 +1,5 @@
 
-from flask import Blueprint, request, jsonify, current_app
+from flask import Blueprint, request, jsonify, current_app, Response
 from backend.services.verification_service import VerificationService
 from backend.database import Database
 from backend.auth import require_role
@@ -59,3 +59,54 @@ def get_report(report_id):
     if not report:
         return jsonify({'error': 'Report not found'}), 404
     return jsonify(report)
+
+
+@verification_bp.route('/reports/<int:report_id>/report.pdf', methods=['GET'])
+@require_role('viewer')
+def download_verification_report_pdf(report_id):
+    """Download a formatted PDF verification compliance report."""
+    db = get_db()
+    report = db.get_verification_report(report_id)
+    if not report:
+        return error_response('Report not found', code='not_found', status_code=404)
+    from backend.utils.pdf_reports import generate_verification_report_pdf
+    pdf_bytes = generate_verification_report_pdf(dict(report))
+    resp = Response(pdf_bytes, mimetype='application/pdf')
+    resp.headers['Content-Disposition'] = f'attachment; filename="fossilsafe-verification-{report_id}.pdf"'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['Cache-Control'] = 'private, no-store'
+    return resp
+
+
+@verification_bp.route('/ascmhl/verify', methods=['POST'])
+@require_role('operator')
+def verify_ascmhl_route():
+    """Verify an ASC MHL v2 manifest directory under a managed mount or restore root."""
+    data = request.get_json(silent=True) or {}
+    root_path = str(data.get('path') or '').strip()
+    if not root_path:
+        return error_response('path is required', status_code=400)
+    import os
+    if '\x00' in root_path or not os.path.isabs(root_path):
+        return error_response('Invalid directory path', code='invalid_path', status_code=400)
+    if os.path.islink(root_path):
+        return error_response('Symlink paths are not allowed', code='invalid_path', status_code=400)
+    resolved = os.path.realpath(root_path)
+    allowed_roots = (
+        '/mnt/fossilsafe/',
+        '/mnt/ltfs/',
+        '/var/lib/fossilsafe/mnt/',
+        '/var/lib/fossilsafe/restore/',
+    )
+    if current_app.config.get('ASCMHL_ALLOWED_ROOTS'):
+        allowed_roots = tuple(current_app.config['ASCMHL_ALLOWED_ROOTS'])
+    if not any(resolved.startswith(r.rstrip('/') + '/') or resolved == r.rstrip('/') for r in allowed_roots):
+        return error_response('Path must be under a managed FossilSafe mount or restore directory', code='forbidden_path', status_code=403)
+    if not os.path.isdir(resolved):
+        return error_response('Directory not found', code='not_found', status_code=404)
+    from backend.utils.ascmhl import verify_ascmhl_directory
+    try:
+        result = verify_ascmhl_directory(resolved)
+    except Exception:
+        return error_response('ASC MHL verification failed', code='ascmhl_error', status_code=400)
+    return success_response(data={'result': result})

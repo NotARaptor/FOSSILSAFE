@@ -3,7 +3,16 @@ import { useNavigate } from "react-router-dom"
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
 import { useDemoMode } from "@/lib/demoModeData"
+import { useAuth } from "@/contexts/authStore"
 import { useToast } from "@/contexts/toastStore"
+
+function useSafeAuthUser() {
+    try {
+        return useAuth()?.user ?? null
+    } catch {
+        return null
+    }
+}
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import { ErrorState } from "@/components/ui/ErrorState"
 import { EmptyState } from "@/components/ui/EmptyState"
@@ -11,6 +20,8 @@ import { CassetteTape, HardDrive, Server } from "lucide-react"
 import LibrarySelector from "@/components/LibrarySelector"
 import { ContextPanel } from "@/components/ContextPanel"
 import CalibrationWizard from "@/components/CalibrationWizard"
+import ExternalMediaPanel from "@/components/equipment/ExternalMediaPanel"
+import { Modal } from "@/components/ui/Modal"
 import { AppIcon } from "@/components/ui/AppIcon"
 
 const MOCK_EQUIPMENT = {
@@ -62,20 +73,30 @@ interface PredictiveDriveHealthEntry {
 export default function EquipmentPage() {
     const navigate = useNavigate();
     const { isDemoMode } = useDemoMode();
+    const authUser = useSafeAuthUser();
+    const isAdmin = authUser?.role === 'admin';
     const { showToast } = useToast();
     const [drives, setDrives] = useState<DriveCardItem[]>(isDemoMode ? MOCK_EQUIPMENT.drives : []);
     const [libraries, setLibraries] = useState<LibraryCardItem[]>(isDemoMode ? MOCK_EQUIPMENT.libraries : []);
     const [loading, setLoading] = useState(!isDemoMode);
     const [error, setError] = useState<string | null>(null);
     const [scanning, setScanning] = useState(false);
+    const [unmountingDrive, setUnmountingDrive] = useState<string | null>(null);
     const [releaseBlocks, setReleaseBlocks] = useState<Record<string, { drive?: number; barcode?: string | null; last_confirmed_step?: string; error?: string; next_action?: string }>>({});
     const [clearingDrive, setClearingDrive] = useState<number | null>(null);
+
+    const isDriveBusy = (drive: DriveCardItem) => {
+        const readiness = String(drive.readiness || '').toLowerCase();
+        return drive.activity === 'Working' || readiness === 'busy' || readiness === 'writing' || readiness === 'reading';
+    };
+
+    const anyDriveBusy = drives.some(isDriveBusy) || Object.keys(releaseBlocks).length > 0;
 
     const [confirmModal, setConfirmModal] = useState<{
         isOpen: boolean;
         driveId: string | null;
         tape: string | null;
-        type: 'unmount' | 'lock';
+        type: 'unmount' | 'lock' | 'force_unload';
     }>({
         isOpen: false,
         driveId: null,
@@ -86,6 +107,16 @@ export default function EquipmentPage() {
     const [selectedTape, setSelectedTape] = useState<Parameters<typeof ContextPanel>[0]['tape']>(null);
     const [panelOpen, setPanelOpen] = useState(false);
     const [calibrationOpen, setCalibrationOpen] = useState(false);
+    const [maintenanceActive, setMaintenanceActive] = useState(false);
+    const [recoverModalOpen, setRecoverModalOpen] = useState(false);
+    const [recoverConfirmText, setRecoverConfirmText] = useState('');
+    const [recovering, setRecovering] = useState(false);
+    const [reconcilingAll, setReconcilingAll] = useState(false);
+    const [reconcileSummary, setReconcileSummary] = useState<{
+        db_only: Array<{ barcode: string }>;
+        library_only: Array<{ barcode: string; library_slot?: number | null }>;
+        slot_mismatch: Array<{ barcode: string; db_slot?: number | null; library_slot?: number | null }>;
+    } | null>(null);
 
     useEffect(() => {
         if (isDemoMode) {
@@ -116,6 +147,11 @@ export default function EquipmentPage() {
                 setReleaseBlocks(recRes.data.reconciliation.drive_release_blocks);
             } else {
                 setReleaseBlocks({});
+            }
+            if (typeof api.getMaintenanceActive === 'function') {
+                api.getMaintenanceActive()
+                    .then((mRes) => setMaintenanceActive(Boolean(mRes.success && mRes.data?.active)))
+                    .catch(() => setMaintenanceActive(false));
             }
 
             const predRaw = predRes.success ? (predRes.data as unknown as { data?: Record<string, PredictiveDriveHealthEntry> } | Record<string, PredictiveDriveHealthEntry> | undefined) : undefined;
@@ -181,10 +217,25 @@ export default function EquipmentPage() {
     }, [isDemoMode]);
 
     const handleRescan = async () => {
+        if (scanning || anyDriveBusy) {
+            if (anyDriveBusy) {
+                showToast('Cannot rescan bus while drives are busy or have unresolved release blocks', 'warning');
+            }
+            return;
+        }
         setScanning(true);
-        // Simulate or call real rescan if exists
-        await api.scanLibrary('fast');
-        setScanning(false);
+        try {
+            const res = await api.scanLibrary('fast');
+            if (!res.success) {
+                showToast(res.error || 'Library rescan failed', 'error');
+            } else {
+                showToast('Library bus rescan complete', 'success');
+            }
+        } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Library rescan failed', 'error');
+        } finally {
+            setScanning(false);
+        }
     };
 
     const handleLockTape = async (barcode: string) => {
@@ -206,15 +257,45 @@ export default function EquipmentPage() {
 
     const handleUnmount = async (driveId: string | number) => {
         const idx = drives.findIndex(d => String(d.id) === String(driveId));
+        const drive = idx !== -1 ? drives[idx] : undefined;
+        if (drive && isDriveBusy(drive)) {
+            showToast(`Drive ${drive.id} is busy and cannot be unmounted`, 'warning');
+            return;
+        }
         const driveNum = idx !== -1 ? (drives[idx].driveIndex ?? idx) : Number(driveId);
-        if (Number.isNaN(driveNum)) return;
+        if (Number.isNaN(driveNum) || unmountingDrive === String(driveId)) return;
 
-        const res = await api.unloadTape(driveNum);
-        if (res.success) {
-            setDrives(prev => prev.map((d, i) => (String(d.id) === String(driveId) || i === driveNum) ? { ...d, tape: 'None', activity: 'Idle', status: 'Online' } : d));
-            showToast(`Tape unloaded from Drive ${driveNum}`, 'success');
-        } else {
-            setError(res.error || 'Failed to unmount tape from drive');
+        setUnmountingDrive(String(driveId));
+        try {
+            const res = await api.unloadTape(driveNum);
+            if (res.success) {
+                setDrives(prev => prev.map((d, i) => (String(d.id) === String(driveId) || i === driveNum) ? { ...d, tape: 'None', activity: 'Idle', status: 'Online' } : d));
+                showToast(`Tape unloaded from Drive ${driveNum}`, 'success');
+            } else {
+                setError(res.error || 'Failed to unmount tape from drive');
+            }
+        } finally {
+            setUnmountingDrive(null);
+        }
+    };
+
+    const handleForceUnload = async (driveId: string | number) => {
+        const idx = drives.findIndex(d => String(d.id) === String(driveId));
+        const driveNum = idx !== -1 ? (drives[idx].driveIndex ?? idx) : Number(driveId);
+        if (Number.isNaN(driveNum) || unmountingDrive === String(driveId)) return;
+
+        setUnmountingDrive(String(driveId));
+        try {
+            const res = await api.forceUnloadTape(driveNum);
+            if (res.success) {
+                showToast(`Force unload started for Drive ${driveNum} (JOB-${res.data?.job_id ?? ''})`, 'success');
+            } else {
+                showToast(res.error || 'Failed to force unload drive', 'error');
+            }
+        } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Failed to force unload drive', 'error');
+        } finally {
+            setUnmountingDrive(null);
         }
     };
 
@@ -247,6 +328,68 @@ export default function EquipmentPage() {
         }
         setLoading(false);
     };
+
+    const handleOpenFullReconcile = async () => {
+        setReconcilingAll(true);
+        try {
+            const res = await api.getLibraryReconciliation();
+            if (res.success && res.data?.reconciliation) {
+                const rec = res.data.reconciliation;
+                setReconcileSummary({
+                    db_only: rec.db_only || [],
+                    library_only: rec.library_only || [],
+                    slot_mismatch: rec.slot_mismatch || [],
+                });
+            } else {
+                showToast(res.error || 'Failed to inspect library reconciliation state', 'error');
+            }
+        } finally {
+            setReconcilingAll(false);
+        }
+    };
+
+    const handleApplyFullReconcile = async () => {
+        if (!reconcileSummary || !isAdmin) return;
+        const actions: Array<Record<string, unknown>> = [
+            ...reconcileSummary.library_only.map((t) => ({ type: 'add_to_db', barcode: t.barcode, slot: t.library_slot ?? null })),
+            ...reconcileSummary.slot_mismatch.map((t) => ({ type: 'update_slot', barcode: t.barcode, new_slot: t.library_slot ?? null })),
+            ...reconcileSummary.db_only.map((t) => ({ type: 'remove_from_db', barcode: t.barcode })),
+        ];
+        if (actions.length === 0) {
+            showToast('Inventory is already synchronized', 'success');
+            setReconcileSummary(null);
+            return;
+        }
+        setReconcilingAll(true);
+        try {
+            const res = await api.applyLibraryReconciliation(actions);
+            if (res.success) {
+                showToast(`Library reconciliation applied (${actions.length} actions)`, 'success');
+                setReconcileSummary(null);
+            } else {
+                showToast(res.error || 'Library reconciliation failed', 'error');
+            }
+        } finally {
+            setReconcilingAll(false);
+        }
+    };
+
+    const handleLibraryRecovery = async () => {
+        if (!isAdmin || recoverConfirmText.trim() !== 'RECOVER') return;
+        setRecovering(true);
+        try {
+            const res = await api.recoverLibrary(0);
+            if (res.success) {
+                showToast('Library recovery completed', 'success');
+                setRecoverModalOpen(false);
+                setRecoverConfirmText('');
+            } else {
+                showToast(res.error || 'Library recovery failed', 'error');
+            }
+        } finally {
+            setRecovering(false);
+        }
+    };
     return (
         <div className="flex flex-col gap-8">
             <header className="flex items-center justify-between">
@@ -272,8 +415,9 @@ export default function EquipmentPage() {
                         <button
                             type="button"
                             onClick={handleRescan}
-                            disabled={scanning}
-                            className="flex items-center gap-2 bg-primary hover:bg-green-400 text-black px-4 py-2 rounded text-[10px] font-bold transition-all shadow-[0_4px_12px_rgba(25,230,100,0.2)] uppercase tracking-widest disabled:opacity-50"
+                            disabled={scanning || anyDriveBusy}
+                            title={anyDriveBusy ? 'Rescan disabled while drives are busy or blocked' : 'Scan SCSI bus and library inventory'}
+                            className="flex items-center gap-2 bg-primary hover:bg-green-400 text-black px-4 py-2 rounded text-[10px] font-bold transition-all shadow-[0_4px_12px_rgba(25,230,100,0.2)] uppercase tracking-widest disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                             <AppIcon name="refresh" className={cn("text-[18px]", scanning && "animate-spin")} />
                             {scanning ? 'Scanning...' : 'Re-Scan Bus'}
@@ -286,9 +430,41 @@ export default function EquipmentPage() {
                             <AppIcon name="settings_suggest" className="text-[18px]" />
                             Calibrate Drive Map
                         </button>
+                        {isAdmin && (
+                            <>
+                                <button
+                                    type="button"
+                                    disabled={reconcilingAll}
+                                    onClick={() => void handleOpenFullReconcile()}
+                                    className="flex items-center gap-2 bg-[#18181b] border border-[#27272a] hover:border-primary/50 text-[#a1a1aa] hover:text-white px-4 py-2 rounded text-[10px] font-bold transition-all uppercase tracking-widest disabled:opacity-50"
+                                >
+                                    <AppIcon name="sync" className="text-[18px]" />
+                                    {reconcilingAll ? 'Checking...' : 'Reconcile'}
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setRecoverConfirmText('');
+                                        setRecoverModalOpen(true);
+                                    }}
+                                    className="flex items-center gap-2 bg-red-500/10 border border-red-500/40 hover:bg-red-500/20 text-red-200 px-4 py-2 rounded text-[10px] font-bold transition-all uppercase tracking-widest"
+                                >
+                                    <AppIcon name="healing" className="text-[18px]" />
+                                    Library Recovery
+                                </button>
+                            </>
+                        )}
                     </div>
                 </div>
             </header>
+
+            {maintenanceActive && (
+                <div role="status" data-testid="maintenance-active-banner" className="flex items-center gap-3 px-4 py-3 rounded bg-amber-500/10 border border-amber-500/40 text-amber-200 text-xs">
+                    <AppIcon name="construction" className="text-amber-300 text-base" />
+                    <span className="font-semibold uppercase tracking-wider">Maintenance Window Active</span>
+                    <span className="text-amber-200/80">Scheduled operations may be paused during this window.</span>
+                </div>
+            )}
 
             {Object.keys(releaseBlocks).length > 0 && (
                 <div className="bg-red-950/30 border border-red-500/40 rounded p-4 space-y-3" data-testid="drive-release-blocks-banner">
@@ -410,7 +586,7 @@ export default function EquipmentPage() {
                                     </div>
 
                                     {drive.tape !== 'None' && (
-                                        <div className="mt-6 pt-6 border-t border-[#27272a] flex items-center justify-between">
+                                        <div className="mt-6 pt-6 border-t border-[#27272a] flex items-center justify-between gap-2 flex-wrap">
                                             <div className="flex items-center gap-3">
                                                 <span className="text-[9px] font-bold text-[#a1a1aa] uppercase tracking-widest">Mounted_Media:</span>
                                                 <span className="text-[10px] font-mono font-bold text-primary flex items-center gap-2 bg-primary/5 px-2 py-1 rounded border border-primary/10">
@@ -418,14 +594,29 @@ export default function EquipmentPage() {
                                                     {drive.tape}
                                                 </span>
                                             </div>
-                                            <button
-                                                type="button"
-                                                onClick={() => setConfirmModal({ isOpen: true, driveId: drive.id, tape: drive.tape, type: 'unmount' })}
-                                                className="group/unmount flex items-center gap-2 px-3 py-1.5 rounded bg-warning/10 border border-warning/30 text-warning hover:bg-warning/20 hover:border-warning/60 transition-all text-[9px] font-bold uppercase tracking-widest cursor-pointer"
-                                            >
-                                                <AppIcon name="eject" className="text-[16px] group-hover/unmount:animate-bounce" />
-                                                Unmount
-                                            </button>
+                                            <div className="flex items-center gap-2">
+                                                <button
+                                                    type="button"
+                                                    disabled={isDriveBusy(drive) || unmountingDrive === drive.id}
+                                                    onClick={() => setConfirmModal({ isOpen: true, driveId: drive.id, tape: drive.tape, type: 'unmount' })}
+                                                    className="group/unmount flex items-center gap-2 px-3 py-1.5 rounded bg-warning/10 border border-warning/30 text-warning hover:bg-warning/20 hover:border-warning/60 transition-all text-[9px] font-bold uppercase tracking-widest cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                                >
+                                                    <AppIcon name="eject" className="text-[16px] group-hover/unmount:animate-bounce" />
+                                                    {unmountingDrive === drive.id ? 'Unmounting...' : 'Unmount'}
+                                                </button>
+                                                {isAdmin && (
+                                                    <button
+                                                        type="button"
+                                                        disabled={unmountingDrive === drive.id}
+                                                        onClick={() => setConfirmModal({ isOpen: true, driveId: drive.id, tape: drive.tape, type: 'force_unload' })}
+                                                        className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-destructive/15 border border-destructive/30 text-destructive-text hover:bg-destructive hover:text-white transition-all text-[9px] font-bold uppercase tracking-widest cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                                        title="Admin Force-Unload Drive to Slot"
+                                                    >
+                                                        <AppIcon name="warning" className="text-[14px]" />
+                                                        Force Unload
+                                                    </button>
+                                                )}
+                                            </div>
                                         </div>
                                     )}
                                 </div>
@@ -519,17 +710,34 @@ export default function EquipmentPage() {
                 onConfirm={() => {
                     if (confirmModal.type === 'unmount' && confirmModal.driveId) {
                         void handleUnmount(confirmModal.driveId);
+                    } else if (confirmModal.type === 'force_unload' && confirmModal.driveId) {
+                        void handleForceUnload(confirmModal.driveId);
                     } else if (confirmModal.type === 'lock' && confirmModal.tape) {
                         void handleLockTape(confirmModal.tape);
                     }
                 }}
-                title={confirmModal.type === 'unmount' ? "Unmount Media" : "Apply Permanent WORM Lock"}
-                message={confirmModal.type === 'unmount'
-                    ? `Are you sure you want to unmount tape ${confirmModal.tape} from ${confirmModal.driveId}? The media will be returned to its storage slot.`
-                    : `CRITICAL: You are about to apply a Permanent WORM Lock to tape ${confirmModal.tape}. Once locked, this media CANNOT be formatted, wiped, or overwritten for the duration of its retention period. This action is irreversible.`
+                title={
+                    confirmModal.type === 'unmount'
+                        ? "Unmount Media"
+                        : confirmModal.type === 'force_unload'
+                            ? "Admin Force Unload"
+                            : "Apply Permanent WORM Lock"
+                }
+                message={
+                    confirmModal.type === 'unmount'
+                        ? `Are you sure you want to unmount tape ${confirmModal.tape} from ${confirmModal.driveId}? The media will be returned to its storage slot.`
+                        : confirmModal.type === 'force_unload'
+                            ? `Force-unload tape ${confirmModal.tape} from ${confirmModal.driveId} directly back to a storage slot? Use only when normal unmount fails and no active I/O is running.`
+                            : `CRITICAL: You are about to apply a Permanent WORM Lock to tape ${confirmModal.tape}. Once locked, this media CANNOT be formatted, wiped, or overwritten for the duration of its retention period. This action is irreversible.`
                 }
                 variant={confirmModal.type === 'unmount' ? "info" : "danger"}
-                confirmText={confirmModal.type === 'unmount' ? "Unmount" : "Lock Media Permanently"}
+                confirmText={
+                    confirmModal.type === 'unmount'
+                        ? "Unmount"
+                        : confirmModal.type === 'force_unload'
+                            ? "Force Unload"
+                            : "Lock Media Permanently"
+                }
             />
 
             <ContextPanel
@@ -547,6 +755,62 @@ export default function EquipmentPage() {
             <CalibrationWizard
                 isOpen={calibrationOpen}
                 onClose={() => setCalibrationOpen(false)}
+            />
+
+            <ExternalMediaPanel />
+
+            <Modal
+                isOpen={recoverModalOpen}
+                onClose={() => setRecoverModalOpen(false)}
+                titleId="library-recovery-title"
+                panelClassName="w-full max-w-md bg-[#121214] border border-red-500/40 rounded-lg shadow-2xl overflow-hidden"
+            >
+                <div className="p-6 space-y-4">
+                    <h3 id="library-recovery-title" className="text-sm font-bold text-red-200 uppercase tracking-wider">
+                        Library Recovery
+                    </h3>
+                    <p className="text-xs text-[#a1a1aa] leading-relaxed">
+                        This runs the admin hardware recovery routine to clear stuck robotics or inconsistent drive states.
+                        Ensure no active backup or restore job is writing to tape. Type <span className="font-mono text-white">RECOVER</span> to proceed.
+                    </p>
+                    <input
+                        type="text"
+                        aria-label="Type RECOVER to confirm"
+                        value={recoverConfirmText}
+                        onChange={(e) => setRecoverConfirmText(e.target.value)}
+                        placeholder="RECOVER"
+                        className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-sm font-mono text-white focus:border-red-500/60 outline-none"
+                    />
+                    <div className="flex justify-end gap-3 pt-2">
+                        <button
+                            type="button"
+                            onClick={() => setRecoverModalOpen(false)}
+                            className="px-4 py-2 text-[#a1a1aa] hover:text-white text-[10px] font-bold uppercase tracking-widest"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="button"
+                            disabled={recoverConfirmText.trim() !== 'RECOVER' || recovering}
+                            onClick={() => void handleLibraryRecovery()}
+                            className="px-4 py-2 rounded bg-destructive hover:bg-red-500 text-white text-[10px] font-bold uppercase tracking-widest disabled:opacity-50"
+                        >
+                            {recovering ? 'Recovering...' : 'Run Recovery'}
+                        </button>
+                    </div>
+                </div>
+            </Modal>
+
+            <ConfirmationModal
+                isOpen={reconcileSummary !== null}
+                onClose={() => setReconcileSummary(null)}
+                onConfirm={() => void handleApplyFullReconcile()}
+                title="Apply Library Reconciliation"
+                message={reconcileSummary
+                    ? `Found ${reconcileSummary.library_only.length} tape(s) only in library, ${reconcileSummary.slot_mismatch.length} slot mismatch(es), and ${reconcileSummary.db_only.length} tape(s) only in database. Apply reconciliation updates to match physical library inventory?`
+                    : ''}
+                variant="warning"
+                confirmText="Apply Reconciliation"
             />
         </div>
     )

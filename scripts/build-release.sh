@@ -162,9 +162,15 @@ mkdir -p "${BUILD_SRC}" "${APPLIANCE_DIR}" "${OUT_DIR}"
 
 echo "==> Staging source tree (official_release=${OFFICIAL_RELEASE}, version=${EFFECTIVE_VERSION})..."
 if [[ "${FROM_WORKING_TREE}" -eq 1 ]]; then
-  # Stage only files that would be proposed for Git. Omit locally excluded
-  # reports, website sources and runtime state even from the test checkout.
-  git -C "${REPO_ROOT}" ls-files -co --exclude-standard -z > "${WORK_ROOT}/sources"
+  # Stage only existing files that would be proposed for Git. Omit deleted tracked
+  # files, locally excluded reports, website sources and runtime state.
+  git -C "${REPO_ROOT}" ls-files -co --exclude-standard -z | "${PYTHON_BIN}" -c '
+import os, sys
+root = sys.argv[1]
+data = sys.stdin.buffer.read().split(b"\0")
+out = [p for p in data if p and os.path.lexists(os.path.join(root.encode(), p))]
+sys.stdout.buffer.write(b"\0".join(out) + (b"\0" if out else b""))
+' "${REPO_ROOT}" > "${WORK_ROOT}/sources"
   rsync -a --from0 --files-from="${WORK_ROOT}/sources" \
     --exclude='.git' \
     --exclude='node_modules' \
@@ -410,6 +416,9 @@ tar -tzf "${ARCHIVE_PATH}" > "${TAR_LISTING}"
 for required_rel in \
   "${APPLIANCE_NAME}/install.sh" \
   "${APPLIANCE_NAME}/scripts/install.sh" \
+  "${APPLIANCE_NAME}/scripts/setup/fossilsafe-priv" \
+  "${APPLIANCE_NAME}/scripts/setup/fossilsafe-worker.service" \
+  "${APPLIANCE_NAME}/scripts/reassemble_split.py" \
   "${APPLIANCE_NAME}/requirements.txt" \
   "${APPLIANCE_NAME}/gunicorn.conf.py" \
   "${APPLIANCE_NAME}/LICENSE" \
@@ -420,6 +429,10 @@ for required_rel in \
   "${APPLIANCE_NAME}/assets/logo.svg" \
   "${APPLIANCE_NAME}/backend/lto_backend_main.py" \
   "${APPLIANCE_NAME}/backend/terminal_console.py" \
+  "${APPLIANCE_NAME}/backend/worker/daemon.py" \
+  "${APPLIANCE_NAME}/backend/services/move_service.py" \
+  "${APPLIANCE_NAME}/backend/services/recovery_kit_service.py" \
+  "${APPLIANCE_NAME}/backend/tape/probe.py" \
   "${APPLIANCE_NAME}/backend/openapi.json" \
   "${APPLIANCE_NAME}/frontend/dist/index.html" \
   "${APPLIANCE_NAME}/RELEASE_MANIFEST.json" \
@@ -432,7 +445,7 @@ do
   fi
 done
 
-FORBIDDEN_REGEX='(devtools/|hardware_acceptance_report|\.git(/|$)|node_modules/|backend/tests/|backend/generate_openapi\.py|frontend/src/|frontend/package\.json|frontend/package-lock\.json|requirements-dev\.txt|scripts/e2e/|scripts/build-release\.sh|scripts/check_docs\.py|scripts/generate-sbom\.py|scripts/schemas/|documentation_closure_report\.md|archive_move_implementation_plan\.md|/website/|^[^/]+/tests/|\.map$|\.db($|-)|\.key$|\.pem$|credential_key\.bin|\.flask_secret|test_venv/|/venv/|/\.DS_Store|/\._)'
+FORBIDDEN_REGEX='(devtools/|hardware_acceptance_report|hardware_remediation_closure_report\.md|features\.md|next_features_holiday_update\.md|\.git(/|$)|node_modules/|backend/tests/|backend/generate_openapi\.py|frontend/src/|frontend/package\.json|frontend/package-lock\.json|requirements-dev\.txt|scripts/e2e/|scripts/build-release\.sh|scripts/check_docs\.py|scripts/generate-sbom\.py|scripts/schemas/|documentation_closure_report\.md|archive_move_implementation_plan\.md|/website/|^[^/]+/tests/|\.map$|\.db($|-)|\.key$|\.pem$|credential_key\.bin|\.flask_secret|test_venv/|/venv/|/\.DS_Store|/\._)'
 if grep -E "${FORBIDDEN_REGEX}" "${TAR_LISTING}"; then
   echo "ERROR: Forbidden dev/test/secret file(s) found in release tarball!" >&2
   exit 1

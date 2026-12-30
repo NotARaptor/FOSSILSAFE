@@ -1,17 +1,6 @@
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom"
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import React, { useState, useEffect, ReactNode } from "react"
+import React, { useState, useEffect, ReactNode, Suspense, lazy } from "react"
 import AppLayout from "@/layouts/AppLayout"
-import DashboardPage from "@/pages/DashboardPage"
-import TapesPage from "@/pages/TapesPage"
-import JobsPage from "@/pages/JobsPage"
-import RestorePage from "@/pages/RestorePage"
-import EquipmentPage from "@/pages/EquipmentPage"
-import SettingsPage from "@/pages/SettingsPage"
-import RecoveryPage from "@/pages/RecoveryPage"
-import SchedulesPage from "@/pages/SchedulesPage"
-import SelfTestPage from "@/pages/SelfTestPage"
-import BackupSetsPage from "@/pages/BackupSetsPage"
 import SetupWizard from "@/pages/SetupWizard"
 import LoginPage from "@/pages/LoginPage"
 import { AuthProvider } from "@/contexts/AuthContext"
@@ -19,7 +8,24 @@ import { useAuth } from "@/contexts/authStore"
 import { DemoModeProvider } from "@/lib/demoMode"
 import { ToastProvider } from "@/contexts/ToastContext"
 
-const queryClient = new QueryClient()
+const DashboardPage = lazy(() => import("@/pages/DashboardPage"))
+const TapesPage = lazy(() => import("@/pages/TapesPage"))
+const JobsPage = lazy(() => import("@/pages/JobsPage"))
+const RestorePage = lazy(() => import("@/pages/RestorePage"))
+const EquipmentPage = lazy(() => import("@/pages/EquipmentPage"))
+const SettingsPage = lazy(() => import("@/pages/SettingsPage"))
+const RecoveryPage = lazy(() => import("@/pages/RecoveryPage"))
+const SchedulesPage = lazy(() => import("@/pages/SchedulesPage"))
+const SelfTestPage = lazy(() => import("@/pages/SelfTestPage"))
+const BackupSetsPage = lazy(() => import("@/pages/BackupSetsPage"))
+
+function RouteFallback() {
+  return (
+    <div className="flex h-64 items-center justify-center">
+      <div className="size-8 rounded-full border-2 border-primary/20 border-t-primary animate-spin" />
+    </div>
+  )
+}
 
 type AppState = 'loading' | 'error' | 'setup' | 'login' | '2fa' | 'authenticated'
 
@@ -39,7 +45,7 @@ function Pending2FAChallenge({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!code.trim()) {
-      setError('Enter the 6-digit verification code from your authenticator app')
+      setError('Enter your 6-digit authenticator code or a recovery code')
       return
     }
     setSubmitting(true)
@@ -70,20 +76,22 @@ function Pending2FAChallenge({
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-2">
             <label htmlFor="pending-2fa-code" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">
-              Authenticator Code
+              Authenticator or Recovery Code
             </label>
             <input
               id="pending-2fa-code"
               name="totp_code"
               type="text"
-              inputMode="numeric"
               value={code}
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-              className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-3 text-sm font-mono text-white focus:border-primary/50 outline-none text-center tracking-[0.5em]"
-              placeholder="000000"
-              maxLength={6}
+              onChange={(e) => setCode(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 12))}
+              className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-3 text-sm font-mono text-white focus:border-primary/50 outline-none text-center tracking-[0.25em]"
+              placeholder="000000 or XXXXX-XXXXX"
+              maxLength={12}
               autoFocus
             />
+            <p className="text-[10px] text-[#71717a] px-1">
+              Enter your 6-digit authenticator code or a single-use recovery code.
+            </p>
           </div>
           <button
             type="submit"
@@ -107,7 +115,7 @@ function Pending2FAChallenge({
 }
 
 function AppContent() {
-  const { user, isAuthenticated, requires2FA, isLoading, login, logout, verify2FA, checkAuth } = useAuth()
+  const { user, isAuthenticated, requires2FA, isLoading, login, logout, verify2FA } = useAuth()
   const [appState, setAppState] = useState<AppState>('loading')
   const [setupRequired, setSetupRequired] = useState<boolean | null>(null)
   const [bootError, setBootError] = useState<string | null>(null)
@@ -161,12 +169,10 @@ function AppContent() {
   const handleSetupComplete = (token: string, username: string, role: string) => {
     setSetupRequired(false)
     login(token, { id: 0, username, role, has_2fa: false })
-    void checkAuth()
   }
 
   const handleLogin = (token: string, username: string, role: string) => {
     login(token, { id: 0, username, role, has_2fa: false })
-    void checkAuth()
   }
 
   if (appState === 'error') {
@@ -219,21 +225,23 @@ function AppContent() {
 
   return (
     <BrowserRouter>
-      <Routes>
-        <Route element={<AppLayout />}>
-          <Route path="/" element={<DashboardPage />} />
-          <Route path="/tapes" element={<TapesPage />} />
-          <Route path="/jobs" element={<JobsPage />} />
-          <Route path="/schedules" element={<SchedulesPage />} />
-          <Route path="/restore" element={<RestorePage />} />
-          <Route path="/equipment" element={<EquipmentPage />} />
-          <Route path="/self-test" element={<SelfTestPage />} />
-          <Route path="/backup-sets" element={<BackupSetsPage />} />
-          <Route path="/recovery" element={<RecoveryPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Route>
-      </Routes>
+      <Suspense fallback={<RouteFallback />}>
+        <Routes>
+          <Route element={<AppLayout />}>
+            <Route path="/" element={<DashboardPage />} />
+            <Route path="/tapes" element={<TapesPage />} />
+            <Route path="/jobs" element={<JobsPage />} />
+            <Route path="/schedules" element={<SchedulesPage />} />
+            <Route path="/restore" element={<RestorePage />} />
+            <Route path="/equipment" element={<EquipmentPage />} />
+            <Route path="/self-test" element={<SelfTestPage />} />
+            <Route path="/backup-sets" element={<BackupSetsPage />} />
+            <Route path="/recovery" element={<RecoveryPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Route>
+        </Routes>
+      </Suspense>
     </BrowserRouter>
   )
 }
@@ -295,19 +303,17 @@ import { SocketProvider } from "@/contexts/SocketProvider"
 
 function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <ErrorBoundary>
-        <AuthProvider>
-          <DemoModeProvider>
-            <ToastProvider>
-                <SocketProvider>
-                  <AppContent />
-                </SocketProvider>
-              </ToastProvider>
-          </DemoModeProvider>
-        </AuthProvider>
-      </ErrorBoundary>
-    </QueryClientProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <DemoModeProvider>
+          <ToastProvider>
+            <SocketProvider>
+              <AppContent />
+            </SocketProvider>
+          </ToastProvider>
+        </DemoModeProvider>
+      </AuthProvider>
+    </ErrorBoundary>
   )
 }
 

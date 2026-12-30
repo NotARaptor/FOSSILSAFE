@@ -13,6 +13,7 @@ import {
 import { isPlaceholderTape } from "@/lib/media"
 import { useToast } from "@/contexts/toastStore"
 import CreateJobWizard from "@/components/CreateJobWizard"
+import { VerifiedMovePanel } from "@/components/jobs/VerifiedMovePanel"
 import { ContextPanel } from "@/components/ContextPanel"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import { AppIcon } from "@/components/ui/AppIcon"
@@ -48,6 +49,7 @@ export default function JobsPage() {
 
     const [jobs, setJobs] = useState<ExtendedJob[]>([]);
     const [restoreJobs, setRestoreJobs] = useState<RestoreJobRecord[]>([]);
+    const [restoreTotal, setRestoreTotal] = useState(0);
     const [verificationReports, setVerificationReports] = useState<VerificationReport[]>([]);
     const [jobCounts, setJobCounts] = useState<{ active: number; history: number; all: number }>({
         active: 0,
@@ -64,11 +66,15 @@ export default function JobsPage() {
     const [currentPage, setCurrentPage] = useState(1);
     const jobsPerPage = 25;
     const jobsRef = useRef<ExtendedJob[]>([]);
+    const restoreJobsRef = useRef<RestoreJobRecord[]>([]);
     const jobLogsRef = useRef<Record<number, Array<string | { timestamp?: string; level?: string; message?: string }>>>({});
     const jobLogStatusRef = useRef<Record<number, string>>({});
     useEffect(() => {
         jobsRef.current = jobs;
     }, [jobs]);
+    useEffect(() => {
+        restoreJobsRef.current = restoreJobs;
+    }, [restoreJobs]);
     useEffect(() => {
         jobLogsRef.current = jobLogs;
     }, [jobLogs]);
@@ -158,14 +164,19 @@ export default function JobsPage() {
         }
 
         if (statusFilter === 'restore') {
-            if (!silent && restoreJobs.length === 0) {
+            if (!silent && restoreJobsRef.current.length === 0) {
                 setLoading(true);
             }
-            const res = await api.getRestoreJobs(100);
+            const offset = (currentPage - 1) * jobsPerPage;
+            const res = await api.getRestoreJobs(jobsPerPage, offset);
             if (res.success && res.data) {
-                setRestoreJobs(res.data.jobs || []);
+                const fetchedRestoreJobs = res.data.jobs || [];
+                const total = res.data.total ?? fetchedRestoreJobs.length;
+                setRestoreJobs(fetchedRestoreJobs);
+                setRestoreTotal(total);
+                setTotalEntries(total);
                 setError(null);
-            } else if (!restoreJobs.length) {
+            } else if (!restoreJobsRef.current.length) {
                 setError(res.error || 'Failed to load restore jobs');
             }
             setLoading(false);
@@ -225,7 +236,7 @@ export default function JobsPage() {
             setError(res.error || 'Failed to load jobs');
         }
         setLoading(false);
-    }, [isDemoMode, currentPage, jobsPerPage, statusFilter, restoreJobs.length]);
+    }, [isDemoMode, currentPage, jobsPerPage, statusFilter]);
 
     useEffect(() => {
         let cancelled = false;
@@ -264,11 +275,14 @@ export default function JobsPage() {
             }
         };
         void fetchTapes();
+        if (!showCreateWizard && !selectedTapeBarcode) {
+            return;
+        }
         const interval = setInterval(() => {
             void fetchTapes();
         }, 15000);
         return () => clearInterval(interval);
-    }, [isDemoMode, mockTapes]);
+    }, [isDemoMode, mockTapes, showCreateWizard, selectedTapeBarcode]);
 
     const handleTabChange = (tab: JobFilterTab) => {
         setStatusFilter(tab);
@@ -348,10 +362,15 @@ export default function JobsPage() {
           })
         : jobs;
 
-    const totalPages = Math.max(1, Math.ceil((isDemoMode ? displayedJobs.length : totalEntries) / jobsPerPage));
-    const activeTotal = isDemoMode ? displayedJobs.length : totalEntries;
+    const activeTotal = statusFilter === 'restore'
+        ? restoreTotal
+        : (isDemoMode ? displayedJobs.length : totalEntries);
+    const totalPages = Math.max(1, Math.ceil(activeTotal / jobsPerPage));
     const startIdx = activeTotal === 0 ? 0 : (currentPage - 1) * jobsPerPage + 1;
-    const endIdx = isDemoMode ? Math.min(currentPage * jobsPerPage, activeTotal) : Math.min((currentPage - 1) * jobsPerPage + displayedJobs.length, activeTotal);
+    const currentPageCount = statusFilter === 'restore' ? restoreJobs.length : displayedJobs.length;
+    const endIdx = (isDemoMode && statusFilter !== 'restore')
+        ? Math.min(currentPage * jobsPerPage, activeTotal)
+        : Math.min((currentPage - 1) * jobsPerPage + currentPageCount, activeTotal);
 
     return (
         <div className="flex flex-col gap-6">
@@ -437,7 +456,7 @@ export default function JobsPage() {
                                 statusFilter === 'restore' ? "text-primary border-primary" : "text-[#a1a1aa] hover:text-white border-transparent"
                             )}
                         >
-                            Restore <span className="ml-2 px-1.5 py-0.5 rounded bg-[#18181b] text-[#a1a1aa] text-[9px]">{restoreJobs.length}</span>
+                            Restore <span className="ml-2 px-1.5 py-0.5 rounded bg-[#18181b] text-[#a1a1aa] text-[9px]">{restoreTotal || restoreJobs.length}</span>
                         </button>
                     </div>
 
@@ -878,6 +897,12 @@ export default function JobsPage() {
                 onClose={() => setSelectedTapeBarcode(null)}
                 showViewAction={true}
             />
+
+            {!isDemoMode && (
+                <div className="mt-4 px-1">
+                    <VerifiedMovePanel />
+                </div>
+            )}
         </div>
     );
 }

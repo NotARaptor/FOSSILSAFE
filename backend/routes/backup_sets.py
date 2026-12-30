@@ -121,3 +121,120 @@ def get_backup_set_graph(backup_set_id):
     except Exception as e:
         current_app.logger.exception("Graph generation failed")
         return error_response(str(e), code="graph_error", status_code=500)
+
+
+@backup_sets_bp.route('/<backup_set_id>/tree', methods=['GET'])
+@require_auth
+@require_role('viewer')
+def get_backup_set_tree(backup_set_id):
+    """Reconstruct a point-in-time directory listing across full + incremental snapshots."""
+    import os
+    try:
+        db = current_app.db
+        backup_set = db.get_backup_set(backup_set_id)
+        if not backup_set:
+            return error_response("Backup set not found", code="not_found", status_code=404)
+
+        snapshots = sorted(
+            db.get_backup_snapshots(backup_set_id) or [],
+            key=lambda s: (s.get('created_at') or '', s.get('id') or 0),
+        )
+        if not snapshots:
+            return success_response(data={'path': '', 'snapshot_id': None, 'directories': [], 'files': []})
+
+        req_snap = request.args.get('snapshot_id')
+        target_idx = len(snapshots) - 1
+        if req_snap is not None and str(req_snap).strip() != '':
+            found = False
+            for idx, snap in enumerate(snapshots):
+                if str(snap.get('id')) == str(req_snap).strip():
+                    target_idx = idx
+                    found = True
+                    break
+            if not found:
+                return error_response("Snapshot not found in backup set", code="not_found", status_code=404)
+
+        chain = snapshots[:target_idx + 1]
+        # Start from the latest full snapshot in chain (if any)
+        def _snap_mode(snap_row):
+            m = snap_row.get('backup_mode')
+            if m:
+                return str(m).lower()
+            mp = snap_row.get('manifest_path')
+            if mp and os.path.exists(mp):
+                try:
+                    with open(mp, 'r', encoding='utf-8') as fh:
+                        return str(json.load(fh).get('backup_mode') or 'full').lower()
+                except Exception:
+                    return 'full'
+            return 'full'
+
+        start_idx = 0
+        for idx in range(len(chain) - 1, -1, -1):
+            if _snap_mode(chain[idx]) == 'full':
+                start_idx = idx
+                break
+        active_chain = chain[start_idx:]
+
+        state: dict = {}
+        for snap in active_chain:
+            manifest_path = snap.get('manifest_path')
+            entries = None
+            if manifest_path and os.path.exists(manifest_path):
+                try:
+                    with open(manifest_path, 'r', encoding='utf-8') as handle:
+                        manifest = json.load(handle)
+                    entries = manifest.get('files') or []
+                    for deleted in manifest.get('deleted_files') or []:
+                        state.pop(str(deleted).replace('\\', '/').lstrip('/'), None)
+                except Exception:
+                    entries = None
+            if entries is None and snap.get('job_id') and hasattr(db, 'get_files_by_job'):
+                entries = db.get_files_by_job(snap['job_id']) or []
+            for entry in entries or []:
+                rel = str(entry.get('path') or entry.get('file_path') or '').replace('\\', '/').lstrip('/')
+                if not rel:
+                    continue
+                if entry.get('deleted'):
+                    state.pop(rel, None)
+                    continue
+                state[rel] = {
+                    'path': rel,
+                    'size': int(entry.get('size') or entry.get('file_size') or 0),
+                    'checksum': entry.get('checksum') or '',
+                    'snapshot_id': snap.get('id'),
+                }
+
+        req_path = (request.args.get('path') or '').replace('\\', '/').strip('/')
+        if '..' in [p for p in req_path.split('/') if p]:
+            return error_response("Invalid path", code="invalid_path", status_code=400)
+        prefix = f"{req_path}/" if req_path else ""
+
+        directories = set()
+        files = []
+        for rel, meta in sorted(state.items()):
+            if prefix and not rel.startswith(prefix):
+                continue
+            remainder = rel[len(prefix):] if prefix else rel
+            if not remainder:
+                continue
+            if '/' in remainder:
+                directories.add(remainder.split('/', 1)[0])
+            else:
+                files.append({
+                    'name': remainder,
+                    'path': rel,
+                    'size': meta['size'],
+                    'checksum': meta['checksum'],
+                    'snapshot_id': meta['snapshot_id'],
+                })
+
+        return success_response(data={
+            'path': req_path,
+            'snapshot_id': active_chain[-1].get('id'),
+            'directories': sorted(directories),
+            'files': files,
+        })
+    except Exception as e:
+        current_app.logger.exception("Tree generation failed")
+        return error_response(str(e), code="tree_error", status_code=500)

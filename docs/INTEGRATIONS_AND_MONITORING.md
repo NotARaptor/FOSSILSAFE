@@ -86,3 +86,34 @@ Requires `viewer` role (or `X-API-Key`) and returns `text/plain` OpenMetrics out
 - Read `GET /api/autopilot/status` and `GET /api/autopilot/next-action` to see current state and proposed work. Compare `GET /api/autopilot/actions` with `GET /api/autopilot/alerts`. Acknowledging an alert records receipt. Check the underlying condition separately.
 - Review `GET /api/autopilot/settings` before an administrator changes automatic resolution or destructive automation. Leave destructive automation disabled unless the affected media and recovery plan have been reviewed.
 - Operators can add windows with `POST /api/maintenance/windows` using `start_time` and `end_time`. Review the windows with GET on the same path. Check `GET /api/maintenance/active`, `GET /api/locks` and running jobs before servicing a drive. A maintenance window alone does not establish that the drive is idle.
+
+## Example Prometheus Alert Rules
+
+```yaml
+groups:
+  - name: fossilsafe
+    rules:
+      - alert: FossilSafeTapeAlertWarning
+        expr: increase(fossilsafe_tape_alerts_total{severity=~"warning|critical"}[1h]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "FossilSafe recorded tape alerts"
+      - alert: FossilSafeFailedJobs
+        expr: fossilsafe_jobs_total{status="failed"} > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "FossilSafe has failed backup or maintenance jobs"
+```
+
+### Adaptive Staging Buffer Prometheus Metrics
+
+Exposed alongside existing metrics at `/api/system/metrics/prometheus` and JSON telemetry at `/api/system/streaming/telemetry`:
+
+- `fossilsafe_staging_buffer_fill_ratio` — current staging buffer fill ratio (`0..1`)
+- `fossilsafe_staging_feeder_bytes_per_second` — source feeder throughput (bytes/sec)
+- `fossilsafe_staging_writer_bytes_per_second` — tape writer throughput (bytes/sec)
+- `fossilsafe_drive_underruns_total` — cumulative low-water underrun pauses protecting against shoe-shining

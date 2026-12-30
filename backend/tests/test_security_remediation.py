@@ -1,4 +1,4 @@
-"""Permanent regression tests for Phase 1 security and integrity remediations."""
+"""Permanent regression tests for security and integrity controls."""
 
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ def test_kms_local_delete_key_vault_config_and_http_statuses(isolated_app, monke
         fail_vault = client.post(
             "/api/kms/config",
             headers=hdr,
-            json={"type": "vault", "vault_addr": "http://127.0.0.1:8200", "vault_token": "tok-1"},
+            json={"type": "vault", "vault_addr": "https://vault.example.com:8200", "vault_token": "tok-1"},
         )
         assert fail_vault.status_code == 502
 
@@ -134,7 +134,7 @@ def test_kms_local_delete_key_vault_config_and_http_statuses(isolated_app, monke
         ok_vault = client.post(
             "/api/kms/config",
             headers=hdr,
-            json={"type": "vault", "vault_addr": "http://127.0.0.1:8200", "vault_token": "tok-1"},
+            json={"type": "vault", "vault_addr": "https://vault.example.com:8200", "vault_token": "tok-1"},
         )
         assert ok_vault.status_code == 200
         assert isinstance(KMSProvider().provider, VaultKeyProvider)

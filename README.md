@@ -31,7 +31,7 @@ This command requires a published appliance archive and its checksum. The bootst
 )
 ```
 
-For a headless installation, append `--headless` to the final `sudo bash` command inside the block. For a download-only check, replace that command with `env FOSSILSAFE_DRY_RUN=1 bash "${tmp_dir}/get-fossilsafe.sh"`. Add `FOSSILSAFE_VERSION=1.0.1` after `env` to select that version if published. See the [bootstrap script](https://github.com/NotARaptor/FOSSILSAFE/blob/main/scripts/get-fossilsafe.sh) and [installation guide](docs/INSTALL.md) for upgrades.
+For a headless installation, append `--headless` to the final `sudo bash` command inside the block. For a download-only check, replace that command with `env FOSSILSAFE_DRY_RUN=1 bash "${tmp_dir}/get-fossilsafe.sh"`. Add `FOSSILSAFE_VERSION=1.1.0` after `env` to select that version if published. See the [bootstrap script](https://github.com/NotARaptor/FOSSILSAFE/blob/main/scripts/get-fossilsafe.sh) and [installation guide](docs/INSTALL.md) for upgrades.
 
 After a standard installation, open the Web UI over HTTPS at `https://<host>`.
 
@@ -113,7 +113,7 @@ This inventory covers operator workflows and administration. The [API matrix](do
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "${tmp_dir}"' EXIT
   cd "${tmp_dir}"
-  VERSION="1.0.1"
+  VERSION="1.1.0"
   curl -fLO "https://github.com/NotARaptor/FOSSILSAFE/releases/download/v${VERSION}/fossilsafe-${VERSION}.tar.gz"
   curl -fLO "https://github.com/NotARaptor/FOSSILSAFE/releases/download/v${VERSION}/fossilsafe-${VERSION}.tar.gz.sha256"
   sha256sum -c "fossilsafe-${VERSION}.tar.gz.sha256"

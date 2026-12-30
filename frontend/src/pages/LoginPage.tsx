@@ -184,18 +184,23 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
 
                         {requires2FA && (
                             <div className="space-y-2">
-                                <label htmlFor="login-totp" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">2FA Code</label>
+                                <label htmlFor="login-totp" className="block text-[10px] font-bold text-[#a1a1aa] uppercase tracking-widest px-1">
+                                    2FA or Recovery Code
+                                </label>
                                 <input
                                     id="login-totp"
                                     name="totp_code"
                                     type="text"
                                     value={totpCode}
-                                    onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                                    className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-3 text-sm font-mono text-white focus:border-primary/50 outline-none transition-all text-center tracking-[0.5em]"
-                                    placeholder="000000"
-                                    maxLength={6}
+                                    onChange={(e) => setTotpCode(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 12))}
+                                    className="w-full bg-black/40 border border-[#27272a] rounded px-4 py-3 text-sm font-mono text-white focus:border-primary/50 outline-none transition-all text-center tracking-[0.25em]"
+                                    placeholder="000000 or XXXXX-XXXXX"
+                                    maxLength={12}
                                     autoFocus
                                 />
+                                <p className="text-[10px] text-[#71717a] px-1">
+                                    Enter your 6-digit authenticator code or a single-use recovery code.
+                                </p>
                             </div>
                         )}
 

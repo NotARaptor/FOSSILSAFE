@@ -13,7 +13,8 @@ from backend.database import Database
 
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
-    monkeypatch.setenv("FOSSILSAFE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("FOSSILSAFE_DATA_DIR", str(tmp_path / 'data'))
+    (tmp_path / 'data').mkdir(exist_ok=True)
     db = Database(str(tmp_path / 'reader.db'))
     ctrl = MagicMock()
     dirs = {t: tmp_path / t for t in ['FIRST', 'LAST']}
@@ -121,7 +122,8 @@ def test_bad_chain_cannot_import_partial_run(rig, fault, monkeypatch, tmp_path):
 
 
 def test_capacity_retry_and_exhaustion(tmp_path, monkeypatch):
-    monkeypatch.setenv('FOSSILSAFE_DATA_DIR', str(tmp_path))
+    monkeypatch.setenv('FOSSILSAFE_DATA_DIR', str(tmp_path / 'data'))
+    (tmp_path / 'data').mkdir(exist_ok=True)
     src = tmp_path / 'src'
     src.mkdir()
     (src / 'big').write_bytes(bytes(50))

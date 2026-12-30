@@ -108,6 +108,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
     const [compression, setCompression] = useState(true)
     const [encryption, setEncryption] = useState<'none' | 'software' | 'hardware'>('none')
     const [encryptionPassword, setEncryptionPassword] = useState('')
+    const [bandwidthLimit, setBandwidthLimit] = useState('')
     const [isLoading, setIsLoading] = useState(false)
     const [error, setError] = useState('')
     const [statusNotice, setStatusNotice] = useState('')
@@ -213,6 +214,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
         setCompression(true)
         setEncryption('none')
         setEncryptionPassword('')
+        setBandwidthLimit('')
         setConfirmArchive(false)
         setPreflightResults(null)
         setIsPreflighting(false)
@@ -487,6 +489,10 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                     throw new Error(res.error || 'Failed to initiate restore')
                 }
             } else {
+                const parsedBw = bandwidthLimit.trim() ? Number(bandwidthLimit.trim()) : null
+                if (parsedBw !== null && (!Number.isFinite(parsedBw) || (parsedBw !== 0 && (parsedBw < 1 || parsedBw > 10000)))) {
+                    throw new Error('Bandwidth limit must be between 1 and 10000 MiB/s (or blank for unlimited)')
+                }
                 const res = await api.createJob({
                     job_type: jobType,
                     name: `${jobType}_${Date.now()}`,
@@ -500,7 +506,8 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                     confirm_archive_delete: jobType === 'archive' ? confirmArchive : false,
                     preflight_passed: true,
                     pre_job_hook: preHook,
-                    post_job_hook: postHook
+                    post_job_hook: postHook,
+                    bandwidth_limit_mibps: parsedBw || null,
                 })
 
                 if (res.success && res.data) {
@@ -717,7 +724,14 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                         key={source.id}
                                                         onClick={() => {
                                                             setSelectedSourceId(source.id);
-                                                            setSourcePath(source.config?.path || (source.config?.bucket ? `s3://${source.config.bucket}` : ''));
+                                                            const cfg = source.config || {};
+                                                            const resolved =
+                                                                cfg.path ||
+                                                                (source.type === 's3' && cfg.bucket ? `s3://${cfg.bucket}` : '') ||
+                                                                (source.type === 'b2' && cfg.bucket ? `b2://${cfg.bucket}` : '') ||
+                                                                (source.type === 'nfs' && cfg.host ? `${cfg.host}:${cfg.export_path || cfg.share || ''}` : '') ||
+                                                                ((source.type === 'ssh' || source.type === 'rsync') && cfg.host ? `${cfg.host}:${cfg.remote_path || cfg.path || ''}` : '');
+                                                            setSourcePath(resolved);
                                                         }}
                                                         className={cn(
                                                             "flex items-center gap-3 p-3 rounded border text-left transition-all",
@@ -740,7 +754,7 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                                         <div>
                                                             <div className="text-xs font-bold text-white mb-0.5">{source.name}</div>
                                                             <div className="text-[10px] text-[#a1a1aa] font-mono truncate max-w-[200px] flex items-center gap-1">
-                                                                {source.config?.path || source.config?.bucket || 'No path configured'}
+                                                                {source.config?.path || source.config?.bucket || source.config?.host || 'No path configured'}
                                                             </div>
                                                         </div>
                                                         {selectedSourceId === source.id && (
@@ -1161,6 +1175,23 @@ export default function CreateJobWizard({ isOpen, onClose, onSuccess, tapes = []
                                         ))}
                                     </div>
                                     </div>
+                            </div>
+
+                            <div className="space-y-1.5">
+                                <label htmlFor="wizard-bandwidth-limit" className="text-[10px] font-bold text-[#a1a1aa] uppercase tracking-wider px-1">
+                                    Bandwidth Limit (MiB/s, blank = unlimited)
+                                </label>
+                                <input
+                                    id="wizard-bandwidth-limit"
+                                    type="number"
+                                    min={1}
+                                    max={10000}
+                                    step="any"
+                                    value={bandwidthLimit}
+                                    onChange={(e) => setBandwidthLimit(e.target.value)}
+                                    placeholder="Unlimited"
+                                    className="w-full bg-black/40 border border-[#27272a] rounded px-3 py-2 text-xs font-mono text-white focus:border-primary/50 outline-none"
+                                />
                             </div>
 
                             {/* Zero-Knowledge Passphrase Input */}

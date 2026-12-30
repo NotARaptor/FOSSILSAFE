@@ -7,6 +7,8 @@ def validate_job_name(name: str) -> Tuple[bool, Optional[str]]:
     """Validate job name"""
     if not name:
         return False, "Job name is required"
+    if not isinstance(name, str):
+        return False, "Job name must be a string"
     if len(name) > 255:
         return False, "Job name is too long (max 255 characters)"
     if len(name) < 2:
@@ -76,6 +78,11 @@ def validate_local_path(path_str: str) -> Tuple[bool, Optional[str]]:
         from backend import config_store
         data_dir = os.path.realpath(config_store.get_data_dir())
         install_dir = os.path.realpath('/opt/fossilsafe')
+        browser_ready_dir = os.path.realpath(os.path.join(data_dir, 'staging', 'ready'))
+
+        # Permit browser-staged uploads inside staging/ready while blocking the rest of data_dir.
+        if path == browser_ready_dir or path.startswith(browser_ready_dir + os.sep):
+            return True, None
 
         restricted_prefixes = [
             '/proc', '/sys', '/dev', '/run', '/var/run', '/boot', '/etc', '/bin', '/sbin', '/usr/bin', '/usr/sbin',

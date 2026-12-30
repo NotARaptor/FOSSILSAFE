@@ -13,12 +13,12 @@ import json
 import logging
 import os
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from backend.catalog_security import logical_path
 from backend.drive_reservations import drive_reservations
-from backend.utils.encryption import EncryptionManager, HEADER_v1, HEADER_v2, is_encrypted_header
+from backend.tape.session import TapeSession
+from backend.utils.payload_codec import PayloadCodec, sha256_file
 
 logger = logging.getLogger(__name__)
 
@@ -217,12 +217,14 @@ class AdvancedRestoreEngine:
         self.db.update_restore_job_status(restore_job_id, 'running')
 
         drive_reserved = False
+        lib_id = getattr(self.tape_controller, 'library_id', None) or 'default'
         try:
             acquired, busy_reason = drive_reservations.acquire(
                 0,
                 "restore",
                 restore_job_id,
                 detail=f"tapes={','.join(plan.tape_order)}",
+                library_id=lib_id,
             )
             if not acquired:
                 raise RuntimeError(busy_reason or "Drive 0 is busy")
@@ -296,7 +298,7 @@ class AdvancedRestoreEngine:
             return False
         finally:
             if drive_reserved:
-                drive_reservations.release(0, restore_job_id)
+                drive_reservations.release(0, restore_job_id, library_id=lib_id)
             if hasattr(self.db, 'release_connection'):
                 self.db.release_connection()
     
@@ -433,22 +435,29 @@ class AdvancedRestoreEngine:
                                  allow_overwrite: bool = False,
                                  encryption_password: Optional[str] = None,
                                  simulation_mode: bool = False,
-                                 restored_offset: int = 0) -> Tuple[int, int]:
+                                 restored_offset: int = 0,
+                                 drive: int = 0) -> Tuple[int, int]:
         """Restore files from a single tape and return (restored_count, failed_count)."""
-        # Mount tape (LTFS)
-        try:
-            controller = self.tape_controller
-            if self.library_manager:
-                found = self.library_manager.find_controller_for_tape(tape_barcode)
-                if found: controller = found
-
-            mount_point = controller.mount_ltfs(tape_barcode)
-        except Exception as e:
-            raise Exception(f"Failed to mount tape {tape_barcode}: {e}")
-        
         restored_count = 0
         failed_count = 0
-        try:
+        session = TapeSession(
+            self.tape_controller,
+            tape_barcode,
+            "restore",
+            restore_job_id,
+            drive=drive,
+            library_manager=self.library_manager,
+            detail=tape_barcode,
+            load=False,
+            mount=False,
+            existing_reservation_owner=restore_job_id,
+        )
+        with session:
+            try:
+                mount_point = session.mount_volume()
+            except Exception as e:
+                raise Exception(f"Failed to mount tape {tape_barcode}: {e}")
+
             if not simulation_mode:
                 os.makedirs(destination, exist_ok=True)
             
@@ -484,7 +493,7 @@ class AdvancedRestoreEngine:
                 latest_job = self.db.get_restore_job(restore_job_id)
                 if latest_job and latest_job.get('status') == 'cancelled':
                     logger.info(f"Restore {restore_job_id} cancelled")
-                    return restored_count, failed_count
+                    break
 
                 file_path_on_tape = file_record.get('file_path_on_tape')
                 if not file_path_on_tape:
@@ -513,87 +522,93 @@ class AdvancedRestoreEngine:
                     stage_parent = dest_dir if not simulation_mode else None
                     with tempfile.TemporaryDirectory(prefix=".restore_stage_", dir=stage_parent) as stage_dir:
                         temp_path = os.path.join(stage_dir, "payload")
-                        # Copy payload bytes only so LTFS 0777 mode bits are never inherited.
-                        shutil.copyfile(source_path, temp_path)
+                        if file_record.get('bundle_path'):
+                            from backend.tape.small_file_bundler import extract_bundle_member
+                            bundle_rel = str(file_record['bundle_path']).lstrip('/')
+                            bundle_full = os.path.join(mount_point, bundle_rel)
+                            bundle_real = os.path.realpath(bundle_full)
+                            if bundle_real != mount_real and not bundle_real.startswith(mount_real + os.sep):
+                                raise ValueError(f"Unsafe bundle path on tape: {bundle_rel}")
+                            compression = (file_record.get('compression') or 'none').lower()
+                            enc_alg = (file_record.get('encryption_algorithm') or 'none').lower()
+                            enc_mode = 'software' if (file_record.get('is_encrypted') or enc_alg not in ('none', '', 'hardware')) else 'none'
+                            decryption_password = encryption_password or job_meta.get('encryption_password') or job_meta.get('password')
+                            extract_bundle_member(
+                                bundle_real,
+                                file_record.get('bundle_member_offset'),
+                                file_record.get('bundle_member_length'),
+                                temp_path,
+                                member_path=file_record.get('file_path'),
+                                compression=compression if compression in ('zstd', 'gzip', 'lz4') else 'none',
+                                encryption=enc_mode,
+                                password=decryption_password,
+                                expected_sha256=file_record.get('checksum') or None,
+                                expected_xxhash64=file_record.get('checksum_xxhash64') or None,
+                                checksum_algorithm=file_record.get('checksum_algorithm'),
+                                file_mode=file_record.get('file_mode'),
+                            )
+                        elif file_record.get('split') and file_record.get('parts'):
+                            resolved_parts = []
+                            for part in file_record['parts']:
+                                part_rel = (part.get('part_path') or '').lstrip('/')
+                                part_full = os.path.join(mount_point, part_rel)
+                                part_real = os.path.realpath(part_full)
+                                if part_real != mount_real and not part_real.startswith(mount_real + os.sep):
+                                    raise ValueError(f"Unsafe split part path: {part_rel}")
+                                item = dict(part)
+                                item['file_path'] = part_real
+                                resolved_parts.append(item)
+                            self.reassemble_split_entry(
+                                resolved_parts,
+                                temp_path,
+                                expected_whole_sha256=file_record.get('whole_sha256') or file_record.get('checksum'),
+                            )
+                        else:
+                            # Copy payload bytes only so LTFS 0777 mode bits are never inherited.
+                            shutil.copyfile(source_path, temp_path)
 
-                        # Check for encryption header
-                        is_encrypted = False
-                        try:
-                            with open(temp_path, 'rb') as f:
-                                header = f.read(max(len(HEADER_v1), len(HEADER_v2)))
-                                if is_encrypted_header(header):
-                                    is_encrypted = True
-                        except Exception:
-                            pass
+                        if not file_record.get('bundle_path'):
+                            decryption_password = encryption_password
+                            if PayloadCodec.is_encrypted_file(temp_path):
+                                if not decryption_password:
+                                    decryption_password = job_meta.get('encryption_password') or job_meta.get('password')
+                                if not decryption_password:
+                                    raise Exception(f"File {file_path_on_tape} is encrypted but no password provided")
 
-                        # Decrypt if needed
-                        if is_encrypted:
-                            if not encryption_password:
-                                decryption_password = job_meta.get('encryption_password') or job_meta.get('password')
-                            else:
-                                decryption_password = encryption_password
+                            # Decompress if backup job or rebuilt on-tape catalog used software compression
+                            compression = (file_record.get('compression') or '').lower()
+                            if (not compression or compression == 'none') and not file_record.get('catalog_run') and file_record.get('job_id') is not None:
+                                jid = int(file_record['job_id'])
+                                if jid not in job_compression_cache:
+                                    src_job = self.db.get_job(jid) or {}
+                                    job_comp = (src_job.get('compression') or '').lower()
+                                    if not job_comp or job_comp == 'none':
+                                        job_comp = catalog_compression_by_job.get(jid, 'none')
+                                    job_compression_cache[jid] = job_comp
+                                compression = job_compression_cache[jid]
 
-                            if not decryption_password:
-                                raise Exception(f"File {file_path_on_tape} is encrypted but no password provided")
-                            
-                            try:
-                                decrypted_path = temp_path + '.dec'
-                                salt = EncryptionManager.read_salt(temp_path)
-                                key, _ = EncryptionManager.derive_key(decryption_password, salt)
-                                manager = EncryptionManager(key)
-                                manager.decrypt_file(temp_path, decrypted_path)
-                                
-                                # Replace encrypted temp with decrypted
-                                os.remove(temp_path)
-                                temp_path = decrypted_path
-                            except Exception as e:
-                                raise Exception(f"Decryption failed for {file_path_on_tape}: {e}")
+                            temp_path = PayloadCodec.decode_file(
+                                temp_path,
+                                stage_dir,
+                                compression=compression if compression in ('zstd', 'gzip', 'lz4') else 'none',
+                                encryption_password=decryption_password,
+                                validate_magic=True,
+                            )
 
-                        # Decompress if backup job or rebuilt on-tape catalog used software compression
-                        compression = (file_record.get('compression') or '').lower()
-                        if (not compression or compression == 'none') and not file_record.get('catalog_run') and file_record.get('job_id') is not None:
-                            jid = int(file_record['job_id'])
-                            if jid not in job_compression_cache:
-                                src_job = self.db.get_job(jid) or {}
-                                job_comp = (src_job.get('compression') or '').lower()
-                                if not job_comp or job_comp == 'none':
-                                    job_comp = catalog_compression_by_job.get(jid, 'none')
-                                job_compression_cache[jid] = job_comp
-                            compression = job_compression_cache[jid]
-
-                        if compression in ('zstd', 'gzip', 'lz4'):
-                            magic_map = {
-                                'zstd': b'\x28\xb5\x2f\xfd',
-                                'gzip': b'\x1f\x8b',
-                                'lz4': b'\x04\x22\x4d\x18',
-                            }
-                            with open(temp_path, 'rb') as f:
-                                magic = f.read(4)
-                            if not magic.startswith(magic_map[compression]):
-                                raise ValueError(f"Compression header mismatch for {file_path_on_tape} (expected {compression})")
-                            decompressed_path = temp_path + '.decomp'
-                            if compression == 'zstd':
-                                subprocess.run(['zstd', '-d', '-f', '-q', temp_path, '-o', decompressed_path], check=True)
-                            elif compression == 'gzip':
-                                with open(decompressed_path, 'wb') as out_f:
-                                    subprocess.run(['gzip', '-d', '-c', temp_path], stdout=out_f, check=True)
-                            elif compression == 'lz4':
-                                subprocess.run(['lz4', '-d', '-f', '-q', temp_path, decompressed_path], check=True)
-                            os.remove(temp_path)
-                            temp_path = decompressed_path
-
-                        # Always verify SHA-256 against catalog checksum when present
+                        # Verify recorded checksum(s) honestly (SHA-256 and/or xxHash64)
                         expected_hash = file_record.get('checksum')
-                        if expected_hash:
-                            import hashlib
-                            hasher = hashlib.sha256()
-                            with open(temp_path, 'rb') as f:
-                                for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                                    hasher.update(chunk)
-                            actual_hash = hasher.hexdigest()
-                            if actual_hash != expected_hash:
-                                logger.error(f"Checksum mismatch for {file_path_on_tape}: expected {expected_hash}, got {actual_hash}")
-                                raise Exception(f"Integrity verification failed for {file_path_on_tape}")
+                        expected_xxh = file_record.get('checksum_xxhash64')
+                        if expected_hash or expected_xxh:
+                            from backend.utils.checksums import verify_file_checksums
+                            ok_chk, chk_detail, _ = verify_file_checksums(
+                                temp_path,
+                                expected_sha256=expected_hash or None,
+                                expected_xxhash64=expected_xxh or None,
+                                algorithm=file_record.get('checksum_algorithm'),
+                            )
+                            if not ok_chk:
+                                logger.error(f"Checksum mismatch for {file_path_on_tape}: {chk_detail}")
+                                raise Exception(f"Integrity verification failed for {file_path_on_tape}: {chk_detail}")
 
                         if not simulation_mode:
                             recorded_mode = file_record.get('file_mode')
@@ -620,20 +635,24 @@ class AdvancedRestoreEngine:
                     
                 except Exception as e:
                     failed_count += 1
-                    logger.error(f"Failed to restore {file_path_on_tape}: {e}")
+                    err_text = str(e)
+                    if not err_text:
+                        err_text = (
+                            "Decryption failed (invalid passphrase or corrupted ciphertext)"
+                            if type(e).__name__ == "InvalidTag"
+                            else type(e).__name__
+                        )
+                    logger.error(f"Failed to restore {file_path_on_tape}: {err_text}")
             
             logger.info(
                 f"Restored {restored_count}/{len(files)} files from {tape_barcode}"
             )
-            return restored_count, failed_count
-            
-        finally:
-            if controller.unmount_ltfs() is False:
-                raise RuntimeError("Restore unmount failed")
-            eject = controller.should_eject_after_job() if hasattr(controller, 'should_eject_after_job') else None
-            unload_res = controller.unload_tape(eject=False) if eject is False else controller.unload_tape()
-            if unload_res is False:
-                raise RuntimeError("Restore unload failed")
+
+        if session.unmount_error is not None:
+            raise RuntimeError("Restore unmount failed") from session.unmount_error
+        if session.unload_error is not None:
+            raise RuntimeError("Restore unload failed") from session.unload_error
+        return restored_count, failed_count
     
     def _get_safe_destination(self, base_dest: str, file_path: str) -> str:
         """
@@ -692,175 +711,161 @@ class AdvancedRestoreEngine:
         
         import threading
         import time
+        from backend.tape.drive_allocator import DriveAllocator
         owner_id = threading.get_ident()
-        reserved = False
+        selected_drive = None
+        lib_id = getattr(self.tape_controller, 'library_id', None) or 'default'
+        allocator = DriveAllocator(self.tape_controller, drive_reservations)
         try:
-            import hashlib
-            busy_reason = None
             deadline = time.time() + 60
             while True:
-                reserved, busy_reason = drive_reservations.acquire(
-                    0, "verify", owner_id, detail=f"Tape {tape_barcode}"
-                )
-                if reserved or time.time() >= deadline:
+                selected_drive = allocator.allocate_drive("verify", owner_id, library_id=lib_id)
+                if selected_drive is not None or time.time() >= deadline:
                     break
                 time.sleep(1)
-            if not reserved:
-                raise RuntimeError(busy_reason or f"Drive 0 is currently busy; cannot verify tape {tape_barcode}")
+            if selected_drive is None:
+                raise RuntimeError(f"No available drive to verify tape {tape_barcode}")
 
-            # Resolve controller
-            controller = self.tape_controller
-            if self.library_manager:
-                found = self.library_manager.find_controller_for_tape(tape_barcode)
-                if found: controller = found
-
-            # Load and mount tape
-            controller.load_tape(tape_barcode)
-            mount_point = controller.mount_ltfs(tape_barcode)
-            
+            session = TapeSession(
+                self.tape_controller,
+                tape_barcode,
+                "verify",
+                owner_id,
+                drive=selected_drive,
+                library_manager=self.library_manager,
+                detail=f"Tape {tape_barcode}",
+                existing_reservation_owner=owner_id,
+            )
             try:
-                from backend.portable_recovery import validate_existing
-                validate_existing(Path(mount_point), tape_barcode)
-                # 1. Load and Verify all Catalogs
-                catalog_entries = self._load_tape_catalogs(mount_point)
-                if not catalog_entries:
-                    raise Exception("No catalog found on tape. Tape may not have been formatted by FossilSafe.")
+                with session:
+                    mount_point = session.mount_point
+                    from backend.portable_recovery import validate_existing
+                    validate_existing(Path(mount_point), tape_barcode)
+                    # 1. Load and Verify all Catalogs
+                    catalog_entries = self._load_tape_catalogs(mount_point)
+                    if not catalog_entries:
+                        raise Exception("No catalog found on tape. Tape may not have been formatted by FossilSafe.")
 
-                def _catalog_sort_key(item):
-                    name, data = item
-                    ts = str(data.get('updated_at') or data.get('created_at') or data.get('generated') or '')
-                    try:
-                        jid = int(data.get('job_id') or 0)
-                    except (TypeError, ValueError):
-                        jid = 0
-                    return (ts, jid, name)
+                    def _catalog_sort_key(item):
+                        name, data = item
+                        ts = str(data.get('updated_at') or data.get('created_at') or data.get('generated') or '')
+                        try:
+                            jid = int(data.get('job_id') or 0)
+                        except (TypeError, ValueError):
+                            jid = 0
+                        return (ts, jid, name)
 
-                catalog_entries.sort(key=_catalog_sort_key)
+                    catalog_entries.sort(key=_catalog_sort_key)
 
-                from backend.catalog_security import verify_catalog
-                all_valid = True
-                messages = []
-                latest_by_path: Dict[str, Dict] = {}
-                for cat_name, catalog_data in catalog_entries:
-                    is_valid, msg = verify_catalog(catalog_data)
-                    messages.append(f"{cat_name}: {msg}")
-                    if not is_valid:
-                        all_valid = False
-                        results['errors'].append(f"Catalog Signature Error ({cat_name}): {msg}")
-                    if not is_valid:
-                        continue
-                    for file_info in catalog_data.get('files', []):
-                        fp = file_info.get('file_path_on_tape') or file_info.get('path')
-                        if fp:
-                            entry_copy = dict(file_info)
-                            if not entry_copy.get('compression') and catalog_data.get('compression'):
-                                entry_copy['compression'] = catalog_data.get('compression')
-                            latest_by_path[fp] = entry_copy
-                all_files = list(latest_by_path.values())
+                    from backend.catalog_security import verify_catalog
+                    all_valid = True
+                    messages = []
+                    latest_by_path: Dict[str, Dict] = {}
+                    for cat_name, catalog_data in catalog_entries:
+                        is_valid, msg = verify_catalog(catalog_data)
+                        messages.append(f"{cat_name}: {msg}")
+                        if not is_valid:
+                            all_valid = False
+                            results['errors'].append(f"Catalog Signature Error ({cat_name}): {msg}")
+                        if not is_valid:
+                            continue
+                        for file_info in catalog_data.get('files', []):
+                            fp = file_info.get('file_path_on_tape') or file_info.get('path')
+                            if fp:
+                                entry_copy = dict(file_info)
+                                if not entry_copy.get('compression') and catalog_data.get('compression'):
+                                    entry_copy['compression'] = catalog_data.get('compression')
+                                latest_by_path[fp] = entry_copy
+                    all_files = list(latest_by_path.values())
 
-                results['catalog_verified'] = all_valid
-                results['catalog_message'] = '; '.join(messages)
-                
-                # 2. Iterate through files and verify (decrypting / decompressing in temp staging if needed)
-                for file_info in all_files:
-                    file_path_on_tape = file_info.get('file_path_on_tape') or file_info.get('path')
-                    if not file_path_on_tape:
-                        continue
-                        
-                    full_tape_path = os.path.join(mount_point, file_path_on_tape.lstrip('/'))
-                    root = Path(mount_point).resolve()
-                    target = root / file_path_on_tape
-                    if (not target.is_relative_to(root) or target.resolve() != target
-                            or not target.is_file()):
-                        results['files_failed'] += 1
-                        results['errors'].append(f"File missing on tape: {file_path_on_tape}")
-                        continue
-                        
-                    try:
-                        with open(full_tape_path, 'rb') as tf:
-                            magic_hdr = tf.read(max(len(HEADER_v1), len(HEADER_v2)))
-                        is_encrypted = is_encrypted_header(magic_hdr)
-                        compression = (file_info.get('compression') or '').lower()
+                    results['catalog_verified'] = all_valid
+                    results['catalog_message'] = '; '.join(messages)
 
-                        if is_encrypted or compression in ('zstd', 'gzip', 'lz4'):
-                            with tempfile.TemporaryDirectory(prefix='fossilsafe_verify_') as stage_dir:
-                                staged_path = os.path.join(stage_dir, 'payload')
-                                shutil.copyfile(full_tape_path, staged_path)
-                                if is_encrypted:
-                                    if not encryption_password:
-                                        raise ValueError(f"Encrypted file {file_path_on_tape} requires encryption_password")
-                                    dec_path = staged_path + '.dec'
-                                    salt = EncryptionManager.read_salt(staged_path)
-                                    key, _ = EncryptionManager.derive_key(encryption_password, salt)
-                                    EncryptionManager(key).decrypt_file(staged_path, dec_path)
-                                    staged_path = dec_path
-                                if compression in ('zstd', 'gzip', 'lz4'):
-                                    decomp_path = staged_path + '.decomp'
-                                    if compression == 'zstd':
-                                        subprocess.run(['zstd', '-d', '-f', '-q', staged_path, '-o', decomp_path], check=True)
-                                    elif compression == 'gzip':
-                                        with open(decomp_path, 'wb') as out_f:
-                                            subprocess.run(['gzip', '-d', '-c', staged_path], stdout=out_f, check=True)
-                                    elif compression == 'lz4':
-                                        subprocess.run(['lz4', '-d', '-f', '-q', staged_path, decomp_path], check=True)
-                                    staged_path = decomp_path
-                                hasher = hashlib.sha256()
-                                with open(staged_path, 'rb') as sf:
-                                    for chunk in iter(lambda: sf.read(1024 * 1024), b""):
-                                        hasher.update(chunk)
-                                actual_hash = hasher.hexdigest()
-                        else:
-                            hasher = hashlib.sha256()
-                            with open(full_tape_path, 'rb') as f:
-                                for chunk in iter(lambda: f.read(1024*1024), b""):
-                                    hasher.update(chunk)
-                            actual_hash = hasher.hexdigest()
-                        expected_hash = file_info.get('checksum')
-                        
-                        if not expected_hash or actual_hash != expected_hash:
+                    # 2. Iterate through files and verify (decrypting / decompressing in temp staging if needed)
+                    for file_info in all_files:
+                        file_path_on_tape = file_info.get('file_path_on_tape') or file_info.get('path')
+                        if not file_path_on_tape:
+                            continue
+
+                        full_tape_path = os.path.join(mount_point, file_path_on_tape.lstrip('/'))
+                        root = Path(mount_point).resolve()
+                        target = root / file_path_on_tape
+                        if (not target.is_relative_to(root) or target.resolve() != target
+                                or not target.is_file()):
                             results['files_failed'] += 1
-                            results['errors'].append(f"Hash mismatch for {file_path_on_tape}")
-                        else:
-                            results['files_verified'] += 1
-                            
-                    except Exception as e:
-                        results['files_failed'] += 1
-                        results['errors'].append(f"Error verifying {file_path_on_tape}: {e}")
-                
-                if not results['files_verified']:
-                    results['errors'].append('No files verified against a trusted reference')
-                results['status'] = 'completed' if not results['errors'] else 'warning'
-                
-                # Generate text summary for logs
-                try:
-                    from backend.utils.dr_reporting import DRReportGenerator
-                    summary_text = DRReportGenerator.generate_text_summary(results)
-                    results['summary_text'] = summary_text
-                    
-                    # Log summary to the "internal" audit system or job logs
-                    logger.info("DR Verification Summary:\n" + summary_text)
-                    
-                    # If this was part of a specific job (optional), we could link it
-                except Exception as e:
-                    logger.warning(f"Failed to generate DR text summary: {e}")
+                            results['errors'].append(f"File missing on tape: {file_path_on_tape}")
+                            continue
 
-                return results
-                
+                        try:
+                            is_encrypted = PayloadCodec.is_encrypted_file(full_tape_path)
+                            compression = (file_info.get('compression') or '').lower()
+
+                            if is_encrypted or compression in ('zstd', 'gzip', 'lz4'):
+                                with tempfile.TemporaryDirectory(prefix='fossilsafe_verify_') as stage_dir:
+                                    staged_path = os.path.join(stage_dir, 'payload')
+                                    shutil.copyfile(full_tape_path, staged_path)
+                                    if is_encrypted and not encryption_password:
+                                        raise ValueError(f"Encrypted file {file_path_on_tape} requires encryption_password")
+                                    decoded_path = PayloadCodec.decode_file(
+                                        staged_path,
+                                        stage_dir,
+                                        compression=compression if compression in ('zstd', 'gzip', 'lz4') else 'none',
+                                        encryption_password=encryption_password,
+                                        validate_magic=True,
+                                    )
+                                    actual_hash = sha256_file(decoded_path)
+                            else:
+                                actual_hash = sha256_file(full_tape_path)
+                            expected_hash = file_info.get('checksum')
+
+                            if not expected_hash or actual_hash != expected_hash:
+                                results['files_failed'] += 1
+                                results['errors'].append(f"Hash mismatch for {file_path_on_tape}")
+                            else:
+                                results['files_verified'] += 1
+
+                        except Exception as e:
+                            results['files_failed'] += 1
+                            results['errors'].append(f"Error verifying {file_path_on_tape}: {e}")
+
+                    if not results['files_verified']:
+                        results['errors'].append('No files verified against a trusted reference')
+                    results['status'] = 'completed' if not results['errors'] else 'warning'
             finally:
-                try:
-                    controller.unmount_ltfs(mount_point)
-                finally:
-                    try:
-                        controller.unload_tape(drive=0)
-                    except Exception as e:
-                        logger.warning(f"Failed to unload tape {tape_barcode} after verification: {e}")
+                if session.unmount_error is not None:
+                    logger.warning(f"Failed to unmount tape {tape_barcode} after verification: {session.unmount_error}")
+                    results['errors'].append(f"Failed to unmount tape {tape_barcode}: {session.unmount_error}")
+                    results['status'] = 'failed'
+                if session.unload_error is not None:
+                    logger.warning(f"Failed to unload tape {tape_barcode} after verification: {session.unload_error}")
+                    results['errors'].append(f"Failed to unload tape {tape_barcode}: {session.unload_error}")
+                    results['status'] = 'failed'
+
+            # Generate text summary for logs
+            try:
+                from backend.utils.dr_reporting import DRReportGenerator
+                summary_text = DRReportGenerator.generate_text_summary(results)
+                results['summary_text'] = summary_text
+
+                # Log summary to the "internal" audit system or job logs
+                logger.info("DR Verification Summary:\n" + summary_text)
+            except Exception as e:
+                logger.warning(f"Failed to generate DR text summary: {e}")
+
+            return results
 
         except Exception as e:
             results['status'] = 'failed'
             results['errors'].append(str(e))
             return results
         finally:
-            if reserved:
-                drive_reservations.release(0, owner_id)
+            if selected_drive is not None:
+                allocator.release_drive(selected_drive, owner_id, library_id=lib_id)
             if hasattr(self.db, 'release_connection'):
                 self.db.release_connection()
+
+    @staticmethod
+    def reassemble_split_entry(parts: List[Dict], dest_path: str, expected_whole_sha256: Optional[str] = None) -> str:
+        """Reassemble a multi-volume split LTFS file entry and verify its whole-file SHA-256."""
+        from backend.tape.chunk_splitter import reassemble_split_file
+        return reassemble_split_file(parts, dest_path, expected_whole_sha256=expected_whole_sha256)

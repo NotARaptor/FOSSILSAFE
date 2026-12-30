@@ -128,14 +128,29 @@ class LibraryManager:
         return list(self.controllers.values())
 
     def find_controller_for_tape(self, barcode: str) -> Optional[TapeLibraryController]:
-        """Find which library contains a specific tape."""
+        """Find which library contains a specific tape without triggering mechanical inventory storms."""
+        if not barcode:
+            return None
+        # 1. Check DB library_id mapping first (fast, zero SCSI I/O)
+        if self.db and hasattr(self.db, 'get_tape'):
+            try:
+                rec = self.db.get_tape(barcode)
+                if rec and rec.get('library_id') in self.controllers:
+                    return self.controllers[rec['library_id']]
+            except Exception:
+                pass
+        # 2. Check cached controller inventory before issuing fast status scans
+        for controller in self.controllers.values():
+            cached = getattr(controller, '_inventory_cache', None) or getattr(controller, '_last_inventory', None)
+            if isinstance(cached, list) and any(t.get('barcode') == barcode for t in cached if isinstance(t, dict)):
+                return controller
+        # 3. Single-library fast path
+        if len(self.controllers) == 1:
+            return next(iter(self.controllers.values()))
+        # 4. Fall back to fast status scan (never full mechanical mtx inventory)
         for lib_id, controller in self.controllers.items():
             try:
-                # Use cached inventory logic from controller if available, 
-                # otherwise this triggers a scan which might be slow.
-                # Ideally, we should rely on DB which should track library_id.
-                # For now, we scan.
-                inventory = controller.inventory() 
+                inventory = controller.scan_library(mode="fast") if hasattr(controller, 'scan_library') else controller.inventory()
                 for tape in inventory:
                     if tape.get('barcode') == barcode:
                         return controller

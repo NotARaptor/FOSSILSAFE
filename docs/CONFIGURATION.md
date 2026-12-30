@@ -185,6 +185,7 @@ The installer writes lowercase canonical keys and strips legacy uppercase equiva
 | `FOSSIL_SAFE_AUDIT_KEY_PATH` | `/etc/fossilsafe/audit_key.pem` | Backend | Ed25519 key for audit log signing (note `FOSSIL_SAFE_` underscore) |
 | `FOSSIL_SAFE_SECRET` | unset (`random` / configured) | Backend | Explicit HMAC key for compliance report signatures (`FOSSIL_SAFE_` underscore) |
 | `VAULT_ADDR`, `VAULT_TOKEN` | `""` | Backend | Environment fallbacks for `VaultKeyProvider` |
+| `cleaning_tape_max_uses` | `50` | SQLite `settings` | Default pass lifespan initialized when decrementing cleaning cartridges with `NULL` remaining uses |
 | `FOSSILSAFE_API_URL`, `FOSSILSAFE_API_KEY` | `http://127.0.0.1:5000`, unset | `fsafe-cli` / Installer | CLI target URL and `X-API-Key` |
 | `TEST_MODE` | unset (`"1"`) | Backend (Test) | Disables in-memory login/API-key rate limiter |
 | `VTL_ENABLED`, `VTL_ROOT`, `VTL_DRIVES`, `VTL_SLOTS`, `VTL_DRIVE_ONLY` | unset, `/tmp/fossil_safe_vtl`, `2`, `24`, `0` | Backend (Dev/VTL) | Enables filesystem-backed Virtual Tape Library simulator |
@@ -195,6 +196,8 @@ The installer writes lowercase canonical keys and strips legacy uppercase equiva
 - **Installer (`scripts/install.sh`)**: `FOSSILSAFE_INSTALL_DIR` (`/opt/fossilsafe`), `FOSSILSAFE_VENV_DIR`, `FOSSILSAFE_WEB_ROOT` (`/var/www/fossilsafe`), `FOSSILSAFE_BACKUP_DIR` (`/var/backups/fossilsafe`), `FOSSILSAFE_LOG_DIR` (`/var/log/fossilsafe`), `FOSSILSAFE_UI_PORT` (`443`), `FOSSILSAFE_DOMAIN` (`fossilsafe.local`), `FOSSILSAFE_EMAIL`, `FOSSILSAFE_HEADLESS` (`0`), `FOSSILSAFE_SERVICE_NAME`, `FOSSILSAFE_SYSTEMD_UNIT_DIR`, `FOSSILSAFE_NGINX_SITES_AVAILABLE`, `FOSSILSAFE_NGINX_SITES_ENABLED`, `FOSSILSAFE_CERT_DIR`, `FOSSILSAFE_SUDOERS_PATH`, `FOSSILSAFE_UDEV_RULES_FILE`, `FOSSILSAFE_BIN_DIR`, `FOSSILSAFE_LTFS_REF` (`v2.4-stable`), `FOSSILSAFE_PREBUILT` (`0`), `FOSSILSAFE_SKIP_SYSTEM_SERVICES` (`0`), `FOSSILSAFE_SKIP_APT` (`0`), `FOSSILSAFE_FORCE_ASCII`/`UTF8`.
 - **Smoke test (`scripts/smoke_test.sh`)**: `FOSSILSAFE_STRICT_INSTALL_CHECKS`, `FOSSILSAFE_STRICT_LTFS_TOOLS`, `FOSSILSAFE_STRICT_API_KEY`, `FOSSILSAFE_STRICT_LIBRARY_CHECK`, `PYTHON_BIN`, `CURL_BIN`, `API_KEY`, `BACKEND_PORT`, `UI_PORT`, `HEADLESS`, `UI_SCHEME`, `SERVICE_USER`.
 - **Release builder (`scripts/build-release.sh`)**: `FOSSILSAFE_PYTHON`.
+- **Dedicated tape worker & optional state backends**: `FOSSILSAFE_WORKER_MODE` (`embedded` default, or `external` with `scripts/setup/fossilsafe-worker.service`), `FOSSILSAFE_STATE_BACKEND` (`sqlite` default, or optional `postgres` via `psycopg`), `FOSSILSAFE_POSTGRES_DSN`, `FOSSILSAFE_REDIS_URL` (optional distributed locking via `redis`), `FOSSILSAFE_DB_PATH`.
+- **Verified Move safety setting (DB `settings`)**: `allow_verified_move` (defaults to `false`, hard-disabling automatic source deletion).
 
 ---
 

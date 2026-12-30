@@ -10,14 +10,14 @@ import os
 import time
 
 @pytest.fixture
-def db():
-    db_path = "test_webhooks.db"
-    if os.path.exists(db_path):
-        os.remove(db_path)
+def db(tmp_path, monkeypatch):
+    monkeypatch.setenv("FOSSILSAFE_DATA_DIR", str(tmp_path))
+    db_path = str(tmp_path / "test_webhooks.db")
     db = Database(db_path)
-    yield db
-    if os.path.exists(db_path):
-        os.remove(db_path)
+    try:
+        yield db
+    finally:
+        db.pool.close_all()
 
 @pytest.fixture
 def webhook_service(db):

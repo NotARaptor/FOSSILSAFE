@@ -14,6 +14,41 @@ from typing import Optional
 auth_bp = Blueprint('auth', __name__)
 _login_rate_limiter = RateLimiter()
 
+
+def _audit_auth_event(action: str, username: str, message: str, detail: dict = None) -> None:
+    db = getattr(current_app, 'db', None)
+    if db and hasattr(db, 'add_audit_log'):
+        try:
+            db.add_audit_log(
+                action=action,
+                username=username,
+                message=message,
+                category='auth',
+                detail=detail,
+            )
+        except Exception:
+            pass
+
+
+def _is_api_key_session(session) -> bool:
+    if not session:
+        return False
+    tok = str(getattr(session, 'token', '') or '')
+    return getattr(session, 'user_id', None) == 0 and (tok == 'global_api_key' or tok.startswith('api_key:'))
+
+
+def _get_api_key_store():
+    store = getattr(current_app, 'api_key_store', None)
+    if store is not None:
+        return store
+    db = getattr(current_app, 'db', None)
+    if db is not None:
+        from backend.api_keys import ApiKeyStore
+        store = ApiKeyStore(db)
+        current_app.api_key_store = store
+        return store
+    return None
+
 @auth_bp.route('/api/csrf-token', methods=['GET'])
 def get_csrf_token():
     """Get CSRF token for frontend"""
@@ -509,10 +544,15 @@ def login():
         if not username or not password:
              return error_response("Username and password are required", status_code=400)
 
-        limiter_key = f"{request.remote_addr or 'unknown'}:{username}"
+        client_ip = request.remote_addr or 'unknown'
+        limiter_key = f"{client_ip}:{username}"
+        ip_limiter_key = f"ip:{client_ip}"
         allowed, limit_msg = _login_rate_limiter.check_rate_limit(limiter_key)
         if not allowed:
              return error_response(limit_msg, code="rate_limit_exceeded", status_code=429)
+        ip_allowed, ip_limit_msg = _login_rate_limiter.check_rate_limit(ip_limiter_key, max_attempts=20)
+        if not ip_allowed:
+             return error_response(ip_limit_msg, code="rate_limit_exceeded", status_code=429)
 
         auth_mgr = get_auth_manager()
         if not auth_mgr:
@@ -521,14 +561,16 @@ def login():
         
         if not user or not user.is_active:
              _login_rate_limiter.record_attempt(limiter_key)
+             _login_rate_limiter.record_attempt(ip_limiter_key)
              return error_response("Invalid username or password", status_code=401)
              
         # Verify password once
         if not auth_mgr.verify_password(password, user.password_hash):
              _login_rate_limiter.record_attempt(limiter_key)
+             _login_rate_limiter.record_attempt(ip_limiter_key)
              return error_response("Invalid username or password", status_code=401)
              
-        # Check 2FA
+        # Check 2FA (TOTP or single-use recovery code)
         if user.totp_secret:
             if not totp_code:
                 # Return 2FA required hint
@@ -539,8 +581,17 @@ def login():
                 }), 401
             
             if not auth_mgr.verify_2fa(user.id, totp_code):
-                 _login_rate_limiter.record_attempt(limiter_key)
-                 return error_response("Invalid 2FA code", status_code=401)
+                if auth_mgr.verify_recovery_code(user.id, totp_code):
+                    _audit_auth_event(
+                        'auth.recovery_code_used',
+                        user.username,
+                        f"User {user.username} completed login using a recovery code",
+                        {'user_id': user.id, 'remaining_codes': auth_mgr.count_unused_recovery_codes(user.id)},
+                    )
+                else:
+                    _login_rate_limiter.record_attempt(limiter_key)
+                    _login_rate_limiter.record_attempt(ip_limiter_key)
+                    return error_response("Invalid 2FA code", status_code=401)
 
         _login_rate_limiter.clear_attempts(limiter_key)
         token = auth_mgr.create_session_for_user(user, has_2fa=bool(user.totp_secret))
@@ -574,6 +625,11 @@ def logout():
     
     if token and auth_mgr:
         auth_mgr.logout(token)
+        try:
+            from backend.utils.socketio_auth import revoke_socketio_sessions
+            revoke_socketio_sessions(getattr(current_app, 'socketio', None), token=token)
+        except Exception:
+            pass
         
     resp, status = success_response(message="Logged out")
     resp.delete_cookie('session_token', samesite='Lax')
@@ -604,14 +660,17 @@ def get_me():
             return error_response("Invalid or expired session", status_code=401)
         g.session = session
 
-    if getattr(session, 'token', None) == 'global_api_key' and getattr(session, 'user_id', None) == 0:
+    if _is_api_key_session(session):
+        role = getattr(session, 'role', 'viewer')
+        is_global = getattr(session, 'token', None) == 'global_api_key'
         return success_response(data={
             'id': 0,
-            'username': 'system',
-            'role': 'admin',
+            'username': 'system' if is_global else 'api-key',
+            'role': 'admin' if is_global else role,
             'has_2fa': True,
             'two_factor_verified': True,
             'require_2fa': False,
+            'is_api_key': True,
         })
 
     user = auth_mgr.get_user_by_id(session.user_id)
@@ -667,8 +726,16 @@ def verify_pending_2fa():
 
     import pyotp
     if not pyotp.TOTP(user.totp_secret).verify(code, valid_window=1):
-        _login_rate_limiter.record_attempt(f"2fa:{user.id}:{client_ip}")
-        return error_response("Invalid verification code", status_code=401)
+        if auth_mgr.verify_recovery_code(user.id, code):
+            _audit_auth_event(
+                'auth.recovery_code_used',
+                user.username,
+                f"User {user.username} completed 2FA verification using a recovery code",
+                {'user_id': user.id, 'remaining_codes': auth_mgr.count_unused_recovery_codes(user.id)},
+            )
+        else:
+            _login_rate_limiter.record_attempt(f"2fa:{user.id}:{client_ip}")
+            return error_response("Invalid verification code", status_code=401)
 
     _login_rate_limiter.clear_attempts(f"2fa:{user.id}:{client_ip}")
     auth_mgr.complete_session_2fa(token)
@@ -715,9 +782,103 @@ def enable_2fa():
     # If tests need to enable 2FA, they must provide a valid code.
 
     if auth_mgr.enable_2fa(user.id, secret, code):
-        return success_response(message="2FA enabled")
+        recovery_codes = auth_mgr.generate_recovery_codes(user.id)
+        _audit_auth_event('auth.2fa_enabled', user.username, f"2FA enabled for {user.username}", {'user_id': user.id})
+        return success_response(
+            data={'recovery_codes': recovery_codes},
+            message="2FA enabled",
+        )
     else:
         return error_response("Invalid verification code", status_code=400)
+
+
+@auth_bp.route('/api/auth/2fa/recovery-codes/status', methods=['GET'])
+@require_auth
+def recovery_codes_status():
+    auth_mgr = get_auth_manager()
+    user = auth_mgr.get_current_user()
+    if not user:
+        return error_response("Not authenticated", status_code=401)
+    return success_response(data={'remaining': auth_mgr.count_unused_recovery_codes(user.id)})
+
+
+@auth_bp.route('/api/auth/2fa/recovery-codes', methods=['POST'])
+@require_auth
+def regenerate_recovery_codes():
+    auth_mgr = get_auth_manager()
+    if _is_api_key_session(getattr(g, 'session', None)):
+        return error_response("Interactive user session required", status_code=403)
+    user = auth_mgr.get_current_user()
+    if not user:
+        return error_response("Not authenticated", status_code=401)
+    if not user.totp_secret:
+        return error_response("2FA is not enabled", status_code=400)
+
+    data = request.get_json(silent=True) or {}
+    password = data.get('password')
+    totp_code = str(data.get('code') or data.get('totp_code') or '').strip()
+    if not password or not auth_mgr.verify_password(password, user.password_hash):
+        return error_response("Valid current password is required", status_code=401)
+    if not totp_code or not auth_mgr.verify_2fa(user.id, totp_code):
+        return error_response("Valid TOTP code is required", status_code=401)
+
+    recovery_codes = auth_mgr.generate_recovery_codes(user.id)
+    _audit_auth_event(
+        'auth.recovery_codes_regenerated',
+        user.username,
+        f"Recovery codes regenerated for {user.username}",
+        {'user_id': user.id},
+    )
+    return success_response(
+        data={'recovery_codes': recovery_codes, 'remaining': len(recovery_codes)},
+        message="Recovery codes regenerated",
+    )
+
+
+@auth_bp.route('/api/auth/change-password', methods=['POST'])
+@require_auth
+def change_own_password():
+    auth_mgr = get_auth_manager()
+    session = getattr(g, 'session', None)
+    if _is_api_key_session(session):
+        return error_response("API key sessions cannot change passwords", status_code=403)
+    user = auth_mgr.get_current_user()
+    if not user:
+        return error_response("Not authenticated", status_code=401)
+    if getattr(user, 'sso_provider', None):
+        return error_response("SSO-managed accounts cannot change password locally", status_code=400)
+
+    limiter_key = f"pwchange:{user.id}"
+    allowed, lock_msg = _login_rate_limiter.check_rate_limit(limiter_key)
+    if not allowed:
+        return error_response(lock_msg or "Too many failed attempts", status_code=429)
+
+    data = request.get_json(silent=True) or {}
+    current_password = data.get('current_password')
+    new_password = data.get('new_password')
+    if not isinstance(current_password, str) or not current_password:
+        return error_response("current_password is required", status_code=400)
+    if not isinstance(new_password, str) or not new_password:
+        return error_response("new_password is required", status_code=400)
+
+    if not auth_mgr.verify_password(current_password, user.password_hash):
+        _login_rate_limiter.record_attempt(limiter_key)
+        return error_response("Current password is incorrect", status_code=401)
+
+    _login_rate_limiter.clear_attempts(limiter_key)
+    if not auth_mgr.change_password(user.id, new_password):
+        return error_response("Failed to change password", status_code=500)
+
+    _audit_auth_event(
+        'auth.password_changed',
+        user.username,
+        f"User {user.username} changed their password",
+        {'user_id': user.id},
+    )
+    resp, status = success_response(message="Password changed; please log in again")
+    is_https = request.is_secure or request.headers.get('X-Forwarded-Proto') == 'https'
+    resp.set_cookie('session_token', '', max_age=0, expires=0, secure=is_https, httponly=True, samesite='Lax')
+    return resp, status
 
 @auth_bp.route('/api/auth/2fa/disable', methods=['POST'])
 @require_auth
@@ -794,6 +955,102 @@ def delete_user(user_id):
 def admin_disable_2fa(user_id):
     auth_mgr = get_auth_manager()
     if auth_mgr.disable_2fa(user_id):
+        _audit_auth_event('auth.admin_2fa_disabled', _actor_name(), f"Admin disabled 2FA for user #{user_id}", {'target_user_id': user_id})
         return success_response(message="2FA disabled for user")
     else:
         return error_response("Failed to disable 2FA")
+
+
+def _actor_name() -> str:
+    session = getattr(g, 'session', None)
+    auth_mgr = get_auth_manager()
+    if session and getattr(session, 'user_id', 0) and auth_mgr:
+        u = auth_mgr.get_user_by_id(session.user_id)
+        if u:
+            return u.username
+    return 'system'
+
+
+@auth_bp.route('/api/auth/users/<int:user_id>/reset-password', methods=['POST'])
+@require_admin
+def admin_reset_password(user_id):
+    if user_id <= 0:
+        return error_response("Invalid user ID", status_code=400)
+    auth_mgr = get_auth_manager()
+    target = auth_mgr.get_user_by_id(user_id)
+    if not target:
+        return error_response("User not found", status_code=404)
+    data = request.get_json(silent=True) or {}
+    new_password = data.get('new_password')
+    if not isinstance(new_password, str) or not new_password:
+        return error_response("new_password is required", status_code=400)
+    if not auth_mgr.change_password(user_id, new_password):
+        return error_response("Failed to reset password", status_code=500)
+    _audit_auth_event(
+        'auth.admin_password_reset',
+        _actor_name(),
+        f"Admin reset password for user {target.username}",
+        {'target_user_id': user_id},
+    )
+    return success_response(message="Password reset successfully")
+
+
+@auth_bp.route('/api/auth/api-keys', methods=['GET'])
+@require_admin
+def list_api_keys():
+    if _is_api_key_session(getattr(g, 'session', None)):
+        return error_response("Interactive user session required to manage API keys", status_code=403)
+    store = _get_api_key_store()
+    if store is None:
+        return error_response("API key store unavailable", status_code=503)
+    return success_response(data={'api_keys': store.list()})
+
+
+@auth_bp.route('/api/auth/api-keys', methods=['POST'])
+@require_admin
+def create_api_key():
+    session = getattr(g, 'session', None)
+    if _is_api_key_session(session):
+        return error_response("Interactive user session required to create API keys", status_code=403)
+    store = _get_api_key_store()
+    if store is None:
+        return error_response("API key store unavailable", status_code=503)
+    data = request.get_json(silent=True) or {}
+    name = data.get('name')
+    role = data.get('role', 'viewer')
+    expires_in_days = data.get('expires_in_days')
+    try:
+        record, plaintext = store.create(
+            name=name,
+            role=role,
+            expires_in_days=expires_in_days,
+            created_by=getattr(session, 'user_id', None),
+        )
+    except ValueError as exc:
+        return error_response(str(exc), status_code=400)
+    _audit_auth_event(
+        'auth.api_key_created',
+        _actor_name(),
+        f"Created API key '{record['name']}' (prefix {record['key_prefix']}, role {record['role']})",
+        {'api_key_id': record['id'], 'role': record['role'], 'key_prefix': record['key_prefix']},
+    )
+    return success_response(data={'api_key': record, 'key': plaintext}, status_code=201)
+
+
+@auth_bp.route('/api/auth/api-keys/<int:key_id>', methods=['DELETE'])
+@require_admin
+def revoke_api_key(key_id):
+    if _is_api_key_session(getattr(g, 'session', None)):
+        return error_response("Interactive user session required to revoke API keys", status_code=403)
+    store = _get_api_key_store()
+    if store is None:
+        return error_response("API key store unavailable", status_code=503)
+    if not store.revoke(key_id):
+        return error_response("API key not found or already revoked", status_code=404)
+    _audit_auth_event(
+        'auth.api_key_revoked',
+        _actor_name(),
+        f"Revoked API key #{key_id}",
+        {'api_key_id': key_id},
+    )
+    return success_response(message="API key revoked")

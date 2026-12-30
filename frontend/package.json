@@ -11,10 +11,6 @@
     "test": "vitest"
   },
   "dependencies": {
-    "@radix-ui/react-slot": "1.2.4",
-    "@tanstack/react-query": "5.90.20",
-    "axios": "^1.22.0",
-    "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
     "lucide-react": "0.563.0",
     "qrcode.react": "4.2.0",
@@ -48,5 +44,10 @@
     "typescript-eslint": "^8.56.1",
     "vite": "^7.3.8",
     "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": ">=11.0.25"
+    }
   }
 }

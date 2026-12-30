@@ -15,14 +15,44 @@ class RestoreService:
         """Initiate a restore operation with full legacy logic."""
         files = data.get('files', [])
         destination = data.get('destination') or '/restore'
+        target_source_id = str(data.get('target_source_id') or '').strip() or None
+        library_id = str(data.get('library_id') or 'default').strip() or 'default'
         restore_type = data.get('restoreType')
         encryption_password = data.get('encryption_password')
 
         if restore_type == 'system':
-            return False, {
-                "code": "not_implemented",
-                "message": "Full system restore is not supported on this appliance. Use Catalog Rebuild and Selective File Restore instead.",
-            }
+            kit_path = str(data.get('recovery_kit_path') or '').strip()
+            kit_pass = data.get('passphrase') or encryption_password or ''
+            if not kit_path or not kit_pass:
+                return False, {
+                    "code": "invalid_request",
+                    "message": "Full system restore requires recovery_kit_path and passphrase.",
+                }
+            from backend.services.recovery_kit_service import restore_recovery_kit
+            from backend.config_store import get_data_dir
+            try:
+                res = restore_recovery_kit(
+                    kit_path=kit_path,
+                    passphrase=kit_pass,
+                    target_data_dir=data.get('target_data_dir') or get_data_dir(),
+                    target_db_path=data.get('target_db_path') or getattr(self.db, 'db_path', ''),
+                    verify_only=bool(data.get('verify_only', False)),
+                )
+                return True, res
+            except Exception as exc:
+                return False, {"code": "recovery_kit_error", "message": str(exc)}
+
+        if target_source_id:
+            # Remote restore target validated against supported configured source types
+            src = self.db.get_source(target_source_id) if hasattr(self.db, 'get_source') else None
+            if not src:
+                return False, {"code": "not_found", "message": f"Target source '{target_source_id}' not found"}
+            src_type = (src.get('source_type') or '').lower()
+            if src_type not in ('smb', 'nfs', 'ssh'):
+                return False, {
+                    "code": "unsupported_target",
+                    "message": f"Remote restore supports smb, nfs, or ssh sources (got '{src_type}')",
+                }
         
         
         # Validate destination path
@@ -120,7 +150,9 @@ class RestoreService:
             metadata={
                 'allow_overwrite': bool(allow_overwrite),
                 'simulation_mode': bool(simulation_mode),
-            }
+                **({'target_source_id': target_source_id} if target_source_id else {}),
+            },
+            library_id=library_id,
         )
 
         def run_restore():
@@ -132,9 +164,13 @@ class RestoreService:
         threading.Thread(target=run_restore, daemon=True).start()
         return True, {"restore_id": restore_id, "required_tapes": required_tapes}
 
-    def get_restore_jobs(self, limit: int = 50) -> List[Dict]:
-        """Get all restore jobs."""
-        return self.db.list_restore_jobs(limit)
+    def get_restore_jobs(self, limit: int = 50, offset: int = 0) -> List[Dict]:
+        """Get restore jobs with pagination."""
+        return self.db.list_restore_jobs(limit=limit, offset=offset)
+
+    def get_restore_job_count(self) -> int:
+        """Get total number of restore jobs."""
+        return self.db.count_restore_jobs()
 
     def get_restore_job(self, restore_id: int) -> Optional[Dict]:
         """Get a specific restore job."""

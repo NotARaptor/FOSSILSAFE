@@ -55,7 +55,7 @@ export default function CatalogRebuildWizard({ isOpen, onClose, tapes = [] }: Ca
     const [importedFilesCount, setImportedFilesCount] = useState<number | null>(null)
     const [error, setError] = useState('')
 
-    const eligibleTapes = tapes.filter((t) => isEligibleDataTape(t, 'write'))
+    const eligibleTapes = tapes.filter((t) => isEligibleDataTape(t, 'recovery'))
 
     const steps: WizardStep[] = ['source', 'scan', 'review', 'rebuild', 'success']
     const currentStepIndex = steps.indexOf(step)

@@ -45,7 +45,7 @@ try:
     releases = json.loads(os.environ["RELEASE_JSON"])
     if isinstance(releases, list):
         for rel in releases:
-            if isinstance(rel, dict) and not rel.get("draft"):
+            if isinstance(rel, dict) and not rel.get("draft") and not rel.get("prerelease"):
                 t = str(rel.get("tag_name") or "").strip()
                 if t:
                     print(t)

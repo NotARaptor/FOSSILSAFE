@@ -58,13 +58,24 @@ def complete_setup():
         setup_mode = config.get('setup_mode', 'relaxed')
         
         if setup_mode == 'secure':
+            from backend.rate_limiter import RateLimiter
+            setup_limiter = getattr(current_app, '_setup_rate_limiter', None)
+            if setup_limiter is None:
+                setup_limiter = RateLimiter(max_attempts=5, window_seconds=300)
+                current_app._setup_rate_limiter = setup_limiter
+            ip_key = f"setup:{request.remote_addr or 'unknown'}"
+            allowed, limit_msg = setup_limiter.check_rate_limit(ip_key)
+            if not allowed:
+                return error_response(limit_msg, code="rate_limit_exceeded", status_code=429)
             expected_key = config.get('api_key')
             if not expected_key:
                 # Should not happen if installed correctly, but fail safe
                 return error_response("System misconfiguration: Secure mode enabled but no API key set.", status_code=500)
             
             if not api_key or not hmac.compare_digest(api_key.strip(), expected_key.strip()):
+                setup_limiter.record_attempt(ip_key)
                 return error_response("Invalid API Key for secure setup.", status_code=401)
+            setup_limiter.clear_attempts(ip_key)
         
         if not username or not password:
              return error_response("Username and password are required", status_code=400)

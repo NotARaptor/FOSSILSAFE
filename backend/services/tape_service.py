@@ -48,7 +48,7 @@ class TapeService:
             "deep_scan_interval_seconds": max(0, deep_scan_interval),
         }
 
-    def get_deep_scan_blocking_job(self) -> Optional[Dict[str, object]]:
+    def get_deep_scan_blocking_job(self, library_id: Optional[str] = None) -> Optional[Dict[str, object]]:
         active_jobs = self.db.get_active_jobs()
         if not active_jobs:
             return None
@@ -65,7 +65,12 @@ class TapeService:
             "library_force_unload",
             "tape_move",
         }
+        norm_lib = str(library_id or "").strip() if library_id else ""
         for job in active_jobs:
+            if norm_lib:
+                job_lib = str(job.get("library_id") or "default").strip()
+                if job_lib != norm_lib:
+                    continue
             job_type = (job.get("job_type") or "").lower()
             if job_type in blocking_types and job.get("status") == "running":
                 return job
@@ -79,9 +84,8 @@ class TapeService:
         if controller and controller.is_busy():
             return {'success': False, 'error': 'Library is busy; try fast scan or retry later'}, 409
         
-        blocking_job = self.get_deep_scan_blocking_job()
+        blocking_job = self.get_deep_scan_blocking_job(library_id=library_id)
         if blocking_job:
-            # TODO: Filter blocking jobs by library_id if job tracks it
             job_name = blocking_job.get("name") or f"job {blocking_job.get('id')}"
             return {'success': False, 'error': f'Library busy with {job_name}; retry deep scan later'}, 409
         

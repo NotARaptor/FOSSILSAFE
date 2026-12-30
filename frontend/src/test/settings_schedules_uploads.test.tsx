@@ -7,6 +7,8 @@ import EditScheduleModal from '../components/schedules/EditScheduleModal'
 import { BrowserUploadStep } from '../components/BrowserUploadStep'
 import BackupSetsPage from '../pages/BackupSetsPage'
 import SetupWizard from '../pages/SetupWizard'
+import WebhooksPanel from '../components/WebhooksPanel'
+import CalibrationWizard from '../components/CalibrationWizard'
 import { ToastProvider } from '../contexts/ToastContext'
 import { AuthProvider } from '../contexts/AuthContext'
 import { api, BackupSet, NotificationSettings, Snapshot, SystemInfo } from '../lib/api'
@@ -78,13 +80,15 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
     expect(screen.getByText(/0 mail slots detected/i)).toBeInTheDocument()
   })
 
-  it('CreateScheduleModal disables non-SMB sources and requires explicit Archive confirmation; EditScheduleModal preserves custom cron', async () => {
+  it('CreateScheduleModal supports SMB/local/NFS, disables remote sources, and requires explicit Archive confirmation; EditScheduleModal preserves custom cron', async () => {
     vi.spyOn(api, 'getSources').mockResolvedValue({
       success: true,
       data: {
         sources: [
           { id: 1, name: 'SMB Share', source_type: 'smb', source_path: 'smb://nas/share' },
           { id: 2, name: 'S3 Bucket', source_type: 's3', config: { bucket: 'bkt' } },
+          { id: 3, name: 'Local Dir', source_type: 'local', source_path: '/data/local' },
+          { id: 4, name: 'NFS Export', source_type: 'nfs', config: { nfs_server: 'nas', nfs_export: '/export' } },
         ],
       },
     })
@@ -92,14 +96,16 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
 
     wrap(<CreateScheduleModal isOpen={true} onClose={vi.fn()} onSuccess={vi.fn()} />)
     await waitFor(() => expect(screen.getByRole('option', { name: /S3 Bucket \(S3\) — Not supported/i })).toBeDisabled())
+    expect(screen.getByRole('option', { name: /Local Dir \(LOCAL\)/i })).not.toBeDisabled()
+    expect(screen.getByRole('option', { name: /NFS Export \(NFS\)/i })).not.toBeDisabled()
 
     fireEvent.change(screen.getByLabelText(/Schedule Name/i), { target: { value: 'Weekly Archive' } })
-    fireEvent.change(screen.getByLabelText(/Source \(SMB Supported\)/i), { target: { value: '1' } })
+    fireEvent.change(screen.getByLabelText(/^Source$/i), { target: { value: '1' } })
     fireEvent.change(screen.getByLabelText(/Job Type/i), { target: { value: 'archive' } })
 
     // Archive confirmation required with honest fail-closed retention notice
     expect(screen.getByText(/Archive Policy & Fail-Closed Retention/i)).toBeInTheDocument()
-    expect(screen.getByText(/currently retain SMB source files with explicit job and audit warnings/i)).toBeInTheDocument()
+    expect(screen.getByText(/currently retain source files with explicit job and audit warnings/i)).toBeInTheDocument()
     expect(screen.queryByText(/permanently remove source files/i)).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Create Schedule' })).toBeDisabled()
     fireEvent.click(screen.getByRole('checkbox'))
@@ -234,7 +240,7 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
     expect(saveBtn).not.toBeDisabled()
 
     // Changing source on an existing Archive schedule clears confirmation and blocks saving until re-confirmed
-    fireEvent.change(screen.getByLabelText(/Source \(SMB Supported\)/i), { target: { value: '3' } })
+    fireEvent.change(screen.getByLabelText(/^Source$/i), { target: { value: '3' } })
     expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled()
 
     fireEvent.click(screen.getByRole('checkbox'))
@@ -299,5 +305,95 @@ describe('Settings crash recovery, Schedules, Uploads, BackupSets Info & API err
     fireEvent.click(vaultCheckbox)
     expect(await screen.findByText(/Vault Unsaved or Unverified/i)).toBeInTheDocument()
     expect(screen.queryByText(/Vault Integration Verified and Secure/i)).not.toBeInTheDocument()
+  })
+
+  it('exposes Maintenance Windows, Config Export/Import, Log Viewer, and Reclaim panels in MaintenanceTab', async () => {
+    vi.spyOn(api, 'getTapes').mockResolvedValue({
+      success: true,
+      data: { tapes: [{ barcode: 'T001L6', status: 'available', location_type: 'slot' }, { barcode: 'T002L6', status: 'available', location_type: 'slot' }] },
+    })
+    vi.spyOn(api, 'getKMSConfig').mockResolvedValue({
+      success: true,
+      data: { type: 'local', vault_addr: '', mount_path: 'secret', vault_token_configured: false },
+    })
+    vi.spyOn(api, 'getStreamingConfig').mockResolvedValue({
+      success: true,
+      data: { enabled: false, max_queue_size_gb: 10, max_queue_files: 1000, producer_threads: 2, staging_dir: '/var/lib/fossilsafe/staging' },
+    })
+    vi.spyOn(api, 'getMailSlotConfig').mockResolvedValue({ success: true, data: { enabled: true, auto_detect: true } })
+    vi.spyOn(api, 'getSystemStats').mockResolvedValue({ success: true, data: { mailslot_enabled: false, mailslot_count: 0 } as SystemInfo })
+    vi.spyOn(api, 'getMaintenanceWindows').mockResolvedValue({
+      success: true,
+      data: { windows: [{ id: 1, name: 'Nightly Quiet', start_time: '02:00', end_time: '04:00', recurring: true, days: [0] }] },
+    })
+    const addWinSpy = vi.spyOn(api, 'addMaintenanceWindow').mockResolvedValue({ success: true, data: { window_id: 2 } })
+    vi.spyOn(api, 'getLogs').mockResolvedValue({
+      success: true,
+      data: { logs: [{ id: 10, level: 'warning', category: 'tape', message: 'Check media', timestamp: '2026-12-16T10:00:00Z' }] },
+    })
+    vi.spyOn(api, 'getLogStats').mockResolvedValue({ success: true, data: { total_in_memory: 1 } })
+    const exportCfgSpy = vi.spyOn(api, 'exportConfig').mockResolvedValue({ success: true })
+    vi.spyOn(api, 'getReclaimCandidates').mockResolvedValue({
+      success: true,
+      data: { candidates: [{ barcode: 'T001L6', utilization_percent: 15, used_bytes: 1024 }] },
+    })
+    const startReclaimSpy = vi.spyOn(api, 'startReclaimJob').mockResolvedValue({ success: true, data: { job_id: 88 } })
+
+    wrap(<SettingsPage />, ['/settings?tab=Maintenance'])
+    await waitFor(() => expect(screen.getByText('Nightly Quiet')).toBeInTheDocument())
+    expect(screen.getByText('Check media')).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText(/Maintenance window name/i), { target: { value: 'Weekend Window' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add Window' }))
+    await waitFor(() => expect(addWinSpy).toHaveBeenCalledWith(expect.objectContaining({ name: 'Weekend Window' })))
+
+    fireEvent.click(screen.getByRole('button', { name: /Export Config JSON/i }))
+    await waitFor(() => expect(exportCfgSpy).toHaveBeenCalledTimes(1))
+
+    fireEvent.click(screen.getByRole('button', { name: /Find Candidates/i }))
+    await waitFor(() => expect(screen.getByText(/15\.0% used/i)).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('checkbox', { name: /T001L6/i }))
+    fireEvent.change(screen.getByLabelText(/Reclamation destination tape/i), { target: { value: 'T002L6' } })
+    fireEvent.click(screen.getByRole('button', { name: /Start Reclaim/i }))
+    const confirmBtns = await screen.findAllByRole('button', { name: 'Start Reclaim' })
+    fireEvent.click(confirmBtns[confirmBtns.length - 1])
+    await waitFor(() => expect(startReclaimSpy).toHaveBeenCalledWith(['T001L6'], 'T002L6'))
+  })
+
+  it('surfaces honest error messages in BrowserUploadStep, CalibrationWizard, WebhooksPanel, and BackupSetsPage', async () => {
+    // BrowserUploadStep displays per-file error
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({}) }))
+    const uploadView = wrap(<BrowserUploadStep groupId="g1" onUploadComplete={vi.fn()} />)
+    const file = new File([new Uint8Array(8)], 'bad.bin', { type: 'application/octet-stream' })
+    fireEvent.drop(screen.getByTestId('upload-drop-zone'), {
+      dataTransfer: { files: [file], items: [{ kind: 'file', type: 'application/octet-stream', getAsFile: () => file }], types: ['Files'] },
+    })
+    await waitFor(() => expect(screen.getByTestId('upload-button')).toBeEnabled())
+    fireEvent.click(screen.getByTestId('upload-button'))
+    await waitFor(() => expect(screen.getByText(/Failed to acquire CSRF token/i)).toBeInTheDocument())
+    uploadView.unmount()
+
+    // CalibrationWizard surfaces { success: false } error
+    vi.spyOn(api, 'getCalibrationInfo').mockResolvedValue({ success: false, error: 'Controller offline' })
+    const calView = wrap(<CalibrationWizard isOpen={true} onClose={vi.fn()} />)
+    await waitFor(() => expect(screen.getByText('Controller offline')).toBeInTheDocument())
+    calView.unmount()
+
+    // WebhooksPanel surfaces load error
+    vi.spyOn(api, 'getWebhooks').mockResolvedValue({ success: false, error: 'Webhook DB unavailable' })
+    const whView = wrap(<WebhooksPanel />)
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Webhook DB unavailable'))
+    whView.unmount()
+
+    // BackupSetsPage surfaces detail fetch failure rather than staying stuck on Constructing Graph...
+    vi.spyOn(api, 'getBackupSets').mockResolvedValue({
+      success: true,
+      data: { backup_sets: [{ id: 'set-err', sources: ['/data'], created_at: '2026-12-16T08:00:00Z' }] },
+    })
+    vi.spyOn(api, 'getBackupSetDetails').mockResolvedValue({ success: false, error: 'Snapshot query failed' })
+    vi.spyOn(api, 'getBackupSetGraph').mockResolvedValue({ success: false, error: 'Graph query failed' })
+    wrap(<BackupSetsPage />)
+    await waitFor(() => expect(screen.getByText('Snapshot query failed')).toBeInTheDocument())
+    expect(screen.queryByText('Constructing Graph...')).not.toBeInTheDocument()
   })
 })

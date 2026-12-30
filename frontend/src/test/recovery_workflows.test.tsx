@@ -7,6 +7,7 @@ import CatalogRebuildWizard from '../components/recovery/CatalogRebuildWizard'
 import EmergencyDumpModal from '../components/recovery/EmergencyDumpModal'
 import ExternalCatalogImportModal from '../components/recovery/ExternalCatalogImportModal'
 import { api, Job, Tape } from '../lib/api'
+import { isEligibleDataTape } from '../lib/media'
 
 vi.mock('../lib/demoModeData', () => ({
   useDemoMode: () => ({ isDemoMode: false }),
@@ -169,5 +170,35 @@ describe('Disaster Recovery safe workflows and honest readiness checks', () => {
 
     await waitFor(() => expect(fileImportSpy).toHaveBeenCalledTimes(1))
     expect(screen.getByText('Import Complete')).toBeInTheDocument()
+  })
+
+  it('supports recovery mode tape eligibility, allowUntrusted opt-in, and independent RecoveryChecklist execution on partial failure', async () => {
+    expect(isEligibleDataTape({ barcode: 'FOREIGN01', status: 'available', used_bytes: 0, ltfs_formatted: false }, 'recovery')).toBe(true)
+    expect(isEligibleDataTape({ barcode: 'WORM01', status: 'read_only', worm_lock: true }, 'recovery')).toBe(true)
+    expect(isEligibleDataTape({ barcode: 'CLN001CU', status: 'available', is_cleaning_tape: true }, 'recovery')).toBe(false)
+    expect(isEligibleDataTape({ barcode: 'ERR01', status: 'error' }, 'recovery')).toBe(false)
+
+    // allowUntrusted opt-in defaults to false and forwards true when checked
+    const importTapeSpy = vi.spyOn(api, 'importCatalog').mockResolvedValue({
+      success: true,
+      data: { message: 'Imported untrusted catalog', catalog_info: { backup_sets: 1, total_files: 2 } },
+    })
+    render(<ExternalCatalogImportModal isOpen={true} onClose={vi.fn()} tapes={TAPES} />)
+    fireEvent.change(screen.getByLabelText(/Recovery Data Tape/i), { target: { value: 'HDA044L6' } })
+    const untrustedBox = screen.getByRole('checkbox', { name: /Allow untrusted \/ unsigned catalog/i }) as HTMLInputElement
+    expect(untrustedBox.checked).toBe(false)
+    fireEvent.click(untrustedBox)
+    fireEvent.click(screen.getByRole('button', { name: 'Start Import' }))
+    await waitFor(() => expect(importTapeSpy).toHaveBeenCalledWith('HDA044L6', true))
+
+    // Partial failure in step 0 must not prevent steps 1 and 2 from executing
+    vi.spyOn(api, 'getTapes').mockResolvedValue({ success: false, error: 'Inventory query timed out' })
+    render(<RecoveryChecklist />)
+    await waitFor(() => {
+      expect(screen.getByText(/Inventory query timed out/i)).toBeInTheDocument()
+      expect(screen.getByText(/Database: Accessible/i)).toBeInTheDocument()
+      expect(screen.getByText(/30d health 0% \(critical/i)).toBeInTheDocument()
+      expect(screen.getByText(/Proceed With Caution/i)).toBeInTheDocument()
+    })
   })
 })

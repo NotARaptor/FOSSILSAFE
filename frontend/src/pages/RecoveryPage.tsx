@@ -17,7 +17,7 @@ export default function RecoveryPage() {
     const [showDumpModal, setShowDumpModal] = useState(false)
     const [showImportModal, setShowImportModal] = useState(false)
 
-    const eligibleTapes = tapes.filter((t) => isEligibleDataTape(t, 'write'))
+    const eligibleTapes = tapes.filter((t) => isEligibleDataTape(t, 'recovery'))
 
     const fetchTapes = async () => {
         if (isDemoMode) {

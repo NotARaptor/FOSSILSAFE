@@ -53,8 +53,26 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl disable fossilsafe.service >/dev/null 2>&1 || true
 fi
 
+# Refuse destructive deletion if any FossilSafe-managed LTFS/source mount is active.
+if [[ -r /proc/mounts ]]; then
+  while read -r _ mp _rest; do
+    case "${mp}" in
+      "${DATA_DIR}/mnt"|"${DATA_DIR}/mnt/"*|/mnt/ltfs|/mnt/ltfs/*|/mnt/fossilsafe|/mnt/fossilsafe/*)
+        echo "Unmounting active mount: ${mp}"
+        if ! umount -- "${mp}"; then
+          echo "ERROR: Could not unmount ${mp}; aborting uninstall to protect mounted media." >&2
+          exit 1
+        fi
+        ;;
+    esac
+  done < /proc/mounts
+fi
+
 rm -f "${SERVICE_FILE}"
 rm -f "/etc/sudoers.d/fossilsafe"
+rm -f "/usr/local/libexec/fossilsafe-priv"
+rm -f "/etc/needrestart/conf.d/fossilsafe.conf"
+rm -f "/etc/logrotate.d/fossilsafe"
 rm -f "/etc/nginx/sites-enabled/fossilsafe.conf" "/etc/nginx/sites-available/fossilsafe.conf"
 rm -f "/usr/local/bin/fsafe-cli"
 rm -f /etc/udev/rules.d/*fossilsafe*.rules

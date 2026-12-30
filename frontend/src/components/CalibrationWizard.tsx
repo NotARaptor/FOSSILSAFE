@@ -50,6 +50,8 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                 if (firstTape) {
                     setSelectedBarcode(firstTape.barcode)
                 }
+            } else {
+                setError(res.error || 'Failed to fetch calibration info')
             }
         } catch (err: unknown) {
             setError(getErrorMessage(err, 'Failed to fetch calibration info'))
@@ -79,6 +81,8 @@ export default function CalibrationWizard({ isOpen, onClose }: CalibrationWizard
                 } else {
                     setStep('review')
                 }
+            } else {
+                setError(res.error || `Failed to identify drive ${currentIdentifyingIndex}`)
             }
         } catch (err: unknown) {
             setError(getErrorMessage(err, `Failed to identify drive ${currentIdentifyingIndex}`))

@@ -23,7 +23,7 @@ export default function EmergencyDumpModal({ isOpen, onClose, tapes }: Emergency
     const [jobId, setJobId] = useState<number | null>(null)
     const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
-    const eligibleTapes = tapes.filter((t) => isEligibleDataTape(t, 'write'))
+    const eligibleTapes = tapes.filter((t) => isEligibleDataTape(t, 'recovery'))
 
     const stopPolling = () => {
         if (pollTimerRef.current) {

@@ -1,6 +1,7 @@
-from flask import Blueprint, current_app, request
+from flask import Blueprint, current_app, jsonify, request
 from backend.utils.responses import success_response, error_response
 from backend.auth import require_role
+from backend.routes._deps import resolve_main_attr, resolve_runtime_dep
 
 files_bp = Blueprint('files', __name__)
 
@@ -141,3 +142,24 @@ def estimate_path_size():
         return success_response(data=payload)
     except Exception as e:
         return error_response(str(e))
+
+
+@files_bp.route('/api/search')
+@require_role('viewer')
+def api_search_files():
+    """Global file search."""
+    db = resolve_runtime_dep('db')
+    make_error = resolve_main_attr('_make_error_response')
+    log_error = resolve_main_attr('log_error')
+    query = request.args.get('q', '').strip()
+    if not query:
+        return jsonify({'success': True, 'files': []})
+    if len(query) < 2:
+        return make_error("invalid_query", "Query too short", 400)
+
+    try:
+        files = db.search_files(query)
+        return jsonify({'success': True, 'files': files})
+    except Exception as e:
+        log_error(f"Search failed: {e}", 'search')
+        return make_error("search_error", str(e), 500)

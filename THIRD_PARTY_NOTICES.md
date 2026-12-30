@@ -17,7 +17,7 @@ The independent promotional site under `website/` is completely excluded from Fo
 
 ## 1. Redistributed / Bundled Runtime Components
 
-### 1.1 Backend Python Runtime Dependencies (`requirements.txt` — 48 pinned packages)
+### 1.1 Backend Python Runtime Dependencies (`requirements.txt` — 49 pinned packages)
 
 | Package | Version | License | Upstream URL | Role |
 |---|---|---|---|---|
@@ -33,6 +33,7 @@ The independent promotional site under `website/` is completely excluded from Fo
 | `charset-normalizer` | `3.5.3` | MIT | https://github.com/jawah/charset_normalizer | HTTP charset detection |
 | `click` | `8.5.1` | BSD-3-Clause | https://click.palletsprojects.com/ | Flask/CLI argument parsing |
 | `cryptography` | `51.0.1` | Apache-2.0 OR BSD-3-Clause | https://cryptography.io/ | Ed25519 signing, TLS & AES primitives |
+| `defusedxml` | `0.7.1` | PSF-2.0 | https://github.com/tiran/defusedxml | XXE-safe XML parsing for ASC MHL v2 manifests |
 | `Flask` | `3.1.3` | BSD-3-Clause | https://flask.palletsprojects.com/ | Web API framework |
 | `flask-cors` | `6.0.5` | MIT | https://corydolphin.github.io/flask-cors/ | CORS response handling |
 | `Flask-SocketIO` | `5.7.3` | MIT | https://github.com/miguelgrinberg/flask-socketio | WebSocket/polling real-time events |
@@ -70,25 +71,21 @@ The independent promotional site under `website/` is completely excluded from Fo
 | `wsproto` | `1.3.2` | MIT | https://github.com/python-hyper/wsproto | Pure-Python WebSocket state machine |
 | `WTForms` | `3.3.2` | BSD-3-Clause | https://github.com/pallets-eco/wtforms | Underlying form handling for `Flask-WTF` |
 
-### 1.2 Frontend Bundled Runtime Dependencies (`frontend/dist/` — 60 packages from `frontend/package-lock.json`)
+### 1.2 Frontend Bundled Runtime Dependencies (`frontend/dist/` — 31 non-dev packages from `frontend/package-lock.json`)
 
 The production frontend build compiles and bundles the following direct and transitive runtime libraries (build/test-only tools such as Vite, TypeScript, ESLint, and Vitest are **not** bundled into `frontend/dist/`):
 
-- **Direct Runtime Packages:**
+- **Direct Runtime Packages (9):**
   - `react@19.2.0` (MIT) & `react-dom@19.2.0` (MIT) — https://react.dev/
-  - `react-router@7.18.8` (MIT) & `react-router-dom@7.18.8` (MIT) — https://reactrouter.com/
-  - `@tanstack/react-query@5.90.20` (MIT) & `@tanstack/query-core@5.90.20` (MIT) — https://tanstack.com/query
-  - `@radix-ui/react-slot@1.2.4` (MIT) & `@radix-ui/react-compose-refs@1.1.2` (MIT) — https://www.radix-ui.com/
-  - `axios@1.22.0` (MIT) — https://axios-http.com/
-  - `class-variance-authority@0.7.1` (Apache-2.0) — https://cva.style/
+  - `react-router-dom@7.18.8` (MIT) — https://reactrouter.com/
   - `clsx@2.1.1` (MIT) — https://github.com/lukeed/clsx
   - `lucide-react@0.563.0` (ISC; Feather-derived icons MIT) — https://lucide.dev/
   - `qrcode.react@4.2.0` (ISC; embedded `qrcodegen` MIT) — https://github.com/zpao/qrcode.react
   - `react-dropzone@14.4.0` (MIT) — https://react-dropzone.js.org/
   - `socket.io-client@4.8.3` (MIT) — https://socket.io/
   - `tailwind-merge@3.4.0` (MIT) — https://github.com/dcastil/tailwind-merge
-- **Transitive Bundled / Lockfile Non-Dev Runtime Packages (44 additional packages):**
-  - **MIT:** `@socket.io/component-emitter@3.1.2`, `@types/react@19.2.5`, `agent-base@6.0.2`, `asynckit@0.4.0`, `attr-accept@2.2.5`, `call-bind-apply-helpers@1.0.2`, `combined-stream@1.0.8`, `cookie@1.1.1`, `csstype@3.2.3`, `debug@4.4.3`, `delayed-stream@1.0.0`, `dunder-proto@1.0.1`, `engine.io-client@6.6.9`, `engine.io-parser@5.2.3`, `es-define-property@1.0.1`, `es-errors@1.3.0`, `es-object-atoms@1.1.2`, `es-set-tostringtag@2.1.0`, `file-selector@2.1.2`, `follow-redirects@1.16.3`, `form-data@4.0.7`, `function-bind@1.1.2`, `get-intrinsic@1.3.0`, `get-proto@1.0.1`, `gopd@1.2.0`, `has-symbols@1.1.0`, `has-tostringtag@1.0.2`, `hasown@2.0.4`, `https-proxy-agent@5.0.1`, `js-tokens@4.0.0`, `loose-envify@1.4.0`, `math-intrinsics@1.1.0`, `mime-db@1.52.0`, `mime-types@2.1.35`, `ms@2.1.3`, `object-assign@4.1.1`, `prop-types@15.8.1`, `react-is@16.13.1`, `scheduler@0.27.0`, `set-cookie-parser@2.7.3`, `socket.io-parser@4.2.7`, `ws@8.23.3`, `xmlhttprequest-ssl@2.1.2` (MIT — see Section 5).
+- **Transitive Bundled / Lockfile Non-Dev Runtime Packages (22 additional packages):**
+  - **MIT:** `@socket.io/component-emitter@3.1.2`, `@types/react@19.2.5`, `attr-accept@2.2.5`, `cookie@1.1.1`, `csstype@3.2.3`, `debug@4.4.3`, `engine.io-client@6.6.9`, `engine.io-parser@5.2.3`, `file-selector@2.1.2`, `js-tokens@4.0.0`, `loose-envify@1.4.0`, `ms@2.1.3`, `object-assign@4.1.1`, `prop-types@15.8.1`, `react-is@16.13.1`, `react-router@7.18.8`, `scheduler@0.27.0`, `set-cookie-parser@2.7.3`, `socket.io-parser@4.2.7`, `ws@8.23.3`, `xmlhttprequest-ssl@2.1.2` (MIT — see Section 5).
   - **0BSD:** `tslib@2.8.1` — https://github.com/microsoft/tslib
 
 Machine-readable `SBOM.cdx.json` (CycloneDX 1.5) and `DEPENDENCY_INVENTORY.json` are generated by `scripts/generate-sbom.py` and included in every release archive.
@@ -120,7 +117,9 @@ The FossilSafe installer (`install.sh`) expects or installs standard Linux host 
 | `nginx` | https://nginx.org/ | BSD-2-Clause | TLS termination (`443`) & UI/API reverse proxy (installed by `install.sh` in UI mode) |
 | `openssl` | https://www.openssl.org/ | Apache-2.0 | Host prerequisite for self-signed TLS certificate generation (`generate-cert.sh`; installed by `install.sh` in UI mode) |
 | `gnupg` | https://gnupg.org/ | GPL-3.0-or-later | External GPG utility referenced by legacy `backend/encryption.py` (optional host prerequisite; active software encryption uses Python `cryptography` AES-256-GCM) |
-| `stenc` | https://github.com/scsitape/stenc | GPL-2.0-or-later | Optional host prerequisite for LTO native hardware encryption |
+| `stenc` | https://github.com/scsitape/stenc | GPL-2.0-or-later | External CLI for LTO native hardware encryption (installed by `install.sh`) |
+| `ffmpeg` / `ffprobe` | https://ffmpeg.org/ | LGPL-2.1-or-later / GPL-2.0-or-later | External CLI for optional offline media metadata/thumbnails (installed by `install.sh`, invoked via `subprocess` with `shell=False`) |
+| `mediainfo` | https://mediaarea.net/en/MediaInfo | BSD-2-Clause | Optional fallback CLI for offline media metadata extraction when `ffprobe` is unavailable |
 | `rclone` / `nfs-common` | https://rclone.org/ | MIT / GPL-2.0-or-later | Optional host prerequisites for rclone/S3 remotes and NFS mounts |
 | `python3` (`3.11+`) | https://www.python.org/ | PSF-2.0 | Python interpreter and virtual environment (installed by `install.sh`) |
 | `sqlite3` | https://www.sqlite.org/ | Public Domain (SQLite Blessing) | Embedded catalog, job & audit database |
@@ -132,7 +131,7 @@ The FossilSafe installer (`install.sh`) expects or installs standard Linux host 
 Used only on developer workstations and maintainer release-build hosts:
 
 - **Python (`requirements-dev.txt` — 12 dev-only packages):** `pytest` (`9.0.3`, MIT), `pytest-asyncio` (`1.3.0`, Apache-2.0), `hypothesis` (`6.177.0`, MPL-2.0), `pip-audit` (`2.10.1`, Apache-2.0), `cyclonedx-python-lib[json-validation]` (`11.14.0`, Apache-2.0), `jsonschema` (`4.26.0`, MIT), `attrs` (`26.1.0`, MIT), `iniconfig` (`2.3.0`, MIT), `jsonschema-specifications` (`2025.9.1`, MIT), `pluggy` (`1.6.0`, MIT), `referencing` (`0.37.0`, MIT), and `rpds-py` (`2026.9.1`, MIT).
-- **Frontend (`frontend/package-lock.json` `dev: true`, 351 packages):** Vite (`7.3.8`, MIT), TypeScript (`5.9.3`, Apache-2.0), ESLint (`9.39.4`, MIT), Vitest (`4.1.12`, MIT), Tailwind CSS (`4.1.18`, MIT), `@testing-library/react` (`16.3.2`, MIT), `jsdom` (`29.0.2`, MIT), `@vitejs/plugin-react` (`5.1.4`, MIT), and their build/lint/test transitive dependencies.
+- **Frontend (`frontend/package-lock.json` `dev: true`, 351 packages):** Vite (`7.3.8`, MIT), TypeScript (`5.9.3`, Apache-2.0), ESLint (`9.39.4`, MIT), Vitest (`4.1.12`, MIT), Tailwind CSS (`4.1.18`, MIT), `@testing-library/react` (`16.3.2`, MIT), `jsdom` (`28.0.0`, MIT), `@vitejs/plugin-react` (`5.1.4`, MIT), and their build/lint/test transitive dependencies.
 
 ---
 

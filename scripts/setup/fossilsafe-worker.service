@@ -1,0 +1,36 @@
+[Unit]
+Description=FossilSafe Dedicated Tape Worker Daemon
+After=network.target local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=simple
+User=fossilsafe
+Group=fossilsafe
+SupplementaryGroups=fossilsafe-tape
+WorkingDirectory=/opt/fossilsafe
+Environment=PYTHONPATH=/opt/fossilsafe
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=FOSSILSAFE_WORKER_MODE=external
+Environment=FOSSILSAFE_DATA_DIR=/var/lib/fossilsafe
+Environment=FOSSILSAFE_DB_PATH=/var/lib/fossilsafe/lto_backup.db
+EnvironmentFile=-/etc/fossilsafe/worker.env
+ExecStart=/opt/fossilsafe/venv/bin/python -m backend.worker.daemon
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=300
+NoNewPrivileges=false
+RestrictSUIDSGID=false
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/fossilsafe -/var/log/fossilsafe -/mnt/fossilsafe -/mnt/ltfs
+DeviceAllow=/dev/fuse rw
+DeviceAllow=char-sg rw
+DeviceAllow=char-st rw
+DeviceAllow=char-ch rw
+
+[Install]
+WantedBy=multi-user.target

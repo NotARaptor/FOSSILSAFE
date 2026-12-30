@@ -21,9 +21,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 class WebhookNotifier(NotificationProvider):
     """Webhook notification provider."""
     
-    def send(self, event_type: str, data: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+    def send(self, event_type: str, data: Dict[str, Any], allow_disabled: bool = False) -> Tuple[bool, Optional[str]]:
         """Send webhook notification."""
-        if not self.is_enabled():
+        if not allow_disabled and not self.is_enabled():
             return False, "Webhook notifier is disabled"
         
         try:
@@ -56,7 +56,7 @@ class WebhookNotifier(NotificationProvider):
             
             opener = urllib.request.build_opener(_NoRedirectHandler())
             with opener.open(req, timeout=10) as response:
-                if response.status in [200, 204]:
+                if 200 <= response.status < 300:
                     return True, None
                 else:
                     return False, f"Webhook returned status {response.status}"
@@ -76,7 +76,7 @@ class WebhookNotifier(NotificationProvider):
             'timestamp': 'Now'
         }
         
-        success, error = self.send('job_completed', test_data)
+        success, error = self.send('job_completed', test_data, allow_disabled=True)
         if success:
             return True, "Webhook test successful"
         else:

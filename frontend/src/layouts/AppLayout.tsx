@@ -214,9 +214,14 @@ export default function AppLayout() {
             setTapeChangeAlert({ barcode: data?.barcode, message: msg });
             showToast(msg, 'warning');
         };
+        const handleTapeChangedCleared = () => {
+            setTapeChangeAlert(null);
+        };
         socket.on('tape_change_required', handleTapeChange);
+        socket.on('tape_change_completed', handleTapeChangedCleared);
         return () => {
             socket.off('tape_change_required', handleTapeChange);
+            socket.off('tape_change_completed', handleTapeChangedCleared);
         };
     }, [socket, showToast]);
 
@@ -266,7 +271,7 @@ export default function AppLayout() {
 
                 const getDrives = () => {
                     if (!driveRes.success || !driveRes.data?.drives) return "---";
-                    const busy = driveRes.data.drives.filter((d) => d.status === 'busy').length;
+                    const busy = driveRes.data.drives.filter((d) => ['busy', 'writing', 'reading'].includes(String(d.status).toLowerCase())).length;
                     return `${busy}/${driveRes.data.drives.length} BUSY`;
                 };
 

@@ -219,6 +219,11 @@ class ExternalCatalogBackup:
                         dest_db = os.path.join(mount_point, 'fossilsafe_dr.db')
                         shutil.copy2(tmp_db_path, dest_db)
                         dr_artifacts['db_sha256'] = _sha256_file(dest_db)
+                        src_head = f"{self.db.db_path}.audit-head"
+                        if os.path.isfile(src_head) and not os.path.islink(src_head):
+                            dest_head = os.path.join(mount_point, 'fossilsafe_dr.db.audit-head')
+                            shutil.copy2(src_head, dest_head)
+                            dr_artifacts['audit_head_sha256'] = _sha256_file(dest_head)
                     finally:
                         if os.path.exists(tmp_db_path):
                             os.unlink(tmp_db_path)
@@ -226,6 +231,8 @@ class ExternalCatalogBackup:
                     logger.warning("Database path not found, skipping DB dump")
             except Exception as e:
                 logger.error(f"Failed to copy database file: {e}")
+                dr_artifacts['db_error'] = str(e)
+                dr_artifacts['incomplete'] = True
 
             # 2. DR: Copy configuration
             try:
@@ -471,7 +478,7 @@ class ExternalCatalogBackup:
                 return False, f"Catalog signature verification failed: {message}", None
 
             dr_artifacts = catalog_data.get('dr_artifacts') or {}
-            if not dr_artifacts:
+            if not dr_artifacts and allow_untrusted:
                 meta_path = os.path.join(mount_point, 'CATALOG_METADATA.json')
                 if os.path.exists(meta_path) and not os.path.islink(meta_path):
                     try:
@@ -496,6 +503,8 @@ class ExternalCatalogBackup:
                 if os.path.islink(tape_db_path):
                     return False, "Refusing symlinked DR database on tape", None
                 expected_db_sha = dr_artifacts.get('db_sha256')
+                if not expected_db_sha and not allow_untrusted:
+                    return False, "Signed catalog is missing db_sha256 for DR database verification", None
                 if expected_db_sha and _sha256_file(tape_db_path) != expected_db_sha:
                     return False, "DR database checksum mismatch against signed catalog", None
                 fd, tmp_verified_db = tempfile.mkstemp(prefix='fossilsafe_dr_verify_', suffix='.db')
@@ -516,6 +525,8 @@ class ExternalCatalogBackup:
                 if os.path.islink(tape_cfg_path):
                     return False, "Refusing symlinked DR config on tape", None
                 expected_cfg_sha = dr_artifacts.get('config_sha256')
+                if not expected_cfg_sha and not allow_untrusted:
+                    return False, "Signed catalog is missing config_sha256 for DR config verification", None
                 if expected_cfg_sha and _sha256_file(tape_cfg_path) != expected_cfg_sha:
                     return False, "DR config checksum mismatch against signed catalog", None
                 verified_cfg_bytes = Path(tape_cfg_path).read_bytes()
@@ -535,28 +546,52 @@ class ExternalCatalogBackup:
             self.tape_controller.unmount_tape(tape_barcode)
             mounted = False
 
-            # 4. Atomically restore config with pre-DR backup
+            # 4. Atomically restore config with pre-DR backup (keep rollback copy until DB succeeds)
+            cfg_backup_saved = None
+            target_cfg = Path(config_store.get_config_path())
             if verified_cfg_bytes is not None:
-                target_cfg = Path(config_store.get_config_path())
                 if target_cfg.exists():
                     cfg_backup = target_cfg.with_name(f"{target_cfg.name}.pre_dr_{ts_label}.bak")
                     shutil.copy2(target_cfg, cfg_backup)
                     os.chmod(cfg_backup, 0o640)
+                    cfg_backup_saved = cfg_backup
                     summary['config_backup_path'] = str(cfg_backup)
                 _atomic_write_bytes(target_cfg, verified_cfg_bytes, mode=0o640)
                 summary['config_restored'] = True
 
-            # 5. Atomically restore SQLite database with pre-DR backup
+            # 5. Atomically restore SQLite database (plus .audit-head sidecar) with WAL-safe sqlite3.backup()
             if tmp_verified_db is not None:
                 target_db = Path(self.db.db_path)
                 if target_db.exists():
                     db_backup = target_db.with_name(f"{target_db.name}.pre_dr_{ts_label}.bak")
-                    shutil.copy2(target_db, db_backup)
+                    src_bak = sqlite3.connect(str(target_db), timeout=15.0)
+                    dst_bak = sqlite3.connect(str(db_backup), timeout=15.0)
+                    try:
+                        src_bak.backup(dst_bak)
+                    finally:
+                        dst_bak.close()
+                        src_bak.close()
                     os.chmod(db_backup, 0o600)
                     summary['db_backup_path'] = str(db_backup)
-                self.db.replace_from_backup(tmp_verified_db)
-                self._rebase_restored_snapshot_paths()
-                summary['db_restored'] = True
+                tape_head_path = os.path.join(mount_point, 'fossilsafe_dr.db.audit-head')
+                expected_head_sha = dr_artifacts.get('audit_head_sha256')
+                head_arg = None
+                if os.path.isfile(tape_head_path) and not os.path.islink(tape_head_path):
+                    if not expected_head_sha or _sha256_file(tape_head_path) == expected_head_sha:
+                        head_arg = tape_head_path
+                    elif not allow_untrusted:
+                        if cfg_backup_saved and cfg_backup_saved.exists():
+                            shutil.copy2(cfg_backup_saved, target_cfg)
+                        return False, "DR audit checkpoint checksum mismatch", None
+                try:
+                    self.db.replace_from_backup(tmp_verified_db, audit_head_path=head_arg)
+                    self._rebase_restored_snapshot_paths()
+                    summary['db_restored'] = True
+                except Exception:
+                    if cfg_backup_saved and cfg_backup_saved.exists():
+                        shutil.copy2(cfg_backup_saved, target_cfg)
+                        summary['config_restored'] = False
+                    raise
 
             # Persist trust status after DB restore so it survives in the restored DB
             try:
@@ -730,8 +765,11 @@ class ExternalCatalogBackup:
             
             # 4. Sync
             results = self.sync_catalog_to_cloud(temp_path)
+            failed_results = [r for r in results if "failed" in str(r).lower()]
+            if results and len(failed_results) == len(results):
+                return False, "; ".join(failed_results), results
             
-            # 5. Record
+            # 5. Record only when at least one destination succeeded (or sync disabled)
             self.db.execute("""
                 INSERT INTO external_catalog_backups 
                 (tape_barcode, created_at, backup_sets_count, files_count, bytes_total)
@@ -745,6 +783,8 @@ class ExternalCatalogBackup:
             ))
             self.db.commit()
             
+            if failed_results:
+                return False, f"Cloud sync partially failed: {'; '.join(failed_results)}", results
             return True, "Cloud sync complete", results
             
         except Exception as e:

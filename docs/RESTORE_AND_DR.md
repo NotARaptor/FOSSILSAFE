@@ -17,7 +17,11 @@ Use the **Restore** page (`/restore`) or `POST /api/restore/start` (alias `POST 
    - Loaded tapes are processed first, followed by remaining tapes sorted by barcode and LTFS `tape_position` (`user.ltfs.startblock`).
    - In drive-only mode or if auto-load fails, the restore job enters `waiting_for_tape`, emits Socket.IO `restore_tape_needed`, and waits up to `3600s` for `POST /api/restore/{restore_id}/confirm-tape`. Restore engine currently targets drive `0`.
 
-> **Full System Restore Unavailable:** Passing `"restoreType": "system"` returns `HTTP 501` (`not_implemented`). Rebuild the appliance host via [Installation](INSTALL.md), then use Catalog Rebuild / External Catalog Import and Selective File Restore.
+> **Bare-Metal Recovery Kit (`restoreType: "system"`):** Export an encrypted, passphrase-protected recovery kit via `POST /api/recovery/kit/export` (interactive admin session required; uses `sqlite3.backup` + `FSLTO03\x00` streaming encryption, mode `0600`). Restore via `POST /api/restore/start` with `"restoreType": "system"`, `recovery_kit_path`, and `passphrase` (returns `HTTP 400` if required fields are missing). Symlinks, device nodes, path traversal entries, and mismatched manifest SHA-256 digests are rejected before modifying live paths.
+
+### Large-File LTFS Splitting
+
+Files exceeding remaining cartridge capacity can be split into ordered parts (`<rel_path>.part.001..N`) with per-part and whole-file SHA-256 digests (`backend/tape/chunk_splitter.py`). Reassemble parts offline with `scripts/reassemble_split.py`. Ordinary files that fit on a single cartridge remain directly LTFS-readable.
 
 ---
 
@@ -105,3 +109,5 @@ FossilSafe implements two distinct verification paths:
 
 1. **Standalone Tape Verification (`POST /api/restore/verify-tape`)**: Uses `AdvancedRestoreEngine.verify_tape_integrity()`. Verifies Ed25519 catalog signatures, decrypts (if `encryption_password` is provided) and decompresses (`zstd`/`gzip`/`lz4`) each file, and checks SHA-256 against the catalog without requiring the local DB.
 2. **Job verification (`POST /api/verification/start`)** — Compares drive 0 payloads against SQLite records after staged decryption and decompression. Supply `encryption_password` for software-encrypted media. A missing reference or checksum is unverified. Missing files, read errors, hash failures and zero verified files fail the job. A partially verified job with no failures returns a warning. A successful individual tape check does not establish that a multi-volume set is complete.
+3. **Guided LTFS Index Inspection & Rollback (admin):** Use `GET /api/tapes/<barcode>/ltfs-generations` (read-only) and `POST /api/tapes/<barcode>/ltfs-rollback` (typed confirmation `ROLLBACK <BARCODE> GEN <N>`) or `POST /api/tapes/<barcode>/ltfs-repair` on unmounted media with no active jobs. All privileged `ltfsck` operations run through `/usr/local/libexec/fossilsafe-priv` and log before/after generations to the audit trail.
+4. **Offline PDF/CSV Reports & Barcode Labels:** Download offline-rendered PDFs and formula-safe CSVs for jobs, cartridges, and verification reports (`/api/jobs/<id>/report.{pdf,csv}`, `/api/tapes/<barcode>/manifest.{pdf,csv}`, `/api/verification/reports/<id>/report.pdf`), or generate printable Code-39 LTO barcode sheets via `POST /api/tapes/barcodes/pdf` (print at 100% scale).

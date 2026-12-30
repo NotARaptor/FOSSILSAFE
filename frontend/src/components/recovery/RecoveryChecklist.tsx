@@ -52,11 +52,12 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
         },
     ])
 
-    const [checkedSummary, setCheckedSummary] = useState<'none' | 'ready' | 'caution'>('none')
+    const [checkedSummary, setCheckedSummary] = useState<'none' | 'ready' | 'caution' | 'auto_ok'>('none')
 
     const evaluateOverall = (updatedSteps: ChecklistStep[]) => {
-        const allRan = updatedSteps.every((s) => s.status !== 'pending' && s.status !== 'running')
-        if (!allRan) {
+        const autoSteps = updatedSteps.filter((s) => s.autoRun)
+        const autoFinished = autoSteps.every((s) => s.status !== 'pending' && s.status !== 'running')
+        if (!autoFinished) {
             setCheckedSummary('none')
             return
         }
@@ -65,12 +66,30 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
             setCheckedSummary('caution')
             return
         }
-        setCheckedSummary('ready')
-        onComplete?.()
+        const allRan = updatedSteps.every((s) => s.status !== 'pending' && s.status !== 'running')
+        if (allRan) {
+            setCheckedSummary('ready')
+            onComplete?.()
+            return
+        }
+        setCheckedSummary('auto_ok')
     }
 
     useEffect(() => {
-        void runStep(0)
+        let cancelled = false
+        const runAutoChecks = async () => {
+            const autoIndices = steps
+                .map((s, idx) => (s.autoRun ? idx : -1))
+                .filter((idx) => idx >= 0)
+            for (const idx of autoIndices) {
+                if (cancelled) break
+                await runStep(idx)
+            }
+        }
+        void runAutoChecks()
+        return () => {
+            cancelled = true
+        }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [])
 
@@ -93,7 +112,7 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
                     if (!tapeRes.success || !tapeRes.data) {
                         throw new Error(tapeRes.error || 'Failed to read tape inventory')
                     }
-                    const dataTapes = (tapeRes.data.tapes || []).filter((t) => isEligibleDataTape(t, 'write'))
+                    const dataTapes = (tapeRes.data.tapes || []).filter((t) => isEligibleDataTape(t, 'recovery'))
                     detail = `${dataTapes.length} eligible data cartridge${dataTapes.length === 1 ? '' : 's'} indexed`
                     if (dataTapes.length === 0) {
                         status = 'warning'
@@ -201,11 +220,6 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
                 evaluateOverall(updated)
                 return updated
             })
-
-            const nextIndex = index + 1
-            if (nextIndex < steps.length && steps[nextIndex]?.autoRun) {
-                setTimeout(() => void runStep(nextIndex), 250)
-            }
         } catch (err) {
             const message = err instanceof Error ? err.message : 'Check failed'
             setSteps((prev) => {
@@ -345,6 +359,16 @@ export default function RecoveryChecklist({ onComplete }: RecoveryChecklistProps
                     <div>
                         <p className="text-xs font-bold text-white uppercase tracking-wider">System Ready for Recovery</p>
                         <p className="text-[11px] text-[#a1a1aa] mt-0.5">All live and physical checks passed without warnings.</p>
+                    </div>
+                </div>
+            )}
+
+            {checkedSummary === 'auto_ok' && (
+                <div className="mt-6 p-4 rounded bg-primary/5 border border-primary/20 flex items-center gap-3">
+                    <AppIcon name="info" className="text-primary text-lg" />
+                    <div>
+                        <p className="text-xs font-bold text-white uppercase tracking-wider">Automated Checks Passed — Manual Scan Pending</p>
+                        <p className="text-[11px] text-[#a1a1aa] mt-0.5">Run the optional physical library bus scan above to confirm live cartridge visibility.</p>
                     </div>
                 </div>
             )}

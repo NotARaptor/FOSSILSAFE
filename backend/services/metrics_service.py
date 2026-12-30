@@ -178,6 +178,27 @@ class MetricsService:
         lines.append("# TYPE fossilsafe_ltfs_dumps_bytes gauge")
         lines.append(f"fossilsafe_ltfs_dumps_bytes {dump_metrics['total_bytes']}")
         lines.append("")
+
+        # Streaming staging buffer telemetry metrics
+        pipeline = getattr(self, 'streaming_pipeline', None)
+        pstats = pipeline.get_stats() if pipeline and hasattr(pipeline, 'get_stats') else {}
+        fill_ratio = float(pstats.get('buffer_health') or 0.0)
+        feeder_bps = float(pstats.get('feeder_rate_bps') or 0.0)
+        writer_bps = float(pstats.get('writer_rate_bps') or pstats.get('ingest_rate_bps') or 0.0)
+        underruns = int(pstats.get('underrun_count') or 0)
+        lines.append("# HELP fossilsafe_staging_buffer_fill_ratio Current staging buffer fill ratio (0..1)")
+        lines.append("# TYPE fossilsafe_staging_buffer_fill_ratio gauge")
+        lines.append(f"fossilsafe_staging_buffer_fill_ratio {fill_ratio:.4f}")
+        lines.append("# HELP fossilsafe_staging_feeder_bytes_per_second Source feeder throughput in bytes/sec")
+        lines.append("# TYPE fossilsafe_staging_feeder_bytes_per_second gauge")
+        lines.append(f"fossilsafe_staging_feeder_bytes_per_second {feeder_bps:.2f}")
+        lines.append("# HELP fossilsafe_staging_writer_bytes_per_second Tape writer throughput in bytes/sec")
+        lines.append("# TYPE fossilsafe_staging_writer_bytes_per_second gauge")
+        lines.append(f"fossilsafe_staging_writer_bytes_per_second {writer_bps:.2f}")
+        lines.append("# HELP fossilsafe_drive_underruns_total Total staging buffer low-water underrun pauses")
+        lines.append("# TYPE fossilsafe_drive_underruns_total counter")
+        lines.append(f"fossilsafe_drive_underruns_total {underruns}")
+        lines.append("")
         
         # API latency histogram
         with self._lock:
@@ -190,6 +211,36 @@ class MetricsService:
             lines.append(f"fossilsafe_api_latency_seconds_count {self._total_requests}")
         lines.append("")
         
+        # Per-drive telemetry labels
+        try:
+            drive_rows = self.db.execute(
+                "SELECT drive_index, COUNT(*) as loaded_tapes FROM tapes WHERE drive_index IS NOT NULL GROUP BY drive_index"
+            ).fetchall()
+            if drive_rows:
+                lines.append("# HELP fossilsafe_drive_loaded_tapes Number of tapes currently associated with each drive index")
+                lines.append("# TYPE fossilsafe_drive_loaded_tapes gauge")
+                for row in drive_rows:
+                    lines.append(f'fossilsafe_drive_loaded_tapes{{drive_index="{row["drive_index"]}"}} {row["loaded_tapes"]}')
+                lines.append("")
+        except Exception:
+            pass
+
+        # Per-TapeAlert labels
+        try:
+            alert_rows = self.db.execute(
+                "SELECT severity, alert_code, COUNT(*) as cnt FROM tape_alerts GROUP BY severity, alert_code"
+            ).fetchall()
+            if alert_rows:
+                lines.append("# HELP fossilsafe_tape_alerts_total Recorded tape alerts by severity and code")
+                lines.append("# TYPE fossilsafe_tape_alerts_total counter")
+                for row in alert_rows:
+                    sev = str(row["severity"] or "unknown").replace('"', "")
+                    code = str(row["alert_code"] or "unknown").replace('"', "")
+                    lines.append(f'fossilsafe_tape_alerts_total{{severity="{sev}",alert_code="{code}"}} {row["cnt"]}')
+                lines.append("")
+        except Exception:
+            pass
+
         # Timestamp
         lines.append(f"# Generated at {now_utc_iso()}")
         

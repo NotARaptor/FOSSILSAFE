@@ -9,6 +9,8 @@ import { ErrorState } from "@/components/ui/ErrorState"
 import { EmptyState } from "@/components/ui/EmptyState"
 import { ContextPanel } from "@/components/ContextPanel"
 import RestoreWizard from "@/components/RestoreWizard"
+import { BarcodeLabelModal } from "@/components/tapes/BarcodeLabelModal"
+import { LtfsRollbackModal } from "@/components/tapes/LtfsRollbackModal"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import PromptModal from "@/components/ui/PromptModal"
 import { AppIcon } from "@/components/ui/AppIcon"
@@ -91,6 +93,8 @@ export default function TapesPage() {
     const [error, setError] = useState<string | null>(null);
     const [scanning, setScanning] = useState(false);
     const [showRestoreWizard, setShowRestoreWizard] = useState(false);
+    const [showBarcodeModal, setShowBarcodeModal] = useState(false);
+    const [ltfsModalBarcode, setLtfsModalBarcode] = useState<string | null>(null);
 
     // Pagination state for large libraries
     const [currentPage, setCurrentPage] = useState(1);
@@ -524,6 +528,27 @@ export default function TapesPage() {
                         </button>
 
                         <button
+                            type="button"
+                            onClick={() => setShowBarcodeModal(true)}
+                            className="flex items-center gap-2 rounded-md border border-[#27272a] px-3 py-2 text-[10px] font-bold text-zinc-200 hover:bg-zinc-800 transition-colors uppercase tracking-wider"
+                            title="Generate printable Code-39 barcode labels"
+                        >
+                            <QrCode className="size-4" />
+                            Labels
+                        </button>
+
+                        <button
+                            type="button"
+                            disabled={!selectedBarcode || isDemoMode}
+                            onClick={() => selectedBarcode && setLtfsModalBarcode(selectedBarcode)}
+                            className="flex items-center gap-2 rounded-md border border-amber-500/40 px-3 py-2 text-[10px] font-bold text-amber-300 hover:bg-amber-500/10 transition-colors uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed"
+                            title="Inspect LTFS index generations and rollback (admin)"
+                        >
+                            <AppIcon name="history" className="text-[16px]" />
+                            LTFS Index
+                        </button>
+
+                        <button
                             onClick={handleImportTape}
                             disabled={scanning || loading || !stats?.mailslot_enabled}
                             className="flex items-center gap-2 rounded-md border border-indigo-400/50 px-4 py-2 text-[10px] font-bold text-indigo-300 hover:bg-indigo-400/15 hover:text-indigo-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300 transition-colors uppercase tracking-wider disabled:opacity-50 disabled:cursor-not-allowed"
@@ -667,13 +692,34 @@ export default function TapesPage() {
                                     <td className="px-6 py-4">
                                         {tape.is_cleaning ? (
                                             <div className="flex flex-col gap-1.5">
-                                                <div className="flex justify-between text-[9px] text-orange-500 font-mono">
-                                                    <span>{tape.cleaning_lives ?? '--'} USES LEFT</span>
-                                                    <span>CLEANING</span>
+                                                <div className="flex items-center justify-between gap-2 text-[9px] font-mono">
+                                                    <span className={cn(
+                                                        tape.cleaning_lives === 0
+                                                            ? 'text-red-400 font-bold'
+                                                            : (tape.cleaning_lives !== undefined && tape.cleaning_lives <= 5)
+                                                                ? 'text-amber-400 font-bold'
+                                                                : 'text-orange-500'
+                                                    )}>
+                                                        {tape.cleaning_lives ?? '--'} USES LEFT
+                                                    </span>
+                                                    {tape.cleaning_lives === 0 ? (
+                                                        <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-300 border border-red-500/40 font-bold">EXHAUSTED</span>
+                                                    ) : (tape.cleaning_lives !== undefined && tape.cleaning_lives <= 5) ? (
+                                                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold">REPLACE SOON</span>
+                                                    ) : (
+                                                        <span className="text-orange-500">CLEANING</span>
+                                                    )}
                                                 </div>
                                                 <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-900 border border-[#27272a]">
                                                     <div
-                                                        className="h-full rounded-full bg-orange-500"
+                                                        className={cn(
+                                                            'h-full rounded-full',
+                                                            tape.cleaning_lives === 0
+                                                                ? 'bg-red-500'
+                                                                : (tape.cleaning_lives !== undefined && tape.cleaning_lives <= 5)
+                                                                    ? 'bg-amber-500'
+                                                                    : 'bg-orange-500'
+                                                        )}
                                                         style={{ width: `${Math.min(100, ((tape.cleaning_lives || 0) / 50) * 100)}%` }}
                                                     ></div>
                                                 </div>
@@ -806,6 +852,18 @@ export default function TapesPage() {
                 onSuccess={() => {
                     // Logic to refresh jobs or show notification
                 }}
+            />
+
+            <BarcodeLabelModal
+                open={showBarcodeModal}
+                onClose={() => setShowBarcodeModal(false)}
+                defaultBarcodes={selectedBarcode ? [selectedBarcode] : []}
+            />
+
+            <LtfsRollbackModal
+                open={!!ltfsModalBarcode}
+                barcode={ltfsModalBarcode || ''}
+                onClose={() => setLtfsModalBarcode(null)}
             />
         </div>
     )

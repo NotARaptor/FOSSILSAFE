@@ -19,11 +19,12 @@ export default function ExternalCatalogImportModal({ isOpen, onClose, tapes = []
     const [importType, setImportType] = useState<'file' | 'tape'>('tape')
     const [selectedFileName, setSelectedFileName] = useState('')
     const [parsedCatalog, setParsedCatalog] = useState<Record<string, unknown> | null>(null)
+    const [allowUntrusted, setAllowUntrusted] = useState(false)
     const [resultSummary, setResultSummary] = useState('')
     const [error, setError] = useState('')
     const fileInputRef = useRef<HTMLInputElement | null>(null)
 
-    const eligibleTapes = tapes.filter((t) => isEligibleDataTape(t, 'write'))
+    const eligibleTapes = tapes.filter((t) => isEligibleDataTape(t, 'recovery'))
 
     useEffect(() => {
         if (isOpen) {
@@ -32,6 +33,7 @@ export default function ExternalCatalogImportModal({ isOpen, onClose, tapes = []
             setImportType('tape')
             setSelectedFileName('')
             setParsedCatalog(null)
+            setAllowUntrusted(false)
             setResultSummary('')
             setError('')
         }
@@ -80,7 +82,7 @@ export default function ExternalCatalogImportModal({ isOpen, onClose, tapes = []
 
         try {
             if (importType === 'file' && parsedCatalog) {
-                const res = await api.importCatalogFile(parsedCatalog)
+                const res = await api.importCatalogFile(parsedCatalog, allowUntrusted)
                 if (!res.success) {
                     throw new Error(res.error || 'Catalog file import failed')
                 }
@@ -89,7 +91,7 @@ export default function ExternalCatalogImportModal({ isOpen, onClose, tapes = []
                 return
             }
 
-            const res = await api.importCatalog(selectedTape)
+            const res = await api.importCatalog(selectedTape, allowUntrusted)
             if (!res.success) {
                 throw new Error(res.error || 'Tape catalog import failed')
             }
@@ -207,6 +209,20 @@ export default function ExternalCatalogImportModal({ isOpen, onClose, tapes = []
                                     </select>
                                 </div>
                             )}
+
+                            <div className="p-3 rounded bg-amber-500/10 border border-amber-500/30 space-y-1.5">
+                                <label className="flex items-start gap-2 cursor-pointer text-xs text-amber-100">
+                                    <input
+                                        type="checkbox"
+                                        checked={allowUntrusted}
+                                        onChange={(e) => setAllowUntrusted(e.target.checked)}
+                                        className="mt-0.5"
+                                    />
+                                    <span>
+                                        Allow untrusted / unsigned catalog (bypasses cryptographic verification — use only for trusted legacy recovery media)
+                                    </span>
+                                </label>
+                            </div>
 
                             <div className="flex justify-end gap-2 pt-4">
                                 <button type="button" onClick={onClose} className="px-4 py-2 text-xs font-bold text-[#a1a1aa] hover:text-white uppercase tracking-wider">

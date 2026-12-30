@@ -13,9 +13,15 @@ def get_webhook_service():
 @webhooks_bp.route('/api/webhooks', methods=['GET'])
 @require_admin
 def list_webhooks():
-    """List all configured webhooks."""
+    """List all configured webhooks with signing secrets masked."""
     db = current_app.config.get('db')
-    return success_response(data={'webhooks': db.get_webhooks()})
+    hooks = []
+    for hook in db.get_webhooks():
+        sanitized = dict(hook)
+        has_secret = bool(sanitized.pop('secret', None))
+        sanitized['has_secret'] = has_secret
+        hooks.append(sanitized)
+    return success_response(data={'webhooks': hooks})
 
 @webhooks_bp.route('/api/webhooks', methods=['POST'])
 @require_admin
@@ -108,10 +114,10 @@ def test_webhook():
         headers['X-FossilSafe-Signature'] = f"sha256={signature}"
 
     try:
-        resp = requests.post(url, data=payload_bytes, headers=headers, timeout=5)
+        resp = requests.post(url, data=payload_bytes, headers=headers, timeout=5, allow_redirects=False)
         return jsonify({
             'status': resp.status_code,
-            'success': resp.status_code < 400,
+            'success': 200 <= resp.status_code < 400,
             'response': resp.text[:200]
         })
     except Exception as e:

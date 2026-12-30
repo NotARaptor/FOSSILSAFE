@@ -146,6 +146,13 @@ from backend.routes.preferences import preferences_bp
 from backend.routes.uploads import uploads_bp
 from backend.routes.webhooks import webhooks_bp
 from backend.routes.backup_sets import backup_sets_bp
+from backend.routes.schedules import schedules_bp
+from backend.routes.autopilot import autopilot_bp
+from backend.routes.maintenance import maintenance_bp
+from backend.routes.notifications import notifications_bp
+from backend.routes.external_media import external_media_bp
+from backend.routes.media import media_bp
+from backend.routes.move import move_bp
 
 # Import services
 from backend.services.tape_service import TapeService
@@ -235,10 +242,9 @@ else:
     # Generate and save a new secret key
     try:
         _key = secrets.token_bytes(32)
-        with open(_secret_key_path, 'wb') as f:
+        _fd = os.open(_secret_key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(_fd, 'wb') as f:
             f.write(_key)
-        # Try to restrict permissions
-        os.chmod(_secret_key_path, 0o600)
         app.secret_key = _key
     except Exception as e:
         print(f"Warning: Could not persist Flask secret key: {e}")
@@ -620,11 +626,9 @@ class SourceManager:
         try:
             key_path.parent.mkdir(parents=True, exist_ok=True)
             self._key = Fernet.generate_key()
-            key_path.write_bytes(self._key)
-            try:
-                os.chmod(key_path, 0o600)  # Restrict permissions
-            except Exception:
-                pass
+            _kfd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(_kfd, 'wb') as _kfh:
+                _kfh.write(self._key)
             service_user = os.environ.get("FOSSILSAFE_SERVICE_USER", "fossilsafe")
             if os.geteuid() == 0:
                 try:
@@ -666,12 +670,24 @@ class SourceManager:
             return ''
     
     def store_source(self, source: Dict[str, object]):
-        """Store encrypted source data."""
+        """Store encrypted source data and optional encrypted provider config."""
         password = source.get('password') or ''
         encrypted_password = source.get('password_encrypted') or self.encrypt(str(password))
         payload = dict(source)
         payload['password_encrypted'] = encrypted_password
         payload.pop('password', None)
+        if 'config_secret' in payload and payload['config_secret']:
+            raw_cfg = payload.pop('config_secret')
+            payload['config_encrypted'] = self.encrypt(json.dumps(raw_cfg) if not isinstance(raw_cfg, str) else raw_cfg)
+        elif 'config_encrypted' not in payload:
+            payload.pop('config_secret', None)
+        # Normalize rsync/ssh host/port/user aliases
+        if payload.get('host') and not payload.get('rsync_host'):
+            payload['rsync_host'] = payload['host']
+        if payload.get('port') is not None and payload.get('rsync_port') is None:
+            payload['rsync_port'] = payload['port']
+        if payload.get('username') and not payload.get('rsync_user'):
+            payload['rsync_user'] = payload['username']
         self.db.store_source(payload)
 
     def get_source(self, source_id: str, include_password: bool = True) -> Optional[Dict[str, Any]]:
@@ -680,19 +696,47 @@ class SourceManager:
         if not source:
             return None
         encrypted_password = source.get('password_encrypted', '')
+        encrypted_cfg = source.get('config_encrypted', '')
         if include_password:
             source['password'] = self.decrypt(encrypted_password)
-        source['has_password'] = bool(encrypted_password)
+            if encrypted_cfg:
+                try:
+                    source['config_secret'] = json.loads(self.decrypt(encrypted_cfg) or '{}')
+                except Exception:
+                    source['config_secret'] = {}
+        source['has_password'] = bool(encrypted_password or encrypted_cfg)
         if not include_password:
             source.pop('password_encrypted', None)
+            source.pop('config_encrypted', None)
+            source.pop('config_secret', None)
+        # Decode glob pattern lists if persisted
+        for col in ('include_patterns', 'exclude_patterns'):
+            raw = source.get(col)
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    source[col] = json.loads(raw)
+                except Exception:
+                    source[col] = []
+            elif raw is None:
+                source[col] = []
         return source
 
     def list_sources(self) -> list:
         """List all stored sources (without secrets)."""
         sources = self.db.list_sources()
         for source in sources:
-            source['has_password'] = bool(source.get('password_encrypted'))
+            source['has_password'] = bool(source.get('password_encrypted') or source.get('config_encrypted'))
             source.pop('password_encrypted', None)
+            source.pop('config_encrypted', None)
+            for col in ('include_patterns', 'exclude_patterns'):
+                raw = source.get(col)
+                if isinstance(raw, str) and raw.strip():
+                    try:
+                        source[col] = json.loads(raw)
+                    except Exception:
+                        source[col] = []
+                elif raw is None:
+                    source[col] = []
         return sources
 
     def delete_source(self, source_id: str):
@@ -1566,13 +1610,24 @@ def _extract_api_key_from_auth(auth_payload) -> Optional[str]:
     return None
 
 
+def _verify_scoped_api_key(provided_key: Optional[str]):
+    if not provided_key or not provided_key.startswith('fsk_'):
+        return None
+    store = getattr(app, 'api_key_store', None)
+    if store is None:
+        return None
+    return store.verify(provided_key)
+
+
 def _is_authorized_request(req, auth_payload=None) -> bool:
-    api_key = _get_api_key()
-    if not api_key:
-        return False
     provided = _extract_api_key_from_request(req)
     if not provided and auth_payload is not None:
         provided = _extract_api_key_from_auth(auth_payload)
+    if provided and provided.startswith('fsk_'):
+        return _verify_scoped_api_key(provided) is not None
+    api_key = _get_api_key()
+    if not api_key:
+        return False
     return bool(provided) and hmac.compare_digest(provided, api_key)
 
 
@@ -1606,9 +1661,24 @@ def _is_socketio_authorized(auth_payload=None) -> bool:
 
 
 def _register_socketio_authorized_sid() -> None:
-    if request.sid:
-        with _auth_lock:
-            _authorized_socketio_sids.add(request.sid)
+    if not request.sid:
+        return
+    token = (
+        request.headers.get('Authorization', '').removeprefix('Bearer ').strip()
+        or request.cookies.get('session_token')
+    )
+    user_id = None
+    if token:
+        try:
+            from backend.auth import get_auth_manager
+            mgr = get_auth_manager()
+            sess = mgr.validate_session(token) if mgr else None
+            if sess:
+                user_id = getattr(sess, 'user_id', None)
+        except Exception:
+            pass
+    from backend.utils.socketio_auth import register_authorized_sid
+    register_authorized_sid(request.sid, token=token, user_id=user_id)
 
 
 def _is_authorized_socketio_sid() -> bool:
@@ -1691,6 +1761,52 @@ def _require_api_key():
     if not request.path.startswith('/api/'):
         return None
         
+    provided_key = _extract_api_key_from_request(request)
+    identifier = request.remote_addr or "unknown"
+
+    if api_key_rate_limiter:
+        allowed, message = api_key_rate_limiter.check_rate_limit(identifier)
+        if not allowed:
+            log_warning(
+                "Auth rejected: rate limit exceeded",
+                "auth",
+                json.dumps({"path": request.path, "identifier": identifier, "request_id": g.request_id}),
+            )
+            return _make_error_response(
+                "rate_limit_exceeded",
+                message,
+                429,
+            )
+
+    if provided_key and provided_key.startswith('fsk_'):
+        record = _verify_scoped_api_key(provided_key)
+        if not record:
+            if api_key_rate_limiter:
+                api_key_rate_limiter.record_attempt(identifier)
+            log_warning(
+                "Auth rejected: invalid or revoked scoped API key",
+                "auth",
+                json.dumps({"path": request.path, "reason": "invalid_scoped_api_key", "request_id": g.request_id}),
+            )
+            return _make_error_response(
+                "auth_missing_or_invalid",
+                "Invalid API key",
+                403,
+            )
+        if api_key_rate_limiter:
+            api_key_rate_limiter.clear_attempts(identifier)
+        if not hasattr(g, 'session'):
+            from backend.auth import Session
+            g.session = Session(
+                token=f"api_key:{record['id']}",
+                user_id=0,
+                role=record['role'],
+                has_2fa=True,
+                created_at=datetime.now(),
+                expires_at=datetime.now() + timedelta(hours=1),
+            )
+        return None
+
     configured_key = _get_api_key()
     if not configured_key:
         log_info(
@@ -1703,25 +1819,6 @@ def _require_api_key():
             "Authentication required",
             401,
         )
-
-    # If we are here, we need either a Global API Key OR a valid User Session (handled above)
-    provided_key = _extract_api_key_from_request(request)
-    identifier = request.remote_addr or "unknown"
-    
-    if api_key_rate_limiter:
-        allowed, message = api_key_rate_limiter.check_rate_limit(identifier)
-        if not allowed:
-            # ... rate limit logic ...
-            log_warning(
-                "Auth rejected: rate limit exceeded",
-                "auth",
-                json.dumps({"path": request.path, "identifier": identifier, "request_id": g.request_id}),
-            )
-            return _make_error_response(
-                "rate_limit_exceeded",
-                message,
-                429,
-            )
 
     if not provided_key:
         # No key and no valid session (checked above)
@@ -1814,7 +1911,7 @@ def handle_unhandled_exception(e):
     # Log the full exception elsewhere, but return a clean JSON to client
     app.logger.exception("Unhandled exception (request_id=%s): %s", getattr(g, "request_id", None), e)
     return error_response(
-        message=str(e),
+        message="Internal server error",
         code="internal_server_error",
         status_code=500
     )
@@ -1846,278 +1943,6 @@ def healthz():
         return jsonify({'success': False, 'status': 'unhealthy', 'error': str(exc)}), 503
 
 
-
-
-
-
-
-
-
-
-@app.route('/api/schedules', methods=['GET'])
-@require_role('viewer')
-def get_schedules():
-    from datetime import timezone
-    schedules = db.get_schedules()
-    for s in schedules:
-        next_dt = None
-        if s.get('enabled', True) and scheduler:
-            next_dt = scheduler.get_next_run(s['id'])
-        if next_dt is not None:
-            if next_dt.tzinfo is None:
-                next_dt = next_dt.replace(tzinfo=timezone.utc)
-            s['next_run'] = next_dt.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
-        else:
-            s['next_run'] = None
-    return success_response(data={'schedules': schedules})
-
-@app.route('/api/schedules', methods=['POST'])
-@require_role('operator')
-def create_schedule():
-    try:
-        data = request.json
-        ok, reason = validate_data_tape_eligibility(data.get("tapes", []), db, "schedule")
-        if not ok:
-            return error_response(message=reason, status_code=400)
-        valid, error = validate_job_name(data.get('name'))
-        if not valid:
-            return jsonify({'success': False, 'error': error}), 400
-        source_id = str(data.get('source_id') or '').strip()
-        if not source_id:
-            return jsonify({'success': False, 'error': 'source_id is required'}), 400
-        if not _source_manager_available():
-            return _make_unavailable_response(
-                "sources_unavailable",
-                "Source store not initialized",
-                source_manager_unavailable_reason,
-                503,
-            )
-        source = source_manager.get_source(source_id, include_password=False)
-        if not source:
-            return jsonify({'success': False, 'error': f"Source '{source_id}' not found"}), 400
-        source_type = source.get('source_type') or 'smb'
-        source_path = source.get('source_path') or ''
-        if source_type != 'smb':
-            return _make_error_response(
-                "not_implemented",
-                "Schedules currently require SMB sources",
-                501,
-                f"Source type '{source_type}' is not implemented for schedules",
-            )
-        valid, error = validate_smb_path(source_path)
-        if not valid:
-            return jsonify({'success': False, 'error': error}), 400
-
-        cron_expr = data.get('cron', '')
-        valid, error = scheduler.validate_cron_expression(cron_expr)
-        if not valid:
-            return error_response(message=error, code="invalid_cron", status_code=400)
-        
-        drive = int(data.get('drive', 0) or 0)
-        drive_count = int(db.get_setting('drive_count', 1))
-        if drive < 0 or drive >= drive_count:
-            return error_response(message=f'Invalid drive selection: {drive}', code="invalid_drive", status_code=400)
-
-        backup_mode = data.get('backup_mode', 'full')
-        raw_job_type = (data.get('job_type') or 'backup').strip().lower()
-        if raw_job_type not in ('backup', 'archive'):
-            return error_response(message=f"Unsupported schedule job_type '{raw_job_type}'", code="invalid_job_type", status_code=400)
-
-        from backend.archival_policy import resolve_job_archival_policy
-        requested_policy = data.get('archival_policy')
-        if raw_job_type == 'archive' and requested_policy is None:
-            requested_policy = 'delete_source'
-        confirm_delete = data.get('confirm_archive_delete') is True
-        try:
-            archival_policy = resolve_job_archival_policy(
-                raw_job_type,
-                requested_policy,
-                verify_enabled=True,
-                confirm_archive_delete=confirm_delete,
-                require_confirmation=(raw_job_type == 'archive'),
-            )
-        except ValueError as policy_err:
-            return error_response(message=str(policy_err), code="invalid_archival_policy", status_code=400)
-
-        compression = data.get('compression')
-        if not compression:
-            compression = 'zstd' if data.get('compress') else 'none'
-
-        schedule_id = db.create_schedule(
-            name=data['name'],
-            source_id=source_id,
-            cron=cron_expr,
-            tapes=data.get('tapes', []),
-            verify=True if archival_policy == 'delete_source' else is_verification_enabled(),
-            duplicate=data.get('duplicate', False),
-            compression=compression,
-            enabled=data.get('enabled', True),
-            source_config={'source_id': source_id, 'source_path': source_path, 'source_type': source_type},
-            drive=drive,
-            backup_mode=backup_mode,
-            job_type=raw_job_type,
-            archival_policy=archival_policy,
-            confirm_archive_delete=confirm_delete and archival_policy == 'delete_source',
-        )
-        scheduler.reload_schedules()
-        log_success(f"Created schedule #{schedule_id}: {data['name']}", 'schedule')
-        return success_response(data={'schedule_id': schedule_id}, status_code=201)
-    except Exception as e:
-        log_error(f"Failed to create schedule: {e}", 'schedule')
-        return error_response(message=str(e))
-
-@app.route('/api/schedules/<int:schedule_id>/toggle', methods=['POST'])
-@require_role('operator')
-def toggle_schedule(schedule_id):
-    try:
-        schedule = db.get_schedule(schedule_id)
-        if schedule and not schedule.get("enabled"):
-            ok, reason = validate_data_tape_eligibility(schedule.get("tapes", []), db, "schedule")
-            if not ok:
-                return error_response(message=reason, status_code=400)
-        db.toggle_schedule(schedule_id)
-        scheduler.reload_schedules()
-        return success_response(message="Schedule toggled")
-    except Exception as e:
-        return error_response(message=str(e))
-
-@app.route('/api/schedules/<int:schedule_id>', methods=['DELETE'])
-@require_role('operator')
-def delete_schedule(schedule_id):
-    try:
-        db.delete_schedule(schedule_id)
-        scheduler.reload_schedules()
-        log_success(f"Deleted schedule #{schedule_id}", 'schedule')
-        return success_response(message="Schedule deleted")
-    except Exception as e:
-        log_error(f"Failed to delete schedule #{schedule_id}: {e}", 'schedule')
-        return error_response(message=str(e))
-
-@app.route('/api/schedules/<int:schedule_id>', methods=['PUT', 'PATCH'])
-@require_role('operator')
-def update_schedule_route(schedule_id):
-    try:
-        data = request.json
-        updates: Dict[str, Any] = {}
-        if 'name' in data:
-            valid, error = validate_job_name(data['name'])
-            if not valid: return jsonify({'success': False, 'error': error}), 400
-            updates['name'] = data['name']
-        
-        if 'cron' in data:
-            valid, error = scheduler.validate_cron_expression(data['cron'])
-            if not valid: return error_response(message=error, code="invalid_cron", status_code=400)
-            updates['cron'] = data['cron']
-            
-        if 'source_id' in data:
-            source_id = str(data['source_id']).strip()
-            source = source_manager.get_source(source_id, include_password=False)
-            if not source: return jsonify({'success': False, 'error': f"Source '{source_id}' not found"}), 400
-            if (source.get('source_type') or 'smb') != 'smb':
-                return _make_error_response(
-                    "not_implemented",
-                    "Schedules currently require SMB sources",
-                    501,
-                    f"Source type '{source.get('source_type')}' is not implemented for schedules",
-                )
-            updates['source_id'] = source_id
-            updates['source_config'] = {
-                'source_id': source_id,
-                'source_path': source.get('source_path', ''),
-                'source_type': source.get('source_type', 'smb')
-            }
-
-        existing_schedule = db.get_schedule(schedule_id)
-        if not existing_schedule:
-            return error_response(message="Schedule not found", status_code=404)
-
-        if "tapes" in data or data.get("enabled"):
-            ok, reason = validate_data_tape_eligibility(data.get("tapes", existing_schedule.get("tapes", [])), db, "schedule")
-            if not ok:
-                return error_response(message=reason, status_code=400)
-
-        if 'job_type' in data:
-            jt = str(data['job_type'] or 'backup').strip().lower()
-            if jt not in ('backup', 'archive'):
-                return error_response(message=f"Unsupported schedule job_type '{jt}'", code="invalid_job_type", status_code=400)
-            updates['job_type'] = jt
-            updates['schedule_type'] = jt
-
-        target_job_type = updates.get('job_type') or existing_schedule.get('job_type') or 'backup'
-        source_changed = ('source_id' in updates and str(updates['source_id']) != str(existing_schedule.get('source_id') or ''))
-        switched_to_archive = (target_job_type == 'archive' and (existing_schedule.get('job_type') or 'backup') != 'archive')
-
-        from backend.archival_policy import resolve_job_archival_policy
-        if target_job_type == 'archive':
-            req_policy = data.get('archival_policy')
-            if req_policy is None:
-                req_policy = 'delete_source'
-            needs_reconfirm = switched_to_archive or source_changed or ('archival_policy' in data) or ('job_type' in data)
-            confirm_flag = data.get('confirm_archive_delete') is True
-            if not needs_reconfirm and existing_schedule.get('confirm_archive_delete'):
-                confirm_flag = True
-            try:
-                resolved_policy = resolve_job_archival_policy(
-                    'archive',
-                    req_policy,
-                    verify_enabled=True,
-                    confirm_archive_delete=confirm_flag,
-                    require_confirmation=True,
-                )
-            except ValueError as policy_err:
-                return error_response(message=str(policy_err), code="confirmation_required", status_code=400)
-            updates['archival_policy'] = resolved_policy
-            updates['confirm_archive_delete'] = (resolved_policy == 'delete_source' and confirm_flag)
-            if resolved_policy == 'delete_source':
-                updates['verify'] = True
-        else:
-            try:
-                resolve_job_archival_policy('backup', data.get('archival_policy'))
-            except ValueError as policy_err:
-                return error_response(message=str(policy_err), code="invalid_archival_policy", status_code=400)
-            updates['archival_policy'] = 'none'
-            updates['confirm_archive_delete'] = False
-
-        for field in ('tapes', 'verify', 'duplicate', 'drive', 'backup_mode', 'enabled'):
-            if field in data:
-                if field == 'verify' and updates.get('archival_policy') == 'delete_source':
-                    updates['verify'] = True
-                else:
-                    updates[field] = data[field]
-        
-        if 'compression' in data:
-            comp = data['compression']
-            if isinstance(comp, bool):
-                updates['compression'] = 'zstd' if comp else 'none'
-            else:
-                updates['compression'] = comp
-                
-        # Handle backward compatibility for compress/compression
-        if 'compression' not in updates and 'compress' in data:
-            updates['compression'] = 'zstd' if data['compress'] else 'none'
-
-        if db.update_schedule(schedule_id, **updates):
-            scheduler.reload_schedules()
-            log_success(f"Updated schedule #{schedule_id}", 'schedule')
-            return success_response(message="Schedule updated")
-        else:
-            # If nothing was updated but it exists, still return success or confirm existence
-            schedule = db.get_schedule(schedule_id)
-            if schedule:
-                return success_response(message="No changes made")
-            return error_response(message="Schedule not found", status_code=404)
-    except Exception as e:
-        log_error(f"Failed to update schedule #{schedule_id}: {e}", 'schedule')
-        return error_response(message=str(e))
-
-
-
-
-
-
-
-
-
 def _redact_sensitive_dict(obj):
     if isinstance(obj, dict):
         redacted = {}
@@ -2139,74 +1964,6 @@ def _redact_sensitive_dict(obj):
             pass
     return obj
 
-
-@app.route('/api/settings', methods=['GET'])
-@require_role('viewer')
-def get_settings():
-    settings = _redact_sensitive_dict(db.get_settings())
-    return success_response(data={'settings': settings})
-
-
-@app.route('/api/settings', methods=['POST'])
-@require_admin
-def update_settings():
-    try:
-        data = request.json
-        previous_verification = None
-        if data and 'verification_enabled' in data:
-            previous_verification = db.get_bool_setting('verification_enabled', True)
-        
-        db.update_settings(data)
-        
-        if previous_verification is not None:
-            current_verification = db.get_bool_setting('verification_enabled', True)
-            if previous_verification != current_verification:
-                log_info(
-                    f"Verification setting changed from {previous_verification} to {current_verification}",
-                    'settings'
-                )
-                audit_entry = {
-                    'action': 'VERIFICATION_TOGGLE',
-                    'previous': previous_verification,
-                    'current': current_verification,
-                    'timestamp': now_utc_iso(),
-                    'user': request.headers.get('X-User', 'unknown'),
-                    'ip': request.remote_addr
-                }
-                db.add_audit_log(audit_entry)
-        
-        return success_response(message="Settings updated")
-    except Exception as e:
-        return error_response(message=str(e))
-
-
-@app.route('/api/database/info')
-@require_role('viewer')
-def get_database_info():
-    try:
-        config = load_config()
-        state = load_state()
-        configured_path = state.get('DB_PATH') or config.get('DB_PATH', db.db_path)
-        return success_response(data={
-            'database': {
-                'path': db.db_path,
-                'configured_path': configured_path,
-                'config_path': get_config_path(),
-                'state_path': get_state_path()
-            }
-        })
-    except Exception as e:
-        return error_response(message=str(e))
-
-
-
-# =============================================================================
-# Section E: Developer Self-Tests
-# =============================================================================
-
-# =============================================================================
-# Section J2: Concurrency + Locking
-# =============================================================================
 
 class ResourceLock:
     """Simple resource locking with TTL"""
@@ -2258,382 +2015,6 @@ class ResourceLock:
                     }
             return active
 
-@app.route('/api/locks')
-@require_role('viewer')
-def get_locks():
-    """Get current resource locks"""
-    return success_response(data={'locks': ResourceLock.get_status()})
-
-# =============================================================================
-# Section J3: Maintenance Windows
-# =============================================================================
-
-@app.route('/api/maintenance/windows', methods=['GET'])
-@require_role('viewer')
-def get_maintenance_windows():
-    """Get configured maintenance windows"""
-    try:
-        windows = db.get_maintenance_windows()
-        return success_response(data={'windows': windows})
-    except Exception as e:
-        return error_response(message=str(e))
-
-@app.route('/api/maintenance/windows', methods=['POST'])
-@require_role('operator')
-def add_maintenance_window():
-    """Add a maintenance window"""
-    try:
-        data = request.json
-        window_id = db.add_maintenance_window(
-            name=data.get('name', 'Maintenance'),
-            start_time=data['start_time'],
-            end_time=data['end_time'],
-            recurring=data.get('recurring', False),
-            days=data.get('days', [])
-        )
-        log_info(f"Added maintenance window: {data.get('name')}", 'system')
-        return success_response(data={'window_id': window_id}, message="Maintenance window added")
-    except Exception as e:
-        return error_response(message=str(e))
-
-@app.route('/api/maintenance/active')
-@require_role('viewer')
-def is_maintenance_active():
-    """Check if currently in a maintenance window"""
-    try:
-        active = db.is_in_maintenance_window()
-        return success_response(data={'active': active})
-    except Exception as e:
-        return error_response(message=str(e))
-
-@app.route('/api/jobs/<int:job_id>/pause', methods=['POST'])
-@require_role('operator')
-def pause_job(job_id):
-    """Pause a running job at next safe checkpoint"""
-    try:
-        job = db.get_job(job_id)
-        if not job:
-            return error_response(message="Job not found", code="not_found", status_code=404)
-        if job['status'] != 'running':
-            return error_response(message="Job is not running", code="invalid_state", status_code=400)
-        
-        db.update_job_status(job_id, 'pausing')
-        backup_engine.request_pause(job_id)
-        log_info(f"Pause requested for job #{job_id}", 'job')
-        return success_response(message="Pause requested")
-    except Exception as e:
-        return error_response(message=str(e))
-
-# =============================================================================
-# Section J5: Catalog Backup + Restore
-# =============================================================================
-
-@app.route('/api/catalog/backup', methods=['POST'])
-@require_role('operator')
-def backup_catalog():
-    """Create a backup of the catalog database"""
-    try:
-        backup_dir = Path(get_catalog_backup_dir())
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        backup_path = backup_dir / f'lto_backup_{timestamp}.db'
-        
-        # Copy database file
-        db_path = Path(db.db_path)
-        shutil.copy2(db_path, backup_path)
-        
-        # Verify backup
-        backup_size = backup_path.stat().st_size
-        original_size = db_path.stat().st_size
-        
-        if backup_size != original_size:
-            backup_path.unlink()
-            return error_response(message="Backup verification failed", detail="File size mismatch")
-        
-        # Calculate checksum
-        checksum = hashlib.sha256(backup_path.read_bytes()).hexdigest()
-        
-        # Store backup info
-        db.add_catalog_backup({
-            'path': str(backup_path),
-            'timestamp': timestamp,
-            'size': backup_size,
-            'checksum': checksum
-        })
-        
-        log_success(f"Catalog backup created: {backup_path.name}", 'system')
-        
-        # Cleanup old backups (keep last 10)
-        backups = sorted(backup_dir.glob('lto_backup_*.db'))
-        if len(backups) > 10:
-            for old_backup in backups[:-10]:
-                old_backup.unlink()
-        
-        return success_response(data={
-            'backup_path': str(backup_path),
-            'size': backup_size,
-            'checksum': checksum
-        }, message="Catalog backup created")
-        
-    except Exception as e:
-        log_error(f"Catalog backup failed: {e}", 'system')
-        return error_response(message=str(e))
-
-@app.route('/api/catalog/backups')
-@require_role('viewer')
-def list_catalog_backups():
-    """List available catalog backups"""
-    try:
-        backups = db.get_catalog_backups()
-        return success_response(data={'backups': backups})
-    except Exception as e:
-        return error_response(message=str(e))
-
-@app.route('/api/catalog/restore', methods=['POST'])
-@require_admin
-def restore_catalog():
-    """Restore catalog from a backup"""
-    try:
-        data = request.json
-        backup_path = data.get('backup_path')
-        
-        if not backup_path or not Path(backup_path).exists():
-            return error_response(message="Backup file not found", code="not_found", status_code=404)
-        
-        # Verify checksum
-        expected_checksum = data.get('checksum')
-        if expected_checksum:
-            actual_checksum = hashlib.sha256(Path(backup_path).read_bytes()).hexdigest()
-            if actual_checksum != expected_checksum:
-                return error_response(message="Checksum verification failed", code="invalid_checksum", status_code=400)
-        
-        # Create safety backup of current DB
-        db_path = Path(db.db_path)
-        safety_backup = db_path.with_name(
-            f'{db_path.name}.pre_restore_{datetime.now().strftime("%Y%m%d_%H%M%S")}'
-        )
-        shutil.copy2(db_path, safety_backup)
-        
-        # Restore
-        shutil.copy2(backup_path, db_path)
-        
-        log_warning(f"Catalog restored from: {backup_path}", 'system')
-        return success_response(data={
-            'safety_backup': str(safety_backup)
-        }, message="Catalog restored. Restart recommended.")
-        
-    except Exception as e:
-        log_error(f"Catalog restore failed: {e}", 'system')
-        return error_response(message=str(e))
-
-@app.route('/api/catalog/rebuild-index', methods=['POST'])
-@require_admin
-def rebuild_catalog_index():
-    """Rebuild the catalog search index (FTS)."""
-    try:
-        db.rebuild_archived_files_fts()
-        log_info("Catalog search index rebuilt", 'system')
-        return success_response(message="Catalog index rebuilt")
-    except Exception as e:
-        log_error(f"Catalog index rebuild failed: {e}", 'system')
-        return error_response(message=str(e))
-
-@app.route('/api/catalog/rescan-tape', methods=['POST'])
-@require_role('operator')
-def rescan_tape_catalog():
-    """Rescan a tape and rebuild catalog entries for it."""
-    try:
-        data = request.get_json() or {}
-        barcode = data.get('barcode')
-        if not barcode:
-            return error_response(message="barcode is required", code="missing_parameter", status_code=400)
-
-        valid, error = validate_tape_identifier(barcode)
-        if valid:
-            valid, error = validate_data_tape_eligibility([barcode], db, "data")
-        if not valid:
-            return error_response(message=error, code="invalid_barcode", status_code=400)
-
-        from backend.drive_reservations import drive_reservations
-        owner_id = f"rescan:{int(time.time() * 1000)}"
-        acquired, busy_reason = drive_reservations.acquire(0, "catalog_rescan", owner_id, detail=barcode)
-        if not acquired:
-            return error_response(message=busy_reason or "Drive 0 is busy", code="drive_busy", status_code=409)
-
-        added = 0
-        try:
-            tape_controller.load_tape(barcode)
-            mount_point = tape_controller.mount_ltfs(barcode)
-            try:
-                db.delete_archived_files_for_tape(barcode)
-
-                for root, _, files in os.walk(mount_point):
-                    for filename in files:
-                        file_path = os.path.join(root, filename)
-                        relative_path = os.path.relpath(file_path, mount_point)
-                        try:
-                            stat = os.stat(file_path)
-                        except Exception:
-                            continue
-
-                        tape_position = None
-                        try:
-                            result = subprocess.run(
-                                ['getfattr', '-n', 'user.ltfs.startblock', '--only-values', file_path],
-                                capture_output=True,
-                                text=True,
-                                timeout=5
-                            )
-                            if result.returncode == 0 and result.stdout.strip():
-                                tape_position = int(result.stdout.strip())
-                        except Exception:
-                            tape_position = None
-
-                        db.add_archived_file(
-                            job_id=None,
-                            tape_barcode=barcode,
-                            file_path=relative_path,
-                            file_path_on_tape=relative_path,
-                            file_size=stat.st_size,
-                            checksum=None,
-                            tape_position=tape_position
-                        )
-                        added += 1
-            finally:
-                tape_controller.unmount_ltfs()
-                tape_controller.unload_tape()
-        finally:
-            drive_reservations.release(0, owner_id)
-
-        db.rebuild_archived_files_fts()
-        log_info(f"Catalog rescan complete for {barcode}: {added} files", 'system')
-        return success_response(data={'files_added': added}, message=f"Catalog rescan complete: {added} files added")
-    except Exception as e:
-        log_error(f"Catalog rescan failed: {e}", 'system')
-        return error_response(message=str(e))
-
-# =============================================================================
-# Section J6: Tape Manifest Export
-# =============================================================================
-
-
-# =============================================================================
-# Section J8: Barcode/Slot Reconciliation  
-# =============================================================================
-
-
-# =============================================================================
-# Section J9: Dry-Run / Estimate
-# =============================================================================
-
-
-
-# =============================================================================
-# Section K1: Global Status Banner
-# =============================================================================
-
-@app.route('/api/status/banner')
-def get_status_banner():
-    """Get global status for status banner"""
-    try:
-        status = {
-            'library': {'status': 'unknown', 'message': ''},
-            'drive': {'status': 'unknown', 'message': ''},
-            'scheduler': {'status': 'unknown', 'message': ''},
-            'last_backup': {'status': 'unknown', 'message': ''},
-            'alerts': []
-        }
-        
-        # Library status
-        try:
-            if tape_controller.is_online():
-                status['library'] = {'status': 'ok', 'message': 'Online'}
-            else:
-                status['library'] = {'status': 'error', 'message': 'Offline'}
-                status['alerts'].append({'level': 'error', 'message': 'Tape library is offline'})
-        except (RuntimeError, OSError, TimeoutError) as e:
-            log_warning(f"Library status check failed: {e}", "hardware")
-            status['library'] = {'status': 'error', 'message': f'Cannot connect: {type(e).__name__}'}
-        
-        # Drive status
-        try:
-            drive_status = tape_controller.get_drive_status()
-            if drive_status.get('available'):
-                status['drive'] = {'status': 'ok', 'message': 'Available'}
-            elif drive_status.get('in_use'):
-                status['drive'] = {'status': 'warning', 'message': f"In use: {drive_status.get('loaded_tape', 'tape')}"}
-            else:
-                status['drive'] = {'status': 'error', 'message': 'Unavailable'}
-        except (RuntimeError, OSError, TimeoutError) as e:
-            log_warning(f"Drive status check failed: {e}", "hardware")
-            status['drive'] = {'status': 'unknown', 'message': f'Error: {type(e).__name__}'}
-        
-        # Scheduler status
-        if scheduler.is_running():
-            next_job = scheduler.get_next_scheduled()
-            if next_job:
-                status['scheduler'] = {'status': 'ok', 'message': f"Next: {next_job['name']}"}
-            else:
-                status['scheduler'] = {'status': 'ok', 'message': 'Running (no jobs scheduled)'}
-        else:
-            status['scheduler'] = {'status': 'error', 'message': 'Stopped'}
-            status['alerts'].append({'level': 'error', 'message': 'Scheduler is not running'})
-        
-        # Last backup
-        last_job = db.get_last_completed_job()
-        if last_job:
-            completed_at = datetime.fromisoformat(last_job['completed_at']) if last_job.get('completed_at') else None
-            if completed_at:
-                age = datetime.now() - completed_at
-                if age.days > 7:
-                    status['last_backup'] = {'status': 'warning', 'message': f"{age.days} days ago"}
-                    status['alerts'].append({'level': 'warning', 'message': f'No backup in {age.days} days'})
-                else:
-                    status['last_backup'] = {'status': 'ok', 'message': completed_at.strftime('%Y-%m-%d %H:%M')}
-        else:
-            status['last_backup'] = {'status': 'warning', 'message': 'No backups yet'}
-        
-        # Check for tapes needing attention
-        low_space_tapes = db.get_tapes_below_threshold(10)  # <10% free
-        if low_space_tapes:
-            status['alerts'].append({
-                'level': 'warning',
-                'message': f'{len(low_space_tapes)} tape(s) nearly full'
-            })
-        
-        # Overall status
-        statuses = [s['status'] for s in [status['library'], status['drive'], status['scheduler'], status['last_backup']]]
-        if 'error' in statuses:
-            status['overall'] = 'error'
-        elif 'warning' in statuses:
-            status['overall'] = 'warning'
-        else:
-            status['overall'] = 'ok'
-        
-        return success_response(data={'status': status})
-        
-    except Exception as e:
-        return error_response(message=str(e))
-
-# =============================================================================
-# Section K1.3: Job Timeline
-# =============================================================================
-
-@app.route('/api/jobs/<int:job_id>/timeline')
-@require_role('viewer')
-def get_job_timeline(job_id):
-    """Get detailed timeline for a job"""
-    try:
-        # Check if job exists first
-        job = db.get_job(job_id)
-        if not job:
-            return error_response('Job not found', code="not_found", status_code=404)
-            
-        timeline = db.get_job_timeline(job_id)
-        return success_response(data={'timeline': timeline})
-    except Exception as e:
-        return error_response(str(e))
 
 # =============================================================================
 # Operator Autopilot System
@@ -2642,14 +2023,14 @@ def get_job_timeline(job_id):
 class AutopilotEngine:
     """
     Operator Autopilot: Automated workflow management with safe auto-resolution.
-    
+
     Key principles:
     - Backend owns truth, UI is just view/controller
     - All auto-actions are deterministic, logged, reversible
     - Safety rails prevent destructive automation by default
     - Works without connected web clients
     """
-    
+
     def __init__(self, db, tape_controller, smb_client, backup_engine, source_manager=None, library_manager=None):
         self.db = db
         self.tape_controller = tape_controller
@@ -2702,6 +2083,9 @@ class AutopilotEngine:
             except Exception as e:
                 log_error(f"Autopilot loop error: {e}", 'autopilot')
                 time.sleep(30)  # Back off on error
+            finally:
+                if hasattr(self.db, 'release_connection'):
+                    self.db.release_connection()
     
     def _check_and_resolve(self):
         """Check system state and auto-resolve issues where safe"""
@@ -3187,7 +2571,7 @@ class AutopilotEngine:
             'preconditions': [],
             'severity': 'none'
         }
-    
+
     def get_status(self):
         """Get complete autopilot status"""
         return {
@@ -3199,19 +2583,19 @@ class AutopilotEngine:
             'recent_actions': self.db.get_recent_autopilot_actions(limit=10),
             'resource_locks': ResourceLock.get_status()
         }
-    
+
     def set_auto_resolve(self, enabled: bool):
         """Enable/disable auto-resolve"""
         self.auto_resolve_enabled = enabled
         self.db.set_setting('autopilot_auto_resolve', enabled)
         log_info(f"Auto-resolve {'enabled' if enabled else 'disabled'}", 'autopilot')
-    
+
     def set_destructive_automation(self, enabled: bool):
         """Enable/disable destructive automation (admin only)"""
         self.destructive_automation_enabled = enabled
         self.db.set_setting('autopilot_destructive', enabled)
         log_warning(f"Destructive automation {'ENABLED' if enabled else 'disabled'}", 'autopilot')
-    
+
     def acknowledge_alert(self, alert_id: str):
         """Acknowledge an alert"""
         self.db.acknowledge_autopilot_alert(alert_id)
@@ -3237,624 +2621,6 @@ def _ensure_autopilot_available():
     return None
 
 
-@app.route('/api/autopilot/status')
-@require_role('viewer')
-def get_autopilot_status():
-    """Get complete autopilot status"""
-    try:
-        unavailable = _ensure_autopilot_available()
-        if unavailable:
-            return unavailable
-        return success_response(data={'status': autopilot.get_status()})
-    except Exception as e:
-        return error_response(message=str(e))
-
-@app.route('/api/autopilot/next-action')
-@require_role('viewer')
-def get_next_action_api():
-    """Get the next required operator action"""
-    try:
-        unavailable = _ensure_autopilot_available()
-        if unavailable:
-            return unavailable
-        return success_response(data={'action': autopilot.get_next_action()})
-    except Exception as e:
-        return error_response(message=str(e))
-
-@app.route('/api/autopilot/settings', methods=['GET'])
-@require_role('viewer')
-def get_autopilot_settings():
-    """Get autopilot settings"""
-    try:
-        unavailable = _ensure_autopilot_available()
-        if unavailable:
-            return unavailable
-        return success_response(data={
-            'settings': {
-                'auto_resolve_enabled': autopilot.auto_resolve_enabled,
-                'destructive_automation_enabled': autopilot.destructive_automation_enabled,
-                'max_retries': autopilot.max_retries,
-                'retry_backoff_base': autopilot.retry_backoff_base
-            }
-        })
-    except Exception as e:
-        return error_response(message=str(e))
-
-@app.route('/api/autopilot/settings', methods=['POST'])
-@require_admin
-def update_autopilot_settings():
-    """Update autopilot settings"""
-    try:
-        unavailable = _ensure_autopilot_available()
-        if unavailable:
-            return unavailable
-        data = request.json
-        if not isinstance(data, dict):
-            return error_response(message="Invalid settings payload", code="invalid_request", status_code=400)
-        
-        if 'auto_resolve_enabled' in data:
-            autopilot.set_auto_resolve(data['auto_resolve_enabled'])
-        
-        if 'destructive_automation_enabled' in data:
-            # This is a sensitive setting - log it
-            log_warning(f"Destructive automation setting changed to: {data['destructive_automation_enabled']}", 'autopilot')
-            autopilot.set_destructive_automation(data['destructive_automation_enabled'])
-        
-        return success_response(message="Autopilot settings updated")
-    except Exception as e:
-        return error_response(message=str(e))
-
-@app.route('/api/autopilot/alerts')
-@require_role('viewer')
-def get_autopilot_alerts():
-    """Get autopilot alerts"""
-    try:
-        acknowledged = request.args.get('acknowledged', 'false').lower() == 'true'
-        alerts = db.get_autopilot_alerts(acknowledged=acknowledged)
-        return success_response(data={'alerts': alerts})
-    except Exception as e:
-        return error_response(message=str(e))
-
-@app.route('/api/autopilot/alerts/<alert_id>/acknowledge', methods=['POST'])
-@require_role('operator')
-def acknowledge_alert(alert_id):
-    """Acknowledge an alert"""
-    try:
-        unavailable = _ensure_autopilot_available()
-        if unavailable:
-            return unavailable
-        autopilot.acknowledge_alert(alert_id)
-        return success_response(message="Alert acknowledged")
-    except Exception as e:
-        return error_response(message=str(e))
-
-@app.route('/api/autopilot/actions')
-@require_role('viewer')
-def get_autopilot_actions():
-    """Get recent autopilot actions"""
-    try:
-        limit = request.args.get('limit', 50, type=int)
-        actions = db.get_recent_autopilot_actions(limit=limit)
-        return success_response(data={'actions': actions})
-    except Exception as e:
-        return error_response(message=str(e))
-
-# =============================================================================
-# Global Status Banner API
-# =============================================================================
-
-@app.route('/api/banner')
-def get_global_banner():
-    """Get global status banner data for header display"""
-    try:
-        banner = {
-            'library_online': False,
-            'library_state': 'OFFLINE',
-            'active_jobs': 0,
-            'queued_jobs': 0,
-            'critical_alerts': 0,
-            'maintenance_mode': False,
-            'last_backup': None,
-            'warnings': []
-        }
-        recovery_state = _get_recovery_state()
-        if recovery_state:
-            banner['warnings'].append(
-                "Recovery required: unload tape to a chosen slot before continuing."
-            )
-        
-        # Library status
-        try:
-            banner['library_state'] = tape_controller.get_library_state()
-            banner['library_online'] = banner['library_state'] != 'OFFLINE'
-            if banner['library_state'] == 'OFFLINE':
-                banner['warnings'].append('Library offline')
-            elif banner['library_state'] == 'DEGRADED':
-                banner['warnings'].append('Library degraded')
-            elif banner['library_state'] == 'BUSY':
-                banner['warnings'].append('Library busy')
-        except (RuntimeError, OSError, TimeoutError) as e:
-            log_warning(f"Failed to check library status for banner: {e}", "banner")
-            banner['warnings'].append('Cannot check library status')
-        
-        # Active/queued jobs
-        try:
-            jobs = db.get_active_jobs()
-            banner['active_jobs'] = len([j for j in jobs if j.get('status') == 'running'])
-            banner['queued_jobs'] = len([j for j in jobs if j.get('status') == 'queued'])
-        except (sqlite3.Error, OSError) as e:
-            log_warning(f"Failed to get active jobs for banner: {e}", "banner")
-        
-        # Critical alerts
-        try:
-            alerts = db.get_autopilot_alerts(acknowledged=False, level='error')
-            banner['critical_alerts'] = len(alerts)
-            if banner['critical_alerts'] > 0:
-                banner['warnings'].append(f'{banner["critical_alerts"]} critical alert(s)')
-        except (sqlite3.Error, OSError) as e:
-            log_warning(f"Failed to get alerts for banner: {e}", "banner")
-        
-        # Maintenance mode
-        try:
-            banner['maintenance_mode'] = db.is_in_maintenance_window()
-            if banner['maintenance_mode']:
-                banner['warnings'].append('Maintenance mode active')
-        except (sqlite3.Error, OSError) as e:
-            log_warning(f"Failed to check maintenance mode for banner: {e}", "banner")
-        
-        # Last successful backup
-        try:
-            last_job = db.get_last_completed_job()
-            if last_job and last_job.get('completed_at'):
-                banner['last_backup'] = last_job['completed_at']
-                # Check if stale
-                completed = datetime.fromisoformat(last_job['completed_at'])
-                if (datetime.now() - completed).days > 7:
-                    banner['warnings'].append(f'No backup in {(datetime.now() - completed).days} days')
-        except (sqlite3.Error, OSError, ValueError) as e:
-            log_warning(f"Failed to get last backup for banner: {e}", "banner")
-        
-        # Determine overall status
-        if banner['critical_alerts'] > 0 or not banner['library_online']:
-            banner['status'] = 'error'
-        elif len(banner['warnings']) > 0:
-            banner['status'] = 'warning'
-        else:
-            banner['status'] = 'ok'
-        
-        return success_response(data={'banner': banner})
-    except Exception as e:
-        return error_response(message=str(e))
-
-# Source Management API - HANDLED BY BLUEPRINT in routes/sources.py
-
-@app.route('/api/sources/browse', methods=['POST'])
-@require_role('operator')
-def browse_source():
-    """Browse paths for a source (Local or SMB)."""
-    try:
-        payload = request.get_json(silent=True) or {}
-        source_type = str(payload.get('source_type') or 'local').strip().lower()
-        path = str(payload.get('path') or '').strip()
-        
-        if source_type == 'rsync':
-            # Use SSHSource to browse
-            host = payload.get('rsync_host')
-            user = payload.get('rsync_user')
-            port = payload.get('rsync_port', 22)
-            if not host or not user:
-                return _make_error_response("invalid_request", "Host and user required for remote browse", 400)
-            
-            result = SSHSource.list_remote_dir(host, user, path, port)
-            return jsonify({'success': True, 'data': result})
-            
-        elif source_type == 's3':
-            # Use RcloneSource to browse
-            remote = payload.get('s3_bucket')
-            if not remote:
-                return _make_error_response("invalid_request", "Remote name required for rclone browse", 400)
-            
-            result = RcloneSource.list_files(remote, path)
-            return jsonify({'success': True, 'data': result})
-            
-        elif source_type == 'local':
-            # Identify home directory if path is empty/root for better UX
-            if not path or path == '/':
-                 path = os.path.expanduser("~")
-
-            try:
-                result = LocalSource.list_files(path, show_hidden=False)
-                return jsonify({'success': True, 'data': result})
-            except Exception as e:
-                return _make_error_response("browse_failed", str(e), 400)
-        
-        elif source_type == 'smb':
-            smb_path = payload.get('source_path')
-            if not smb_path:
-                return _make_error_response("invalid_request", "SMb source_path is required", 400)
-
-            username = payload.get('username') or ''
-            password = payload.get('password') or ''
-            domain = payload.get('domain')
-            
-            # Combine smb_path with browsed sub-path if needed
-            # For now, list_files takes the full share path + remote path
-            # But the frontend might send just the appended path.
-            # Let's assume 'path' is relative to the share root if provided.
-            
-            if smb_client is None:
-                 return _make_unavailable_response("smb_unavailable", "SMB client missing", None, 503)
-            
-            # If path is provided, it's relative to the share
-            remote_path = path if path and path != '/' else ''
-            # Normalize slashes for SMB
-            remote_path = remote_path.replace('/', '\\')
-            
-            try:
-                files = smb_client.list_files(smb_path, username, password, remote_path=remote_path, domain=domain)
-                # Normalize response to match LocalSource structure
-                entries = []
-                for f in files:
-                    entries.append({
-                        'name': f['name'],
-                        'path': f['name'], # For SMB, path is name relative to current dir usually
-                        'is_dir': f['is_dir'],
-                        'size': f['size'],
-                        'mtime': 0, # SMB might not give this cheaply
-                        'last_modified': '' 
-                    })
-                # Helper for parent logic?
-                # For SMB, we rely on client state or just let UI handle breadcrumbs.
-                
-                return jsonify({
-                    'success': True, 
-                    'data': {
-                        'path': path, 
-                        'entries': entries,
-                        'parent': '..' if path else None 
-                    }
-                })
-            except Exception as e:
-                 return _make_error_response("browse_failed", str(e), 400)
-                 
-        return _make_error_response("invalid_request", f"Browse not supported for {source_type}", 400)
-
-    except Exception as e:
-        app.logger.exception("Browse failed")
-        return _make_error_response("unknown_error", str(e), 500)
-
-# =============================================================================
-# External Media API
-# =============================================================================
-
-@app.route('/api/external-media')
-@require_role('viewer')
-def list_external_media():
-    """List all detected external/removable drives."""
-    try:
-        from backend.utils.external_media import list_external_drives
-        drives = list_external_drives()
-        return jsonify({'success': True, 'drives': drives})
-    except Exception as e:
-        app.logger.exception("Failed to list external media")
-        return _make_error_response("external_media_error", str(e), 500)
-
-@app.route('/api/external-media/<path:device>/info')
-@require_role('viewer')
-def get_external_media_info(device):
-    """Get detailed information about a specific external drive."""
-    try:
-        from backend.utils.external_media import get_drive_info
-        # Prepend /dev/ if not present
-        if not device.startswith('/dev/'):
-            device = f'/dev/{device}'
-        
-        info = get_drive_info(device)
-        if not info:
-            return _make_error_response("not_found", "Drive not found", 404)
-        
-        return jsonify({'success': True, 'drive': info})
-    except Exception as e:
-        app.logger.exception("Failed to get drive info")
-        return _make_error_response("external_media_error", str(e), 500)
-
-@app.route('/api/external-media/<path:device>/mount', methods=['POST'])
-@require_role('operator')
-def mount_external_media(device):
-    """Mount an external drive."""
-    try:
-        from backend.utils.external_media import mount_drive
-        # Prepend /dev/ if not present
-        if not device.startswith('/dev/'):
-            device = f'/dev/{device}'
-        
-        payload = request.get_json(silent=True) or {}
-        mount_point = payload.get('mount_point')
-        
-        success, result = mount_drive(device, mount_point)
-        if success:
-            log_info(f"Mounted external drive {device} at {result}", 'system')
-            return jsonify({'success': True, 'mount_point': result})
-        else:
-            return _make_error_response("mount_failed", result, 400)
-    except Exception as e:
-        app.logger.exception("Failed to mount drive")
-        return _make_error_response("external_media_error", str(e), 500)
-
-@app.route('/api/external-media/<path:device>/unmount', methods=['POST'])
-@require_role('operator')
-def unmount_external_media(device):
-    """Unmount an external drive."""
-    try:
-        from backend.utils.external_media import unmount_drive, is_safe_to_unmount
-        # Prepend /dev/ if not present
-        if not device.startswith('/dev/'):
-            device = f'/dev/{device}'
-        
-        # Check if safe to unmount
-        is_safe, reason = is_safe_to_unmount(device)
-        if not is_safe:
-            return _make_error_response("unsafe_unmount", reason, 400)
-        
-        success, result = unmount_drive(device)
-        if success:
-            log_info(f"Unmounted external drive {device}", 'system')
-            return jsonify({'success': True, 'message': result})
-        else:
-            return _make_error_response("unmount_failed", result, 400)
-    except Exception as e:
-        app.logger.exception("Failed to unmount drive")
-        return _make_error_response("external_media_error", str(e), 500)
-
-
-# =============================================================================
-# NFS API
-# =============================================================================
-
-@app.route('/api/ssh/public_key', methods=['GET'])
-@require_role('viewer')
-def get_appliance_public_key():
-    """Retrieve the appliance SSH public key for remote setup."""
-    try:
-        pub_key = SSHSource.get_public_key()
-        if not pub_key:
-            return _make_error_response("key_error", "Failed to retrieve SSH key", 500)
-        return jsonify({'success': True, 'public_key': pub_key})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-@app.route('/api/ssh/test', methods=['POST'])
-@require_role('operator')
-def test_ssh_connection():
-    """Test SSH connectivity using the appliance key."""
-    try:
-        payload = request.get_json(silent=True) or {}
-        host = payload.get('host')
-        user = payload.get('user')
-        port = payload.get('port', 22)
-        if not host or not user:
-            return _make_error_response("invalid_request", "Host and user required", 400)
-            
-        success, message = SSHSource.test_connection(host, user, port)
-        return jsonify({'success': success, 'message': message})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-@app.route('/api/rclone/remotes', methods=['GET'])
-@require_role('viewer')
-def list_rclone_remotes():
-    """List configured rclone remotes."""
-    try:
-        remotes = RcloneSource.list_remotes()
-        return jsonify({'success': True, 'remotes': remotes})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-@app.route('/api/rclone/test', methods=['POST'])
-@require_role('operator')
-def test_rclone_remote():
-    """Test rclone remote access."""
-    try:
-        payload = request.get_json(silent=True) or {}
-        remote = payload.get('remote')
-        if not remote:
-            return _make_error_response("invalid_request", "Remote name required", 400)
-            
-        success, message = RcloneSource.test_remote(remote)
-        return jsonify({'success': success, 'message': message})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-@app.route('/api/nfs/exports')
-@require_role('operator')
-def list_nfs_exports():
-    """List available NFS exports from a server."""
-    try:
-        server = request.args.get('server')
-        if not server:
-            return _make_error_response("invalid_request", "Server parameter is required", 400)
-        
-        from backend.sources.nfs_source import NFSSource
-        success, exports, error = NFSSource.list_exports(server)
-        
-        if not success:
-            return _make_error_response("nfs_error", error, 400)
-        
-        return jsonify({'success': True, 'exports': exports})
-    except Exception as e:
-        app.logger.exception("Failed to list NFS exports")
-        return _make_error_response("nfs_error", str(e), 500)
-
-
-
-# =============================================================================
-# Drive Maintenance API
-# =============================================================================
-
-@app.route('/api/drive/health')
-@require_role('viewer')
-def get_drive_health():
-    """Get drive health status including cleaning requirements."""
-    try:
-        drive_id = request.args.get('drive')
-        
-        # Check for active hardware-locking jobs
-        active_jobs = db.get_active_jobs() if db else []
-        hardware_locked = any(j.get('job_type') in ('tape_wipe', 'tape_format') for j in active_jobs)
-        if hardware_locked:
-            if drive_id is not None:
-                return jsonify({'success': True, 'health': {'status': 'busy', 'message': 'Operation in progress'}})
-            drive_count = len(getattr(tape_controller, 'drive_devices', [0])) if tape_controller else 1
-            busy_drives = [{
-                'id': i,
-                'type': 'LTO',
-                'status': 'busy',
-                'current_tape': None,
-                'cleaning_needed': False,
-                'health': {'status': 'busy', 'message': 'Operation in progress'},
-            } for i in range(drive_count)]
-            return jsonify({'success': True, 'data': {'drives': busy_drives}, 'drives': busy_drives})
-        
-        from backend.drive_maintenance import DriveMaintenanceManager
-        settings = db.get_settings()
-        maintenance_config = settings.get('maintenance', {})
-        
-        manager = DriveMaintenanceManager(
-            tape_controller,
-            config=maintenance_config,
-            log_callback=lambda msg, lvl: log_info(msg, lvl)
-        )
-        
-        if drive_id is not None:
-            # Single drive requested
-            drive_idx = int(drive_id)
-            health = manager.get_drive_health(drive_idx)
-            return jsonify({
-                'success': True,
-                'health': {
-                    'cleaning_required': health.cleaning_required,
-                    'cleaning_suggested': health.cleaning_suggested,
-                    'last_cleaned': health.last_cleaned.isoformat() if health.last_cleaned else None,
-                    'cleaning_cycles': health.cleaning_cycles,
-                    'head_hours': health.head_hours,
-                    'error_rate': health.error_rate,
-                    'last_check': health.last_check.isoformat() if health.last_check else None,
-                }
-            })
-        else:
-            # All drives requested (as expected by Dashboard)
-            drives = []
-            if tape_controller:
-                # Use drive_devices to determine count or tape_controller properties
-                drive_count = len(getattr(tape_controller, 'drive_devices', [0]))
-                for i in range(drive_count):
-                    health = manager.get_drive_health(i)
-                    # We also need basic drive info like status and current_tape
-                    # Get this from tape_controller if available
-                    status = "idle"
-                    current_tape = None
-                    try:
-                        info = tape_controller.get_drive_status(i)
-                        status = info.get('status', 'idle')
-                        current_tape = info.get('current_tape')
-                    except:
-                        pass
-                        
-                    drives.append({
-                        'id': i,
-                        'type': 'LTO',
-                        'status': status,
-                        'current_tape': current_tape,
-                        'cleaning_needed': health.cleaning_required,
-                        'health': {
-                            'cleaning_required': health.cleaning_required,
-                            'cleaning_suggested': health.cleaning_suggested,
-                            'last_cleaned': health.last_cleaned.isoformat() if health.last_cleaned else None,
-                            'cleaning_cycles': health.cleaning_cycles,
-                            'head_hours': health.head_hours,
-                            'error_rate': health.error_rate,
-                        }
-                    })
-            
-            return jsonify({
-                'success': True,
-                'data': {
-                    'drives': drives
-                },
-                'drives': drives # Backward compatibility if needed
-            })
-    except Exception as e:
-        app.logger.exception("Failed to get drive health")
-        return _make_error_response("drive_error", str(e), 500)
-    except Exception as e:
-        app.logger.exception("Failed to get drive health")
-        return _make_error_response("drive_error", str(e), 500)
-
-@app.route('/api/drive/clean', methods=['POST'])
-@require_role('operator')
-def trigger_drive_cleaning():
-    """Trigger drive cleaning operation."""
-    try:
-        payload = request.get_json(silent=True) or {}
-        raw_drive = payload.get('drive_id') if payload.get('drive_id') is not None else payload.get('drive', 0)
-        drive = int(raw_drive)
-        force = payload.get('force', False)
-        
-        from backend.drive_reservations import drive_reservations
-        owner_id = f"clean:{drive}:{int(time.time() * 1000)}"
-        acquired, busy_reason = drive_reservations.acquire(drive, "drive_clean", owner_id)
-        if not acquired:
-            return _make_error_response("drive_busy", busy_reason or f"Drive {drive} is busy", 409)
-
-        from backend.drive_maintenance import DriveMaintenanceManager
-        settings = db.get_settings()
-        maintenance_config = settings.get('maintenance', {})
-
-        manager = DriveMaintenanceManager(
-            tape_controller,
-            config=maintenance_config,
-            log_callback=lambda msg, lvl: log_info(msg, lvl)
-        )
-
-        try:
-            success, message = manager.run_cleaning(drive, force=force)
-        finally:
-            drive_reservations.release(drive, owner_id)
-        
-        if success:
-            log_info(f"Drive {drive} cleaning completed", 'system')
-            return jsonify({'success': True, 'message': message})
-        else:
-            return _make_error_response("cleaning_failed", message, 400)
-    except Exception as e:
-        app.logger.exception("Failed to clean drive")
-        return _make_error_response("drive_error", str(e), 500)
-
-@app.route('/api/drive/cleaning-tapes')
-@require_role('viewer')
-def get_cleaning_tapes():
-    """Get list of cleaning tapes and their usage."""
-    try:
-        from backend.drive_maintenance import DriveMaintenanceManager
-        settings = db.get_settings()
-        maintenance_config = settings.get('maintenance', {})
-        
-        manager = DriveMaintenanceManager(
-            tape_controller,
-            config=maintenance_config
-        )
-        
-        tapes = manager.get_cleaning_tape_usage()
-        return jsonify({'success': True, 'tapes': tapes})
-    except Exception as e:
-        app.logger.exception("Failed to get cleaning tapes")
-        return _make_error_response("drive_error", str(e), 500)
-
-
-# =============================================================================
-# Notifications API
-# =============================================================================
-
 def _mask_notifications_config(notifications: Dict) -> Dict:
     """Return a copy of notification config with stored SMTP password masked."""
     masked = json.loads(json.dumps(notifications or {}))
@@ -3872,93 +2638,6 @@ def _decrypt_notifications_config(notifications: Dict) -> Dict:
     if isinstance(smtp_cfg, dict) and smtp_cfg.get('password'):
         smtp_cfg['password'] = decrypt_secret(smtp_cfg['password'])
     return resolved
-
-
-@app.route('/api/notifications/settings')
-@require_admin
-def get_notification_settings():
-    """Get notification configuration (secrets masked)."""
-    try:
-        if not db:
-            return _make_error_response("db_unavailable", "Database unavailable", 503)
-        notifications = db.get_setting('notifications', {}) or {}
-        return jsonify({'success': True, 'settings': _mask_notifications_config(notifications)})
-    except Exception as e:
-        app.logger.exception("Failed to get notification settings")
-        return _make_error_response("settings_error", str(e), 500)
-
-@app.route('/api/notifications/settings', methods=['POST'])
-@require_admin
-def update_notification_settings():
-    """Update notification configuration (encrypting SMTP password at rest)."""
-    try:
-        if not db:
-            return _make_error_response("db_unavailable", "Database unavailable", 503)
-        payload = request.get_json()
-        if not payload:
-            return _make_error_response("invalid_request", "Request body is required", 400)
-
-        from backend.utils.encryption import encrypt_secret
-        existing = db.get_setting('notifications', {}) or {}
-        to_store = json.loads(json.dumps(payload))
-        smtp_new = to_store.get('smtp')
-        if isinstance(smtp_new, dict):
-            pw = smtp_new.get('password')
-            if pw in (None, '', '***REDACTED***'):
-                existing_pw = (existing.get('smtp') or {}).get('password')
-                if existing_pw:
-                    smtp_new['password'] = existing_pw
-            else:
-                smtp_new['password'] = encrypt_secret(str(pw))
-
-        db.set_setting('notifications', to_store)
-
-        from backend.notifications.manager import notification_manager
-        notification_manager.load_config(_decrypt_notifications_config(to_store))
-
-        log_info("Notification settings updated", 'system')
-        return jsonify({'success': True})
-    except Exception as e:
-        app.logger.exception("Failed to update notification settings")
-        return _make_error_response("settings_error", str(e), 500)
-
-@app.route('/api/notifications/test', methods=['POST'])
-@require_admin
-def test_notification():
-    """Test notification delivery."""
-    try:
-        if not db:
-            return _make_error_response("db_unavailable", "Database unavailable", 503)
-        payload = request.get_json()
-        if not payload:
-            return _make_error_response("invalid_request", "Request body is required", 400)
-        
-        provider_type = payload.get('provider')  # 'smtp', 'webhook', or 'snmp'
-        if not provider_type:
-            return _make_error_response("invalid_request", "Provider type is required", 400)
-        
-        notifications = db.get_setting('notifications', {}) or {}
-        from backend.notifications.manager import notification_manager
-        notification_manager.load_config(_decrypt_notifications_config(notifications))
-        
-        success, message = notification_manager.test_provider(provider_type)
-        
-        if success:
-            return jsonify({'success': True, 'message': message})
-        else:
-            return _make_error_response("test_failed", message, 400)
-    except Exception as e:
-        app.logger.exception("Failed to test notification")
-        return _make_error_response("test_error", str(e), 500)
-
-
-# =============================================================================
-# Authentication API
-# =============================================================================
-
-# Note: Auth, CSRF, Setup, and User management routes are handled by:
-# - backend/routes/auth.py (auth_bp)
-# - backend/routes/setup.py (setup_bp)
 
 
 # =============================================================================
@@ -4023,270 +2702,6 @@ def provide_next_tape(job_id):
     except Exception as e:
         app.logger.exception("Failed to provide tape")
         return _make_error_response("spanning_error", str(e), 500)
-
-
-# =============================================================================
-# Job Checkpoint/Resume API
-# =============================================================================
-
-@app.route('/api/jobs/interrupted')
-@require_role('viewer')
-def get_interrupted_jobs():
-    """Get jobs that can be resumed"""
-    try:
-        jobs = checkpoint_manager.get_interrupted_jobs()
-        for job in jobs:
-            can_resume, reason = checkpoint_manager.can_resume(job['id'])
-            job['can_resume'] = can_resume
-            job['resume_reason'] = reason
-            checkpoint = checkpoint_manager.get_checkpoint(job['id'])
-            if checkpoint:
-                job['checkpoint'] = {
-                    'files_completed': checkpoint.get('files_completed', 0),
-                    'bytes_written': checkpoint.get('bytes_written', 0),
-                    'timestamp': checkpoint.get('timestamp')
-                }
-        return jsonify({'success': True, 'jobs': jobs})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-@app.route('/api/jobs/<int:job_id>/checkpoint')
-@require_role('viewer')
-def get_job_checkpoint(job_id):
-    """Get checkpoint for a specific job"""
-    try:
-        checkpoint = checkpoint_manager.get_checkpoint(job_id)
-        if not checkpoint:
-            return jsonify({'success': False, 'error': 'No checkpoint found'}), 404
-        return jsonify({'success': True, 'checkpoint': checkpoint})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-@app.route('/api/jobs/<int:job_id>/resume', methods=['POST'])
-@require_role('operator')
-def resume_interrupted_job(job_id):
-    """Resume a paused or interrupted job"""
-    try:
-        job = db.get_job(job_id)
-        if not job:
-            return jsonify({'success': False, 'error': 'Job not found'}), 404
-
-        if job.get('status') == 'paused':
-            log_info(f"Resuming paused job #{job_id}", 'job')
-            threading.Thread(target=backup_engine.resume_job, args=(job_id,), daemon=True).start()
-            return jsonify({'success': True, 'message': 'Job resuming'})
-
-        can_resume, reason = checkpoint_manager.can_resume(job_id)
-        if not can_resume:
-            return jsonify({'success': False, 'error': reason}), 400
-
-        checkpoint = checkpoint_manager.get_checkpoint(job_id)
-        log_info(f"Resuming job #{job_id} from checkpoint", 'job')
-
-        # Update job status
-        db.update_job_status(job_id, 'running', 'Resuming from checkpoint')
-
-        # Start resume in background
-        def do_resume():
-            try:
-                backup_engine.resume_from_checkpoint(job_id, checkpoint)
-            except Exception as e:
-                log_error(f"Resume failed for job #{job_id}: {e}", 'job')
-                db.update_job_status(job_id, 'error', str(e))
-
-        threading.Thread(target=do_resume, daemon=True).start()
-        return jsonify({'success': True, 'message': 'Job resuming'})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-# =============================================================================
-# Configuration Export/Import API
-# =============================================================================
-
-@app.route('/api/config/export')
-@require_admin
-def export_config():
-    """Export all configuration as JSON"""
-    try:
-        def _redact_sensitive(payload: Any) -> Any:
-            if isinstance(payload, dict):
-                redacted = {}
-                for key, value in payload.items():
-                    lowered = str(key).lower()
-                    if any(token in lowered for token in ('password', 'secret', 'api_key', 'apikey', 'token', 'private_key')):
-                        continue
-                    if isinstance(value, str) and value.lstrip().startswith('{'):
-                        try:
-                            parsed = json.loads(value)
-                            if isinstance(parsed, dict):
-                                redacted[key] = json.dumps(_redact_sensitive(parsed))
-                                continue
-                        except Exception:
-                            pass
-                    redacted[key] = _redact_sensitive(value)
-                return redacted
-            if isinstance(payload, list):
-                return [_redact_sensitive(item) for item in payload]
-            return payload
-
-        runtime_config = {}
-        runtime_config_error = None
-        try:
-            runtime_config = _redact_sensitive(load_config())
-        except PermissionError as exc:
-            runtime_config_error = str(exc)
-
-        runtime_state = load_state()
-        settings = db.get_settings() if db else {}
-        schedules = db.get_schedules() if db else []
-        tape_aliases = db.get_tape_aliases() if db else {}
-        maintenance_windows = db.get_maintenance_windows() if db else []
-        credentials_metadata = []
-        if db:
-            for credential in db.list_credentials():
-                credentials_metadata.append({
-                    'name': credential.get('name') or '',
-                    'display_name': credential.get('display_name') or '',
-                    'type': credential.get('type') or '',
-                    'domain': credential.get('domain') or '',
-                    'smb_path': credential.get('smb_path') or '',
-                    'has_password': bool(credential.get('password_encrypted')),
-                    'created_at': credential.get('created_at'),
-                    'updated_at': credential.get('updated_at'),
-                })
-
-        hardware_available = hardware_availability.get("hardware_available", False)
-        hardware_reason = hardware_availability.get("hardware_reason") or "Tape hardware unavailable"
-        build_info = {
-            'version': os.environ.get('FOSSILSAFE_VERSION') or 'unknown',
-        }
-        if os.environ.get('FOSSILSAFE_BUILD'):
-            build_info['build'] = os.environ.get('FOSSILSAFE_BUILD')
-        if os.environ.get('FOSSILSAFE_BUILD_SHA'):
-            build_info['build_sha'] = os.environ.get('FOSSILSAFE_BUILD_SHA')
-
-        autopilot_settings = {
-            'available': False,
-        }
-        if autopilot is not None:
-            autopilot_settings = {
-                'available': True,
-                'auto_resolve_enabled': autopilot.auto_resolve_enabled,
-                'destructive_automation_enabled': autopilot.destructive_automation_enabled
-            }
-
-        config = {
-            'version': '1.0',
-            'exported_at': now_utc_iso(),
-            'build': build_info,
-            'config_path': get_config_path(),
-            'state_path': get_state_path(),
-            'runtime_config': runtime_config,
-            'runtime_config_error': runtime_config_error,
-            'runtime_state': runtime_state,
-            'settings': _redact_sensitive(settings),
-            'schedules': schedules,
-            'tape_aliases': tape_aliases,
-            'maintenance_windows': maintenance_windows,
-            'credentials_metadata': credentials_metadata,
-            'hardware': {
-                'available': hardware_available,
-                'reason': None if hardware_available else hardware_reason,
-            },
-            'autopilot_settings': autopilot_settings,
-        }
-        
-        # Create temp file
-        filename = f'fossilsafe_config_{datetime.now().strftime("%Y%m%d")}.json'
-        export_path = tempfile.NamedTemporaryFile(delete=False, suffix='.json').name
-        with open(export_path, 'w') as f:
-            json.dump(config, f, indent=2)
-        
-        log_info("Configuration exported", 'system')
-        return send_file(
-            export_path,
-            as_attachment=True,
-            download_name=filename,
-            mimetype='application/json',
-        )
-    except Exception as e:
-        return _make_error_response(
-            "config_export_failed",
-            "Configuration export failed",
-            500,
-            str(e),
-        )
-
-@app.route('/api/config/import', methods=['POST'])
-@require_admin
-def import_config():
-    """Import configuration from JSON"""
-    try:
-        if 'file' in request.files:
-            file = request.files['file']
-            config = json.load(file)
-        else:
-            config = request.json
-        
-        if not config or 'version' not in config:
-            return jsonify({'success': False, 'error': 'Invalid config file'}), 400
-        
-        imported = []
-        
-        # Import settings
-        if 'settings' in config:
-            for key, value in config['settings'].items():
-                db.set_setting(key, value)
-            imported.append('settings')
-        
-        # Import schedules
-        if 'schedules' in config:
-            for schedule in config['schedules']:
-                try:
-                    db.add_schedule(schedule)
-                except (sqlite3.IntegrityError, ValueError, KeyError):
-                    pass  # Skip duplicates or invalid schedules
-            imported.append('schedules')
-
-        # Import tape aliases
-        if 'tape_aliases' in config:
-            for barcode, alias in config['tape_aliases'].items():
-                try:
-                    db.update_tape_alias(barcode, alias)
-                except (sqlite3.Error, ValueError):
-                    pass  # Skip invalid aliases
-            imported.append('tape_aliases')
-        
-        # Import maintenance windows
-        if 'maintenance_windows' in config:
-            for window in config['maintenance_windows']:
-                try:
-                    db.add_maintenance_window(
-                        window['name'],
-                        window['start_time'],
-                        window['end_time'],
-                        window.get('recurring', False),
-                        window.get('days', [])
-                    )
-                except (sqlite3.IntegrityError, ValueError, KeyError):
-                    pass  # Skip duplicates or invalid windows
-            imported.append('maintenance_windows')
-        
-        # Import autopilot settings
-        if 'autopilot_settings' in config:
-            ap_settings = config['autopilot_settings']
-            if 'auto_resolve_enabled' in ap_settings:
-                autopilot.set_auto_resolve(ap_settings['auto_resolve_enabled'])
-            imported.append('autopilot_settings')
-        
-        log_info(f"Configuration imported: {', '.join(imported)}", 'system')
-        return jsonify({'success': True, 'imported': imported})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-# =============================================================================
-# Tape Capacity API
-# =============================================================================
 
 
 # WebSocket events
@@ -4835,6 +3250,38 @@ def _init_source_manager() -> None:
         )
 
 
+def _snapshot_runtime_bindings(app_instance: Flask) -> None:
+    """Record initial app attribute bindings so extracted blueprints can distinguish app overrides."""
+    app_instance._initial_runtime_bindings = {
+        'db': getattr(app_instance, 'db', None),
+        'db_unavailable_reason': getattr(app_instance, 'db_unavailable_reason', None),
+        'source_manager': getattr(app_instance, 'source_manager', None),
+        'source_manager_unavailable_reason': getattr(app_instance, 'source_manager_unavailable_reason', None),
+        'checkpoint_manager': getattr(app_instance, 'checkpoint_manager', None),
+        'log_manager': getattr(app_instance, 'log_manager', None),
+        'metrics_service': getattr(app_instance, 'metrics_service', None),
+        'smb_client': getattr(app_instance, 'smb_client', None),
+        'smb_unavailable_reason': getattr(app_instance, 'smb_unavailable_reason', None),
+        'tape_controller': getattr(app_instance, 'tape_controller', None),
+        'library_manager': getattr(app_instance, 'library_manager', None),
+        'backup_engine': getattr(app_instance, 'backup_engine', None),
+        'advanced_restore_engine': getattr(app_instance, 'advanced_restore_engine', None),
+        'duplication_engine': getattr(app_instance, 'duplication_engine', None),
+        'streaming_pipeline': getattr(app_instance, 'streaming_pipeline', None),
+        'scheduler': getattr(app_instance, 'scheduler', None),
+        'autopilot': getattr(app_instance, 'autopilot', None),
+        'preflight_checker': getattr(app_instance, 'preflight_checker', None),
+        'tape_service': getattr(app_instance, 'tape_service', None),
+        'job_service': getattr(app_instance, 'job_service', None),
+        'file_service': getattr(app_instance, 'file_service', None),
+        'restore_service': getattr(app_instance, 'restore_service', None),
+        'diagnostic_service': getattr(app_instance, 'diagnostic_service', None),
+        'health_service': getattr(app_instance, 'health_service', None),
+        'verification_service': getattr(app_instance, 'verification_service', None),
+        'hardware_availability': getattr(app_instance, 'hardware_availability', None),
+    }
+
+
 def initialize_app(config=None):
     """
     Initialize application components (database, credentials).
@@ -4854,9 +3301,13 @@ def initialize_app(config=None):
         if not app.config.get('SECRET_KEY'):
             app.config['SECRET_KEY'] = os.environ.get('FLASK_SECRET_KEY', os.urandom(32).hex())
         app.config['WTF_CSRF_TIME_LIMIT'] = None  # Consistent with audit recommendation
-        
-        # Use ProxyFix outermost to handle X-Forwarded-* headers behind Nginx
-        if not isinstance(app.wsgi_app, ProxyFix):
+        app.config['SESSION_COOKIE_HTTPONLY'] = True
+        app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+        if not app.config.get('TESTING') and os.environ.get('FOSSILSAFE_INSECURE_HTTP', '0') != '1':
+            app.config['SESSION_COOKIE_SECURE'] = True
+
+        # Use ProxyFix outermost when behind trusted reverse proxy (Nginx)
+        if os.environ.get('FOSSILSAFE_TRUST_PROXY', '1') != '0' and not isinstance(app.wsgi_app, ProxyFix):
             app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
         
         # Disable SSL strictness for dev/test to allow HTTP
@@ -4887,8 +3338,6 @@ def initialize_app(config=None):
         csrf.exempt('backend.routes.auth.sso_callback')
         csrf.exempt('backend.routes.setup.complete_setup')
         csrf.exempt(get_spanning_status)
-        csrf.exempt(request_tape_change)
-        csrf.exempt(provide_next_tape)
 
     # Initialize rate limiter for API key validation (if not already initialized)
     if api_key_rate_limiter is None:
@@ -4937,7 +3386,41 @@ def initialize_app(config=None):
         
         # Initialize authentication
         init_auth(db)
+        try:
+            from backend.api_keys import ApiKeyStore
+            app.api_key_store = ApiKeyStore(db)
+        except Exception as ak_err:
+            log_warning(f"Failed to initialize API key store: {ak_err}", 'auth')
+            app.api_key_store = None
+        try:
+            from backend.rate_limiter import SQLiteLockoutStore
+            from backend.routes.auth import _login_rate_limiter
+            if api_key_rate_limiter is not None:
+                api_key_rate_limiter.set_store(SQLiteLockoutStore(db, namespace="api_key"))
+            _login_rate_limiter.set_store(SQLiteLockoutStore(db, namespace="login"))
+        except Exception as rl_err:
+            log_warning(f"Failed to initialize persistent rate-limit stores: {rl_err}", 'auth')
         
+        try:
+            from backend.state_backend import create_state_backend
+            app.state_backend = create_state_backend(config=load_config(), db=db)
+        except Exception as sb_err:
+            log_warning(f"Failed to initialize state backend: {sb_err}", 'system')
+            app.state_backend = None
+        try:
+            from backend.worker.ipc import WorkerIPC
+            app.worker_ipc = WorkerIPC(db)
+        except Exception as wi_err:
+            log_warning(f"Failed to initialize worker IPC queue: {wi_err}", 'system')
+            app.worker_ipc = None
+        try:
+            from backend.services.move_service import MoveService
+            app.move_service = MoveService(db)
+            app.move_service.reconcile_unfinished()
+        except Exception as mv_err:
+            log_warning(f"Failed to initialize move service reconciler: {mv_err}", 'system')
+            app.move_service = None
+
         if metrics_service is None:
             metrics_service = MetricsService(db)
     else:
@@ -4978,6 +3461,13 @@ def initialize_app(config=None):
         app.register_blueprint(uploads_bp)
         app.register_blueprint(webhooks_bp)
         app.register_blueprint(backup_sets_bp)
+        app.register_blueprint(schedules_bp)
+        app.register_blueprint(autopilot_bp)
+        app.register_blueprint(maintenance_bp)
+        app.register_blueprint(notifications_bp)
+        app.register_blueprint(external_media_bp)
+        app.register_blueprint(media_bp)
+        app.register_blueprint(move_bp)
     
     # Initialize Webhook & Notification Services
     webhook_service = init_webhook_service(db)
@@ -5037,6 +3527,7 @@ def initialize_app(config=None):
     app.system_state = system_state
     app.hardware_init_status = hardware_init_status
     app.hardware_availability = hardware_availability
+    _snapshot_runtime_bindings(app)
 
     return app
 
@@ -5138,6 +3629,10 @@ def _initialize_dependent_services(tape_ctrl):
         get_streaming_config(db),
         library_manager=library_manager
     )
+    if metrics_service is not None:
+        metrics_service.streaming_pipeline = streaming_pipeline
+    app.streaming_pipeline = streaming_pipeline
+    app.duplication_engine = duplication_engine
     backup_engine = BackupEngine(db, tape_controller, smb_client, socketio, source_manager, library_manager=library_manager, webhook_service=webhook_service, spanning_manager=spanning_manager, duplication_engine=duplication_engine)
     advanced_restore_engine = AdvancedRestoreEngine(db, tape_controller, socketio, duplication_engine=duplication_engine, library_manager=library_manager)
     
@@ -5185,6 +3680,7 @@ def _initialize_dependent_services(tape_ctrl):
     
     # Expose more helpers that depend on controllers
     app.get_devices = get_devices
+    _snapshot_runtime_bindings(app)
 
 
 def initialize_tape_controller() -> Dict[str, Optional[str]]:
@@ -5380,6 +3876,7 @@ def initialize_controllers():
 
 
 _shutdown_in_progress = False
+_shutdown_event = threading.Event()
 
 
 def _close_active_socketio_clients() -> None:
@@ -5395,13 +3892,23 @@ def _close_active_socketio_clients() -> None:
 
 
 def run_shutdown_cleanup():
-    """Execute thread-safe shutdown cleanup without unintended physical tape operations."""
+    """Execute idempotent shutdown cleanup without acquiring locks inside signal context."""
     global _shutdown_in_progress
     if _shutdown_in_progress:
         return
     _shutdown_in_progress = True
+    _shutdown_event.set()
     allow_unload = os.environ.get("FOSSILSAFE_UNLOAD_ON_SHUTDOWN", "0") == "1"
     skip_unload = os.environ.get("FOSSILSAFE_SKIP_SHUTDOWN_UNLOAD", "0") == "1"
+    try:
+        if backup_engine and hasattr(backup_engine, 'cancel_flags'):
+            for flag in list(backup_engine.cancel_flags.values()):
+                try:
+                    flag.set()
+                except Exception:
+                    pass
+    except Exception:
+        pass
     try:
         _close_active_socketio_clients()
     except Exception:
@@ -5426,21 +3933,43 @@ def run_shutdown_cleanup():
             log_warning("Shutdown: preserving tape media state (automatic shutdown unload disabled)", 'tape')
     except Exception:
         pass
+    try:
+        if log_manager is not None and hasattr(log_manager, 'flush'):
+            log_manager.flush(timeout=2.0)
+    except Exception:
+        pass
 
 
 def _register_shutdown_handlers():
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     prev_sigint = signal.getsignal(signal.SIGINT)
 
+    def _signal_cancel_only():
+        # Never acquire application locks or spawn threads inside a signal handler frame.
+        _shutdown_event.set()
+        be = backup_engine
+        if be is not None:
+            flags = getattr(be, 'cancel_flags', None)
+            if isinstance(flags, dict):
+                for flag in list(flags.values()):
+                    try:
+                        flag.set()
+                    except Exception:
+                        pass
+
     def _handle_sigterm(signum, frame):
+        _signal_cancel_only()
         if callable(prev_sigterm) and prev_sigterm is not _handle_sigterm:
             prev_sigterm(signum, frame)
-        run_shutdown_cleanup()
+        elif prev_sigterm == signal.SIG_DFL:
+            raise SystemExit(0)
 
     def _handle_sigint(signum, frame):
+        _signal_cancel_only()
         if callable(prev_sigint) and prev_sigint is not _handle_sigint:
             prev_sigint(signum, frame)
-        run_shutdown_cleanup()
+        elif prev_sigint == signal.SIG_DFL:
+            raise SystemExit(0)
 
     atexit.register(run_shutdown_cleanup)
     signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -5450,40 +3979,6 @@ def _register_shutdown_handlers():
 # =============================================================================
 # Main Entry Point
 # =============================================================================
-
-# =============================================================================
-# Search API
-# =============================================================================
-
-@app.route('/api/search')
-@require_role('viewer')
-def api_search_files():
-    """Global file search."""
-    query = request.args.get('q', '').strip()
-    if not query:
-        return jsonify({'success': True, 'files': []})
-    if len(query) < 2:
-        return _make_error_response("invalid_query", "Query too short", 400)
-    
-    try:
-        files = db.search_files(query)
-        return jsonify({'success': True, 'files': files})
-    except Exception as e:
-        log_error(f"Search failed: {e}", 'search')
-        return _make_error_response("search_error", str(e), 500)
-
-
-@app.route('/api/stats/dashboard')
-@require_role('viewer')
-def api_get_dashboard_stats():
-    """Get aggregated dashboard statistics."""
-    try:
-        stats = db.get_dashboard_stats()
-        return jsonify({'success': True, 'stats': stats})
-    except Exception as e:
-        log_error(f"Failed to get dashboard stats: {e}", 'system')
-        return _make_error_response("stats_error", str(e), 500)
-
 
 def initialize_backend(db_path: Optional[str] = None) -> Flask:
     resolved_db_path = _resolve_db_path(db_path)
@@ -5541,8 +4036,8 @@ def main():
     parser = argparse.ArgumentParser(description='FossilSafe LTO Backup System')
     parser.add_argument('--port', type=int, default=int(os.environ.get('FOSSILSAFE_BACKEND_PORT', 5000)),
                        help='Port to listen on (default: 5000)')
-    parser.add_argument('--host', default='0.0.0.0',
-                       help='Host to bind to (default: 0.0.0.0)')
+    parser.add_argument('--host', default=os.environ.get('FOSSILSAFE_BACKEND_BIND', '127.0.0.1'),
+                       help='Host to bind to (default: 127.0.0.1)')
     parser.add_argument('--debug', action='store_true',
                        help='Enable debug mode')
     parser.add_argument('--db-path', default=None,
@@ -5573,6 +4068,76 @@ def main():
         controllers['scheduler'].stop()
         controllers['autopilot'].stop()
         print("Goodbye!")
+
+
+# Re-export extracted blueprint view functions on the main module for callers and extensions.
+from backend.routes.autopilot import (
+    acknowledge_alert,
+    get_autopilot_actions,
+    get_autopilot_alerts,
+    get_autopilot_settings,
+    get_autopilot_status,
+    get_global_banner,
+    get_next_action_api,
+    get_status_banner,
+    update_autopilot_settings,
+)
+from backend.routes.external_media import (
+    get_external_media_info,
+    list_external_media,
+    mount_external_media,
+    unmount_external_media,
+)
+from backend.routes.files import api_search_files
+from backend.routes.jobs import (
+    get_interrupted_jobs,
+    get_job_checkpoint,
+    get_job_timeline,
+    pause_job,
+    resume_interrupted_job,
+)
+from backend.routes.maintenance import (
+    add_maintenance_window,
+    backup_catalog,
+    export_config,
+    get_database_info,
+    get_locks,
+    get_maintenance_windows,
+    get_settings,
+    import_config,
+    is_maintenance_active,
+    list_catalog_backups,
+    rebuild_catalog_index,
+    rescan_tape_catalog,
+    restore_catalog,
+    update_settings,
+)
+from backend.routes.notifications import (
+    get_notification_settings,
+    test_notification,
+    update_notification_settings,
+)
+from backend.routes.schedules import (
+    create_schedule,
+    delete_schedule,
+    get_schedules,
+    toggle_schedule,
+    update_schedule_route,
+)
+from backend.routes.sources import (
+    browse_source,
+    get_appliance_public_key,
+    list_nfs_exports,
+    list_rclone_remotes,
+    test_rclone_remote,
+    test_ssh_connection,
+)
+from backend.routes.system import (
+    api_get_dashboard_stats,
+    get_cleaning_tapes,
+    get_drive_health,
+    trigger_drive_cleaning,
+)
 
 
 if __name__ == '__main__':

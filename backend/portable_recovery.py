@@ -99,13 +99,21 @@ Cartridge {barcode}
    This reads all listed files and can take time. These hashes cover bytes
    as read through LTFS. A blank stored_sha256 means no stored hash was
    recorded. Check the original_sha256 after decoding the file instead.
-5. For drive encryption, unlock the tape with the original key first.
-   FSLTO02 uses chunked AES-256-GCM. Use the original passphrase and a
+5. For drive encryption, unlock the tape with the original key first using the
+   hardware_key_id recorded in FOSSILSAFE_MANIFEST.csv (keys are never stored
+   on tape). FSLTO02 and FSLTO03 use chunked AES-256-GCM; FSLTO03 compresses
+   before encrypting in a single pass. Use the original passphrase and a
    compatible authenticated decoder or FossilSafe. Then decompress if needed.
    For gzip, zstd or lz4 use the matching tool with -dc on a copy, e.g.
        gzip -dc < input.bin > restored.bin
    Use a new destination. Extensions may not identify the stored format.
-6. Verify each recovered file against original_sha256 and original_bytes.
+   If bundle_path is set in FOSSILSAFE_MANIFEST.csv, extract members from
+   FOSSILSAFE_BUNDLES/ with POSIX tar (after decoding if encrypted/compressed)
+   or read bundle_member_offset / bundle_member_length directly on plain tars.
+   Optional ascmhl/ folders contain ASC MHL v2 XML manifests for ingest chains.
+6. Verify each recovered file against original_sha256 (and xxhash64 when
+   recorded under checksum_algorithm) plus original_bytes.
+   xxHash64 is non-cryptographic; catalog signing always uses Ed25519+SHA-256.
    Checksums alone cannot authenticate a tape. Verify the signed index and
    job catalogs against a separately trusted public key before relying on them.
    FOSSILSAFE_CATALOGS/ contains signed job records. The root catalog only
@@ -129,8 +137,9 @@ def publish(root: Path, barcode: str, catalogs, *, defer_sync: bool = False):
             guide.write(GUIDE.format(barcode=_cell(barcode)))
             rows = csv.writer(manifest)
             rows.writerow("barcode volume run_id created_utc backup_set_id mode kind original_path "
-                          "stored_path original_bytes original_sha256 stored_sha256 compression "
-                          "encryption catalog".split())
+                          "stored_path original_bytes original_sha256 stored_sha256 checksum_algorithm "
+                          "xxhash64 bundle_path bundle_member_offset bundle_member_length hardware_key_id "
+                          "compression encryption catalog".split())
             for name, cat in catalogs:
                 if cat.get("tape_barcode") != barcode or not verify_catalog(cat)[0]:
                     raise ValueError(f"Cannot publish untrusted catalog {name}")
@@ -140,16 +149,23 @@ def publish(root: Path, barcode: str, catalogs, *, defer_sync: bool = False):
                 codec = cat.get("compression") or "none"
                 enc = cat.get("encryption") or {}
                 fmt = (enc.get("format") or enc.get("algorithm") or "unknown") if enc.get("enabled") else "none"
+                hw_key_id = enc.get("key_id") or cat.get("hardware_key_id") or ""
                 members = ", ".join(seq.get("members") or []) or "unconfirmed"
                 guide.write(f"\n{_cell(run)} | {_cell(cat.get('created_at'))} | volume {volume} "
                             f"of {seq.get('total_volumes') or '?'}\n"
                             f"Members {_cell(members)} | previous {_cell(seq.get('prev_tape')) or '-'} "
                             f"| next candidate {_cell(seq.get('next_candidate')) or '-'}\n"
-                            f"Compression {_cell(codec)} | encryption {_cell(fmt)}\n")
+                            f"Compression {_cell(codec)} | encryption {_cell(fmt)}"
+                            f"{' (key_id ' + _cell(hw_key_id) + ')' if hw_key_id else ''}\n")
                 for kind, field in (("resident", "files"), ("inherited", "inherited_files")):
                     for item in cat.get(field, []):
                         original = item["path"]
                         checksum = item.get("checksum") or ""
+                        chk_alg = item.get("checksum_algorithm") or cat.get("checksum_algorithm") or "sha256"
+                        xxh64 = item.get("checksum_xxhash64") or item.get("xxhash64") or ""
+                        bpath = item.get("bundle_path") or ""
+                        boff = item.get("bundle_member_offset") if item.get("bundle_member_offset") is not None else ""
+                        blen = item.get("bundle_member_length") if item.get("bundle_member_length") is not None else ""
                         path = stored = ""
                         if kind == "resident":
                             path = item.get("file_path_on_tape") or original
@@ -162,7 +178,8 @@ def publish(root: Path, barcode: str, catalogs, *, defer_sync: bool = False):
                                 stored = ""
                         rows.writerow(map(_cell, (barcode, volume, run, cat.get("created_at"),
                             cat.get("backup_set_id"), cat.get("backup_mode"), kind, original,
-                            path, item.get("size"), checksum, stored,
+                            path, item.get("size"), checksum, stored, chk_alg, xxh64,
+                            bpath, boff, blen, hw_key_id,
                             codec if path else "", fmt if path else "", name)))
         hashes = {}
         for name in FILES:

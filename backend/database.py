@@ -44,7 +44,7 @@ class ConnectionPool:
     Each thread gets its own connection to avoid threading issues.
     """
     
-    def __init__(self, db_path: str, pool_size: int = 30, timeout: int = 5):
+    def __init__(self, db_path: str, pool_size: int = 48, timeout: int = 5):
         self.db_path = db_path
         self.pool_size = pool_size
         self.timeout = timeout
@@ -333,22 +333,37 @@ class ConnectionPool:
         self._close_quietly(conn)
     
     def close_all(self):
-        """Close all connections in the pool safely."""
+        """Close idle connections and retire in-flight connections owned by other threads."""
+        cur_tid = threading.get_ident()
+        conns_to_close = []
         with self._lock:
             self._closed = True
             self._generation += 1
             while not self._pool.empty():
                 try:
-                    self._pool.get(block=False)
+                    idle_conn = self._pool.get(block=False)
+                    if idle_conn in self._all_connections:
+                        self._all_connections.remove(idle_conn)
+                    conns_to_close.append(idle_conn)
                 except queue.Empty:
                     break
-            conns = list(self._all_connections) + list(self._retired_connections)
-            self._all_connections.clear()
-            self._retired_connections.clear()
-            self._checked_out.clear()
+            for conn in list(self._all_connections):
+                self._all_connections.remove(conn)
+                entry = self._checked_out.get(id(conn))
+                if entry is not None and entry[1] != cur_tid:
+                    if conn not in self._retired_connections:
+                        self._retired_connections.append(conn)
+                else:
+                    self._checked_out.pop(id(conn), None)
+                    conns_to_close.append(conn)
+            for conn in list(self._retired_connections):
+                entry = self._checked_out.get(id(conn))
+                if entry is None:
+                    self._retired_connections.remove(conn)
+                    conns_to_close.append(conn)
             self._set_local_conn(None, -1)
 
-        for conn in conns:
+        for conn in conns_to_close:
             self._close_quietly(conn)
 
     def reset_pool(self):
@@ -384,7 +399,13 @@ class ConnectionPool:
 class Database:
     """SQLite database manager for LTO backup system"""
     
-    def __init__(self, db_path: str = 'lto_backup.db', pool_size: int = 30, pool_timeout: int = 5):
+    ACTIVE_JOB_STATUSES = (
+        'running', 'pending', 'waiting_for_tape', 'waiting_for_drive',
+        'queued', 'queued_waiting_media', 'paused', 'resuming',
+        'blocked', 'cancel_requested',
+    )
+
+    def __init__(self, db_path: str = 'lto_backup.db', pool_size: int = 48, pool_timeout: int = 5):
         self.db_path = db_path
         self.pool = ConnectionPool(db_path, pool_size, pool_timeout)
         self._lock = threading.RLock()
@@ -443,7 +464,7 @@ class Database:
         conn = self._get_conn()
         conn.rollback()
 
-    def replace_from_backup(self, source_db_path: str):
+    def replace_from_backup(self, source_db_path: str, audit_head_path: Optional[str] = None):
         """Safely replace the active SQLite database file from a verified backup."""
         if self.db_path == ':memory:':
             raise ValueError("Cannot replace an in-memory database from file")
@@ -458,6 +479,12 @@ class Database:
                 raise ValueError(f"Backup database failed PRAGMA integrity_check: {row}")
         finally:
             check_conn.close()
+
+        resolved_head_src = audit_head_path
+        if not resolved_head_src:
+            candidate_head = f"{source_db_path}.audit-head"
+            if os.path.isfile(candidate_head):
+                resolved_head_src = candidate_head
 
         with self._lock:
             db_dir = os.path.dirname(os.path.abspath(self.db_path)) or '.'
@@ -491,6 +518,17 @@ class Database:
                         moved_sidecars.append((sidecar, backup_sidecar))
 
                 os.replace(tmp_path, self.db_path)
+                if resolved_head_src and os.path.isfile(resolved_head_src):
+                    head_dst = f"{self.db_path}.audit-head"
+                    hfd, tmp_head = tempfile.mkstemp(prefix='.dr_head_', dir=db_dir)
+                    os.close(hfd)
+                    try:
+                        shutil.copy2(resolved_head_src, tmp_head)
+                        os.chmod(tmp_head, 0o600)
+                        os.replace(tmp_head, head_dst)
+                    finally:
+                        if os.path.exists(tmp_head):
+                            os.unlink(tmp_head)
                 replace_succeeded = True
             except Exception:
                 for orig_sidecar, backup_sidecar in reversed(moved_sidecars):
@@ -516,6 +554,16 @@ class Database:
                 self.pool = ConnectionPool(self.db_path, pool_size, pool_timeout)
 
             self._initialize_database()
+            if replace_succeeded and not resolved_head_src:
+                # Re-anchor the external audit checkpoint if the backup predated sidecar export.
+                try:
+                    head_row = self.execute(
+                        "SELECT id, hash FROM audit_log ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    if head_row and head_row['hash'] and hasattr(self, '_write_audit_head'):
+                        self._write_audit_head(int(head_row['id']), str(head_row['hash']))
+                except Exception as head_err:
+                    logger.warning(f"Could not refresh audit checkpoint after DB restore: {head_err}")
             try:
                 self.rebuild_fts_index()
             except Exception as e:
@@ -630,6 +678,7 @@ class Database:
                 updated_at TIMESTAMP,
                 archival_policy TEXT DEFAULT 'none',
                 source_id TEXT,
+                diagnostic_results TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
@@ -693,6 +742,22 @@ class Database:
             pass
         try:
             cursor.execute("ALTER TABLE jobs ADD COLUMN source_id TEXT")
+        except sqlite3.Error:
+            pass
+        try:
+            cursor.execute("ALTER TABLE jobs ADD COLUMN bandwidth_limit_mibps REAL")
+        except sqlite3.Error:
+            pass
+        try:
+            cursor.execute("ALTER TABLE jobs ADD COLUMN library_id TEXT DEFAULT 'default'")
+        except sqlite3.Error:
+            pass
+        try:
+            cursor.execute("ALTER TABLE jobs ADD COLUMN include_patterns TEXT")
+        except sqlite3.Error:
+            pass
+        try:
+            cursor.execute("ALTER TABLE jobs ADD COLUMN exclude_patterns TEXT")
         except sqlite3.Error:
             pass
         try:
@@ -766,23 +831,39 @@ class Database:
             'imported_run_id TEXT',
             'imported_fingerprint TEXT',
             'metadata TEXT',
+            'diagnostic_results TEXT',
+            "checksum_algorithm TEXT DEFAULT 'sha256'",
+            'ascmhl_enabled BOOLEAN DEFAULT 0',
+            'small_file_bundling_enabled BOOLEAN DEFAULT 0',
+            'bundle_file_threshold_bytes INTEGER DEFAULT 16777216',
+            'bundle_target_size_bytes INTEGER DEFAULT 4294967296',
+            'media_indexing_enabled BOOLEAN DEFAULT 0',
+            'hardware_key_id TEXT',
+            "duplication_mode TEXT DEFAULT 'auto'",
         ):
             try:
                 cursor.execute(f"ALTER TABLE jobs ADD COLUMN {col_def}")
             except sqlite3.Error:
                 pass
-        try:
-            cursor.execute("ALTER TABLE schedules ADD COLUMN encryption TEXT DEFAULT 'none'")
-        except sqlite3.Error:
-            pass
-        try:
-            cursor.execute("ALTER TABLE schedules ADD COLUMN archival_policy TEXT DEFAULT 'none'")
-        except sqlite3.Error:
-            pass
-        try:
-            cursor.execute("ALTER TABLE schedules ADD COLUMN confirm_archive_delete BOOLEAN DEFAULT 0")
-        except sqlite3.Error:
-            pass
+        for sched_col_def in (
+            "encryption TEXT DEFAULT 'none'",
+            "archival_policy TEXT DEFAULT 'none'",
+            "confirm_archive_delete BOOLEAN DEFAULT 0",
+            "bandwidth_limit_mibps REAL",
+            "library_id TEXT DEFAULT 'default'",
+            "checksum_algorithm TEXT DEFAULT 'sha256'",
+            "ascmhl_enabled BOOLEAN DEFAULT 0",
+            "small_file_bundling_enabled BOOLEAN DEFAULT 0",
+            "bundle_file_threshold_bytes INTEGER DEFAULT 16777216",
+            "bundle_target_size_bytes INTEGER DEFAULT 4294967296",
+            "media_indexing_enabled BOOLEAN DEFAULT 0",
+            "hardware_key_id TEXT",
+            "duplication_mode TEXT DEFAULT 'auto'",
+        ):
+            try:
+                cursor.execute(f"ALTER TABLE schedules ADD COLUMN {sched_col_def}")
+            except sqlite3.Error:
+                pass
         
         # Health check results table
         cursor.execute('''
@@ -879,10 +960,62 @@ class Database:
             ('source_job_id', 'INTEGER'),
             ('encryption_algorithm', "TEXT DEFAULT 'none'"),
             ('file_mode', 'INTEGER'),
+            ('checksum_algorithm', "TEXT DEFAULT 'sha256'"),
+            ('checksum_xxhash64', 'TEXT'),
+            ('bundle_path', 'TEXT'),
+            ('bundle_member_offset', 'INTEGER'),
+            ('bundle_member_length', 'INTEGER'),
+            ('hardware_key_id', 'TEXT'),
         ):
             if field not in existing_columns:
                 cursor.execute(f'ALTER TABLE archived_files ADD COLUMN {field} {col_type}')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_archived_files_run ON archived_files(catalog_run)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_archived_files_bundle ON archived_files(bundle_path)')
+
+        # Offline media metadata & preview cache table
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS media_assets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                archived_file_id INTEGER,
+                job_id INTEGER,
+                tape_barcode TEXT,
+                rel_path TEXT NOT NULL,
+                media_type TEXT,
+                codec TEXT,
+                container TEXT,
+                width INTEGER,
+                height INTEGER,
+                fps REAL,
+                duration_sec REAL,
+                audio_channels INTEGER,
+                timecode TEXT,
+                thumbnail_relpath TEXT,
+                proxy_relpath TEXT,
+                status TEXT DEFAULT 'indexed',
+                error TEXT,
+                indexed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (archived_file_id) REFERENCES archived_files(id),
+                FOREIGN KEY (job_id) REFERENCES jobs(id)
+            )
+        ''')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_media_assets_job ON media_assets(job_id)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_media_assets_tape ON media_assets(tape_barcode)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_media_assets_codec ON media_assets(codec)')
+
+        # Hardware LTO encryption key registry (key material stored encrypted-at-rest or in external KMS)
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS hardware_encryption_keys (
+                key_id TEXT PRIMARY KEY,
+                label TEXT,
+                provider TEXT NOT NULL DEFAULT 'local',
+                fingerprint TEXT NOT NULL,
+                encrypted_key_material TEXT,
+                rotated_from TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
 
         cursor.execute('''
             CREATE INDEX IF NOT EXISTS idx_archived_files_path 
@@ -1088,6 +1221,14 @@ class Database:
             cursor.execute("ALTER TABLE schedules ADD COLUMN confirm_archive_delete BOOLEAN DEFAULT 0")
         except sqlite3.Error:
             pass
+        try:
+            cursor.execute("ALTER TABLE schedules ADD COLUMN bandwidth_limit_mibps REAL")
+        except sqlite3.Error:
+            pass
+        try:
+            cursor.execute("ALTER TABLE schedules ADD COLUMN library_id TEXT DEFAULT 'default'")
+        except sqlite3.Error:
+            pass
             
         # Verification Reports table
         cursor.execute('''
@@ -1171,6 +1312,10 @@ class Database:
             cursor.execute("ALTER TABLE restore_jobs ADD COLUMN metadata TEXT")
         except sqlite3.Error:
             pass
+        try:
+            cursor.execute("ALTER TABLE restore_jobs ADD COLUMN library_id TEXT DEFAULT 'default'")
+        except sqlite3.Error:
+            pass
         
         # Settings table
         cursor.execute('''
@@ -1210,6 +1355,19 @@ class Database:
         ''')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp DESC)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_logs_category ON logs(category)')
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS maintenance_windows (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                recurring BOOLEAN DEFAULT 0,
+                days TEXT,
+                enabled BOOLEAN DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
         
         # Tape Alerts table
         cursor.execute('''
@@ -1330,17 +1488,30 @@ class Database:
         ''', (barcode, limit))
         return [dict(row) for row in cursor.fetchall()]
 
-    def add_log(self, entry: Dict):
-        """Add a log entry to the database."""
+    def add_log(self, entry: Dict = None, level: str = None, category: str = None,
+                message: str = None, details: object = None, timestamp: str = None):
+        """Add a log entry to the database, preserving request_id and hash-chain fields."""
         conn = self._get_conn()
         try:
-            details = entry.get('details')
-            if isinstance(details, (dict, list)):
-                details = json.dumps(details)
-            elif details and not isinstance(details, str):
-                details = str(details)
-                
-            conn.execute('''
+            if isinstance(entry, str):
+                message = entry
+                entry = None
+            if entry is None:
+                entry = {
+                    'timestamp': timestamp or now_utc_iso(),
+                    'level': level or 'info',
+                    'message': message or '',
+                    'category': category or 'system',
+                    'details': details,
+                }
+
+            details_val = entry.get('details')
+            if isinstance(details_val, (dict, list)):
+                details_val = json.dumps(details_val)
+            elif details_val and not isinstance(details_val, str):
+                details_val = str(details_val)
+
+            cursor = conn.execute('''
                 INSERT INTO logs (timestamp, level, message, category, details, request_id, hash, previous_hash)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
@@ -1348,42 +1519,47 @@ class Database:
                 entry.get('level', 'info'),
                 entry.get('message', ''),
                 entry.get('category', 'system'),
-                details,
+                details_val,
                 entry.get('request_id'),
                 entry.get('hash'),
-                entry.get('previous_hash')
+                entry.get('previous_hash'),
             ))
             conn.commit()
-            return True
+            return cursor.lastrowid
         except sqlite3.Error as e:
             logger.error(f"Failed to add log: {e}")
             return False
 
-    def get_logs(self, limit: int = 100, offset: int = 0, level: Optional[str] = None) -> List[Dict]:
-        """Retrieve logs from the database."""
+    def get_logs(self, level: str = None, category: str = None, limit: int = 100, offset: int = 0) -> List[Dict]:
+        """Retrieve logs from the database with level/category filtering."""
         conn = self._get_conn()
-        query = "SELECT * FROM logs"
-        params = []
-        
-        if level:
-            query += " WHERE level = ?"
-            params.append(level)
-            
-        query += " ORDER BY timestamp DESC LIMIT ? OFFSET ?"
+        sql = 'SELECT * FROM logs WHERE 1=1'
+        params: List[object] = []
+
+        if level and level != 'all':
+            if level == 'errors':
+                sql += ' AND level = ?'
+                params.append('error')
+            elif level == 'warnings':
+                sql += ' AND level = ?'
+                params.append('warning')
+            else:
+                sql += ' AND level = ?'
+                params.append(level)
+
+        if category:
+            sql += ' AND category = ?'
+            params.append(category)
+
+        sql = f'SELECT * FROM ({sql} ORDER BY timestamp DESC LIMIT ? OFFSET ?) ORDER BY timestamp ASC'
         params.extend([limit, offset])
-        
-        cursor = conn.execute(query, tuple(params))
+
+        cursor = conn.execute(sql, tuple(params))
         return [dict(row) for row in cursor.fetchall()]
 
-    def log_entry(self, level: str, category: str, message: str, details: Optional[Dict] = None):
-        """Helper to add log entry directly (compatibility for AuthManager)."""
-        return self.add_log({
-            'level': level,
-            'category': category,
-            'message': message,
-            'details': details,
-            'timestamp': now_utc_iso()
-        })
+    def log_entry(self, level: str, category: str, message: str, details: object = None):
+        """Convenience helper to add a log entry directly."""
+        return self.add_log(level=level, category=category, message=message, details=details)
 
     def _migrate_logs_schema(self, conn):
         """Ensure logs table has new columns."""
@@ -1426,6 +1602,12 @@ class Database:
             "drive_index": "INTEGER",
             "location_type": "TEXT",
             "last_accessed": "TIMESTAMP",
+            "media_pool": "TEXT DEFAULT 'default'",
+            "location": "TEXT DEFAULT 'library'",
+            "vault_container": "TEXT",
+            "load_count": "INTEGER DEFAULT 0",
+            "lifetime_bytes_written": "INTEGER DEFAULT 0",
+            "last_verified_at": "TEXT",
         }
         for column, definition in columns.items():
             if column not in existing:
@@ -1471,10 +1653,43 @@ class Database:
             'nfs_export': 'TEXT',
             's3_bucket': 'TEXT',
             's3_region': 'TEXT',
+            'config_encrypted': 'TEXT',
+            'include_patterns': 'TEXT',
+            'exclude_patterns': 'TEXT',
         }
         for column, definition in optional_columns.items():
             if column not in existing_columns:
                 cursor.execute(f'ALTER TABLE sources ADD COLUMN {column} {definition}')
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS ssh_known_hosts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 22,
+                key_type TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                public_key TEXT NOT NULL,
+                verified INTEGER NOT NULL DEFAULT 0,
+                verified_by TEXT,
+                verified_at TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE(host, port, key_type)
+            )
+        ''')
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS tape_telemetry_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                barcode TEXT NOT NULL,
+                drive_index INTEGER,
+                load_count INTEGER,
+                bytes_written INTEGER,
+                soft_errors INTEGER DEFAULT 0,
+                hard_errors INTEGER DEFAULT 0,
+                tape_alert_count INTEGER DEFAULT 0,
+                source TEXT,
+                recorded_at TEXT NOT NULL
+            )
+        ''')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_tape_telemetry_barcode ON tape_telemetry_samples(barcode, recorded_at DESC)')
         conn.commit()
 
     def _table_exists(self, table_name: str) -> bool:
@@ -1642,16 +1857,29 @@ class Database:
         
         conn.commit()
 
-    def decrement_cleaning_uses(self, barcode: str):
-        """Decrement remaining uses for a cleaning tape."""
+    def get_cleaning_tape_max_uses(self) -> int:
+        """Return configured default lifespan (passes) for cleaning cartridges."""
+        raw = self.get_setting('cleaning_tape_max_uses', 50)
+        try:
+            val = int(raw)
+            return max(1, val)
+        except (TypeError, ValueError):
+            return 50
+
+    def decrement_cleaning_uses(self, barcode: str, default_max: Optional[int] = None) -> Optional[int]:
+        """Decrement remaining uses for a cleaning tape and return the new count."""
+        max_uses = self.get_cleaning_tape_max_uses() if default_max is None else max(1, int(default_max))
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute('''
-            UPDATE tapes 
-            SET cleaning_remaining_uses = MAX(0, cleaning_remaining_uses - 1)
+            UPDATE tapes
+            SET cleaning_remaining_uses = MAX(0, COALESCE(cleaning_remaining_uses, ?) - 1)
             WHERE barcode = ? AND is_cleaning_tape = 1
-        ''', (barcode,))
+        ''', (max_uses, barcode))
         conn.commit()
+        cursor.execute('SELECT cleaning_remaining_uses FROM tapes WHERE barcode = ?', (barcode,))
+        row = cursor.fetchone()
+        return row['cleaning_remaining_uses'] if row else None
     
     def get_tape_inventory(self) -> List[Dict]:
         """Get all tapes in inventory"""
@@ -1688,7 +1916,11 @@ class Database:
                    archival_policy: str = 'none',
                    pre_job_hook: Optional[str] = None,
                    post_job_hook: Optional[str] = None,
-                   source_path: str = None) -> int:
+                   source_path: str = None,
+                   bandwidth_limit_mibps: Optional[float] = None,
+                   library_id: str = 'default',
+                   include_patterns: Optional[List[str]] = None,
+                   exclude_patterns: Optional[List[str]] = None) -> int:
         """
         Create a new backup job.
         
@@ -1701,8 +1933,8 @@ class Database:
             INSERT INTO jobs
             (name, job_type, smb_path, tapes, verify, duplicate, scheduled_time, credential_name, schedule_id,
              drive, source_job_id, compression, encryption, backup_mode, backup_set_id, archival_policy, source_id,
-             pre_job_hook, post_job_hook)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             pre_job_hook, post_job_hook, bandwidth_limit_mibps, library_id, include_patterns, exclude_patterns)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             name,
             job_type,
@@ -1723,6 +1955,10 @@ class Database:
             source_id,
             pre_job_hook,
             post_job_hook,
+            bandwidth_limit_mibps,
+            library_id or 'default',
+            json.dumps(include_patterns) if include_patterns is not None else None,
+            json.dumps(exclude_patterns) if exclude_patterns is not None else None,
         ))
         job_id = cursor.lastrowid
         conn.commit()
@@ -1829,15 +2065,15 @@ class Database:
         return jobs
 
     def get_active_jobs(self) -> List[Dict]:
-        """Get all active jobs (running, pending, queued, paused)"""
+        """Get all active/non-terminal jobs using ACTIVE_JOB_STATUSES."""
         conn = self._get_conn()
         cursor = conn.cursor()
-        
-        cursor.execute('''
-            SELECT * FROM jobs 
-            WHERE status IN ('running', 'pending', 'queued', 'paused', 'blocked', 'waiting_for_tape', 'cancel_requested')
+        placeholders = ','.join('?' for _ in self.ACTIVE_JOB_STATUSES)
+        cursor.execute(f'''
+            SELECT * FROM jobs
+            WHERE status IN ({placeholders})
             ORDER BY started_at DESC
-        ''')
+        ''', self.ACTIVE_JOB_STATUSES)
         rows = cursor.fetchall()
         
         jobs = []
@@ -1861,14 +2097,18 @@ class Database:
         'plan_skipped_files', 'plan_skipped_size', 'files_written',
         'bytes_written', 'scheduled_time', 'started_at', 'completed_at',
         'updated_at', 'archival_policy', 'source_id', 'pre_job_hook',
-        'post_job_hook',
+        'post_job_hook', 'diagnostic_results',
     })
 
     def update_job_info(self, job_id: int, info: Dict):
         """Update job information"""
         if not info:
             return
-        safe_items = [(k, v) for k, v in info.items() if k in self._ALLOWED_JOB_UPDATE_FIELDS]
+        safe_items = [
+            (k, json.dumps(v) if isinstance(v, (dict, list)) else v)
+            for k, v in info.items()
+            if k in self._ALLOWED_JOB_UPDATE_FIELDS
+        ]
         if not safe_items:
             return
 
@@ -1906,6 +2146,14 @@ class Database:
         file_mtime=None,
         is_encrypted: bool = False,
         file_mode: Optional[int] = None,
+        compression: str = 'none',
+        encryption_algorithm: str = 'none',
+        checksum_algorithm: str = 'sha256',
+        checksum_xxhash64: Optional[str] = None,
+        bundle_path: Optional[str] = None,
+        bundle_member_offset: Optional[int] = None,
+        bundle_member_length: Optional[int] = None,
+        hardware_key_id: Optional[str] = None,
     ):
         """Add an archived file record with full indexing"""
         conn = self._get_conn()
@@ -1915,6 +2163,8 @@ class Database:
         file_name = os.path.basename(file_path)
         file_extension = os.path.splitext(file_name)[1].lower() if '.' in file_name else ''
         mode_val = int(file_mode) if file_mode is not None and not isinstance(file_mode, bool) else None
+        comp_val = (compression or 'none').lower()
+        enc_algo_val = encryption_algorithm or 'none'
         
         base_fields = [
             job_id,
@@ -1932,21 +2182,31 @@ class Database:
             file_mtime,
             1 if is_encrypted else 0,
             mode_val,
+            comp_val,
+            enc_algo_val,
+            (checksum_algorithm or 'sha256').lower(),
+            checksum_xxhash64,
+            bundle_path,
+            bundle_member_offset,
+            bundle_member_length,
+            hardware_key_id,
         ]
 
         if archived_at:
             cursor.execute('''
                 INSERT INTO archived_files 
                 (job_id, tape_barcode, file_path, file_name, file_extension, file_size, checksum,
-                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime, is_encrypted, file_mode, archived_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime, is_encrypted, file_mode, compression, encryption_algorithm,
+                 checksum_algorithm, checksum_xxhash64, bundle_path, bundle_member_offset, bundle_member_length, hardware_key_id, archived_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (*base_fields, archived_at))
         else:
             cursor.execute('''
                 INSERT INTO archived_files 
                 (job_id, tape_barcode, file_path, file_name, file_extension, file_size, checksum,
-                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime, is_encrypted, file_mode)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime, is_encrypted, file_mode, compression, encryption_algorithm,
+                 checksum_algorithm, checksum_xxhash64, bundle_path, bundle_member_offset, bundle_member_length, hardware_key_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', base_fields)
 
         conn.commit()
@@ -1972,6 +2232,9 @@ class Database:
             file_path = r['file_path']
             file_name = os.path.basename(file_path)
             file_extension = os.path.splitext(file_name)[1].lower() if '.' in file_name else ''
+            comp_val = (r.get('compression') or 'none').lower()
+            enc_algo_val = r.get('encryption_algorithm') or 'none'
+            is_enc = 1 if r.get('is_encrypted') or (enc_algo_val != 'none') else 0
             
             processed_records.append((
                 r['job_id'],
@@ -1987,6 +2250,11 @@ class Database:
                 r.get('copy_type'),
                 r.get('backup_set_id'),
                 r.get('file_mtime'),
+                (r.get('checksum_algorithm') or 'sha256').lower(),
+                r.get('checksum_xxhash64'),
+                comp_val,
+                enc_algo_val,
+                is_enc,
                 r.get('archived_at') or now_utc_iso()
             ))
 
@@ -1994,8 +2262,10 @@ class Database:
             cursor.executemany('''
                 INSERT INTO archived_files 
                 (job_id, tape_barcode, file_path, file_name, file_extension, file_size, checksum,
-                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime, archived_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 file_path_on_tape, tape_position, copy_set_id, copy_type, backup_set_id, file_mtime,
+                 checksum_algorithm, checksum_xxhash64, compression, encryption_algorithm, is_encrypted,
+                 archived_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', processed_records)
             conn.commit()
         except Exception as e:
@@ -2313,6 +2583,14 @@ class Database:
                 f.get('backup_set_id'),
                 f.get('file_mtime'),
                 mode_val,
+                (f.get('compression') or 'none').lower(),
+                f.get('encryption_algorithm') or 'none',
+                (f.get('checksum_algorithm') or 'sha256').lower(),
+                f.get('checksum_xxhash64'),
+                f.get('bundle_path'),
+                f.get('bundle_member_offset'),
+                f.get('bundle_member_length'),
+                f.get('hardware_key_id'),
             )
             
             if 'archived_at' in f and f['archived_at']:
@@ -2325,8 +2603,9 @@ class Database:
             cursor.executemany('''
                 INSERT INTO archived_files 
                 (job_id, tape_barcode, file_path, file_name, file_extension, file_size, checksum,
-                 file_path_on_tape, tape_position, copy_set_id, copy_type, is_encrypted, backup_set_id, file_mtime, file_mode, archived_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 file_path_on_tape, tape_position, copy_set_id, copy_type, is_encrypted, backup_set_id, file_mtime, file_mode, compression, encryption_algorithm,
+                 checksum_algorithm, checksum_xxhash64, bundle_path, bundle_member_offset, bundle_member_length, hardware_key_id, archived_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', files_with_time)
         
         # Batch insert files without archived_at
@@ -2334,8 +2613,9 @@ class Database:
             cursor.executemany('''
                 INSERT INTO archived_files 
                 (job_id, tape_barcode, file_path, file_name, file_extension, file_size, checksum,
-                 file_path_on_tape, tape_position, copy_set_id, copy_type, is_encrypted, backup_set_id, file_mtime, file_mode)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 file_path_on_tape, tape_position, copy_set_id, copy_type, is_encrypted, backup_set_id, file_mtime, file_mode, compression, encryption_algorithm,
+                 checksum_algorithm, checksum_xxhash64, bundle_path, bundle_member_offset, bundle_member_length, hardware_key_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', files_without_time)
         
         conn.commit()
@@ -2576,13 +2856,23 @@ class Database:
             
             expires_at = row['retention_expires_at']
             if not expires_at:
-                return True # Permanent lock if no date set
-            
-            # Check if retention has expired
-            now = datetime.now(timezone.utc).isoformat()
-            return expires_at > now
-        except sqlite3.Error:
-            return False
+                return True  # Permanent lock if no date set
+
+            # Parse UTC timestamps properly; fail closed if unparseable.
+            try:
+                raw_exp = str(expires_at).strip()
+                if raw_exp.endswith('Z'):
+                    raw_exp = raw_exp[:-1] + '+00:00'
+                exp_dt = datetime.fromisoformat(raw_exp)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                return exp_dt.astimezone(timezone.utc) > datetime.now(timezone.utc)
+            except (ValueError, TypeError):
+                logger.warning(f"Unparseable retention_expires_at for {barcode}: {expires_at!r}; treating as locked")
+                return True
+        except sqlite3.Error as exc:
+            logger.error(f"SQLite error checking WORM lock for {barcode}: {exc}; failing closed as locked")
+            return True
 
     def update_tape_status(self, barcode: str, status: str):
         """Update tape status"""
@@ -2777,7 +3067,9 @@ class Database:
                        enabled: bool = True, source_config: Dict = None,
                        drive: int = 0, backup_mode: str = 'full',
                        job_type: str = 'backup', archival_policy: str = 'none',
-                       confirm_archive_delete: bool = False) -> int:
+                       confirm_archive_delete: bool = False,
+                       bandwidth_limit_mibps: Optional[float] = None,
+                       library_id: str = 'default') -> int:
         """
         Create a new backup or archive schedule.
         """
@@ -2791,8 +3083,8 @@ class Database:
         cursor.execute('''
             INSERT INTO schedules
             (name, smb_path, credential_name, cron, tapes, verify, compression, duplicate, enabled, source_config,
-             drive, backup_mode, source_id, job_type, schedule_type, archival_policy, confirm_archive_delete)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             drive, backup_mode, source_id, job_type, schedule_type, archival_policy, confirm_archive_delete, bandwidth_limit_mibps, library_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             name,
             (source_config.get('source_path') or '') if source_config else '',
@@ -2811,6 +3103,8 @@ class Database:
             norm_job_type,
             norm_policy,
             1 if (norm_policy == 'delete_source' and confirm_archive_delete) else 0,
+            bandwidth_limit_mibps,
+            library_id or 'default',
         ))
         
         conn.commit()
@@ -2869,7 +3163,8 @@ class Database:
     # Restore operations
     def create_restore_job(self, files: List[Dict], destination: str,
                            file_ids: Optional[List[int]] = None,
-                           metadata: Optional[Dict] = None) -> int:
+                           metadata: Optional[Dict] = None,
+                           library_id: str = 'default') -> int:
         """Create a restore job"""
         conn = self._get_conn()
         cursor = conn.cursor()
@@ -2878,9 +3173,9 @@ class Database:
             file_ids = [f.get('id') for f in files if f.get('id') is not None]
         
         cursor.execute('''
-            INSERT INTO restore_jobs (files, file_ids, destination, metadata)
-            VALUES (?, ?, ?, ?)
-        ''', (json.dumps(files), json.dumps(file_ids), destination, json.dumps(metadata or {})))
+            INSERT INTO restore_jobs (files, file_ids, destination, metadata, library_id)
+            VALUES (?, ?, ?, ?, ?)
+        ''', (json.dumps(files), json.dumps(file_ids), destination, json.dumps(metadata or {}), library_id or 'default'))
         
         conn.commit()
         return cursor.lastrowid
@@ -2913,13 +3208,15 @@ class Database:
             return restore
         return None
 
-    def list_restore_jobs(self, limit: int = 50) -> List[Dict]:
-        """List recent restore jobs"""
+    def list_restore_jobs(self, limit: int = 50, offset: int = 0) -> List[Dict]:
+        """List recent restore jobs with pagination."""
+        limit = max(1, min(int(limit), 500))
+        offset = max(0, int(offset))
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            'SELECT * FROM restore_jobs ORDER BY created_at DESC LIMIT ?',
-            (limit,)
+            'SELECT * FROM restore_jobs ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?',
+            (limit, offset),
         )
         rows = cursor.fetchall()
         jobs = []
@@ -2942,6 +3239,14 @@ class Database:
                 restore['metadata'] = {}
             jobs.append(restore)
         return jobs
+
+    def count_restore_jobs(self) -> int:
+        """Return total number of restore jobs."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute('SELECT COUNT(*) FROM restore_jobs')
+        row = cursor.fetchone()
+        return int(row[0]) if row else 0
     
     def update_restore_status(self, restore_id: int, status: str,
                               error: str = None, metadata: Dict = None):
@@ -3044,75 +3349,8 @@ class Database:
     # ==========================================================================
     
     def _ensure_logs_table(self):
-        """Create logs table if it doesn't exist"""
-        conn = self._get_conn()
-        cursor = conn.cursor()
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                level TEXT NOT NULL,
-                message TEXT NOT NULL,
-                category TEXT DEFAULT 'system',
-                details TEXT,
-                hash TEXT,
-                previous_hash TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
-        cursor.execute('CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level)')
-        cursor.execute('CREATE INDEX IF NOT EXISTS idx_logs_category ON logs(category)')
-        cursor.execute('CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp DESC)')
-        
-        self._migrate_logs_schema(conn)
-        conn.commit()
-    
-    def add_log(self, log_entry: Dict = None, level: str = None, category: str = None,
-                message: str = None, details: str = None, timestamp: str = None):
-        """Add a log entry to the database"""
-        self._ensure_logs_table()
-        conn = self._get_conn()
-        cursor = conn.cursor()
-
-        if isinstance(log_entry, str):
-            # If a string is passed, treat it as the message
-            message = log_entry
-            log_entry = None
-
-        if log_entry is None:
-            log_entry = {
-                'timestamp': timestamp or now_utc_iso(),
-                'level': level or 'info',
-                'message': message or '',
-                'category': category or 'system',
-                'details': details
-            }
-        
-        details_val = log_entry.get('details')
-        if isinstance(details_val, dict):
-            details_val = json.dumps(details_val)
-
-        cursor.execute('''
-            INSERT INTO logs (timestamp, level, message, category, details, hash, previous_hash)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            log_entry.get('timestamp', now_utc_iso()),
-            log_entry.get('level', 'info'),
-            log_entry.get('message', ''),
-            log_entry.get('category', 'system'),
-            details_val,
-            log_entry.get('hash'),
-            log_entry.get('previous_hash')
-        ))
-        conn.commit()
-        return cursor.lastrowid
-    
-    def log_entry(self, level: str, category: str, message: str, details: str = None):
-        """
-        Convenience method to add a log entry with positional arguments.
-        This is the preferred method for backup_engine and other internal callers.
-        """
-        return self.add_log(level=level, category=category, message=message, details=details)
+        """Schema initialized at startup; retained as a lightweight no-op."""
+        return None
 
     # ==========================================================================
     # Job log operations
@@ -3155,10 +3393,10 @@ class Database:
     # ==========================================================================
 
     def _ensure_search_indexes(self, cursor):
-        """Ensure indexes exist for performance."""
-        cursor.execute('CREATE INDEX IF NOT EXISTS idx_archived_path ON archived_files(file_path)')
-        cursor.execute('CREATE INDEX IF NOT EXISTS idx_archived_name ON archived_files(file_name)')
-        cursor.execute('CREATE INDEX IF NOT EXISTS idx_archived_tape ON archived_files(tape_barcode)')
+        """Drop redundant legacy indexes superseded by idx_archived_files_*."""
+        cursor.execute('DROP INDEX IF EXISTS idx_archived_path')
+        cursor.execute('DROP INDEX IF EXISTS idx_archived_name')
+        cursor.execute('DROP INDEX IF EXISTS idx_archived_tape')
 
     def search_files(self, query: str, limit: int = 100) -> List[Dict]:
         """Search for files in the archive."""
@@ -3183,41 +3421,8 @@ class Database:
         
         return [dict(row) for row in cursor.fetchall()]
 
-    
-    def get_logs(self, level: str = None, category: str = None, limit: int = 100, offset: int = 0) -> List[Dict]:
-        """Get logs with optional filtering"""
-        self._ensure_logs_table()
-        conn = self._get_conn()
-        cursor = conn.cursor()
-        
-        sql = 'SELECT * FROM logs WHERE 1=1'
-        params = []
-        
-        if level and level != 'all':
-            if level == 'errors':
-                sql += ' AND level = ?'
-                params.append('error')
-            elif level == 'warnings':
-                sql += ' AND level = ?'
-                params.append('warning')
-            else:
-                sql += ' AND level = ?'
-                params.append(level)
-        
-        if category:
-            sql += ' AND category = ?'
-            params.append(category)
-        
-        sql = f'SELECT * FROM ({sql} ORDER BY timestamp DESC LIMIT ? OFFSET ?) ORDER BY timestamp ASC'
-        params.extend([limit, offset])
-
-        cursor.execute(sql, params)
-        rows = cursor.fetchall()
-        return [dict(row) for row in rows]
-    
     def get_logs_count(self, level: str = None, category: str = None) -> int:
         """Get total count of logs matching filters"""
-        self._ensure_logs_table()
         conn = self._get_conn()
         cursor = conn.cursor()
         
@@ -3826,27 +4031,12 @@ class Database:
     # =========================================================================
     
     def _ensure_maintenance_table(self):
-        """Ensure maintenance_windows table exists"""
-        conn = self._get_conn()
-        cursor = conn.cursor()
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS maintenance_windows (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                start_time TEXT NOT NULL,
-                end_time TEXT NOT NULL,
-                recurring BOOLEAN DEFAULT 0,
-                days TEXT,
-                enabled BOOLEAN DEFAULT 1,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
-        conn.commit()
+        """Schema initialized at startup; retained as a lightweight no-op."""
+        return None
     
     def add_maintenance_window(self, name: str, start_time: str, end_time: str, 
                                recurring: bool = False, days: List[str] = None) -> int:
         """Add a maintenance window"""
-        self._ensure_maintenance_table()
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute('''
@@ -3858,42 +4048,99 @@ class Database:
     
     def get_maintenance_windows(self) -> List[Dict]:
         """Get all maintenance windows"""
-        self._ensure_maintenance_table()
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute('SELECT * FROM maintenance_windows ORDER BY start_time')
         windows = []
         for row in cursor.fetchall():
             w = dict(row)
-            w['days'] = json.loads(w.get('days', '[]'))
+            raw_days = w.get('days') or '[]'
+            try:
+                parsed_days = json.loads(raw_days) if isinstance(raw_days, str) else raw_days
+            except (ValueError, TypeError):
+                parsed_days = []
+            w['days'] = parsed_days if isinstance(parsed_days, list) else []
             windows.append(w)
         return windows
+
+    def delete_maintenance_window(self, window_id: int) -> bool:
+        """Delete a maintenance window by ID."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM maintenance_windows WHERE id = ?', (window_id,))
+        conn.commit()
+        return cursor.rowcount > 0
     
-    def is_in_maintenance_window(self) -> bool:
-        """Check if currently in a maintenance window"""
-        self._ensure_maintenance_table()
+    def is_in_maintenance_window(self, now_dt: Optional[datetime] = None) -> bool:
+        """Check if currently in a maintenance window (supports overnight wrap-around)."""
         conn = self._get_conn()
         cursor = conn.cursor()
         
-        now = datetime.now()
+        now = now_dt or datetime.now()
         current_time = now.strftime('%H:%M')
         current_day = now.strftime('%A').lower()
+        day_aliases = {
+            'mon': 'monday',
+            'tue': 'tuesday',
+            'wed': 'wednesday',
+            'thu': 'thursday',
+            'fri': 'friday',
+            'sat': 'saturday',
+            'sun': 'sunday',
+        }
         
         cursor.execute('''
-            SELECT * FROM maintenance_windows 
-            WHERE enabled = 1 AND start_time <= ? AND end_time >= ?
-        ''', (current_time, current_time))
+            SELECT * FROM maintenance_windows
+            WHERE enabled = 1 AND (
+                (start_time <= end_time AND start_time <= ? AND end_time >= ?)
+                OR (start_time > end_time AND (? >= start_time OR ? <= end_time))
+            )
+        ''', (current_time, current_time, current_time, current_time))
         
         for row in cursor.fetchall():
             window = dict(row)
-            if window['recurring']:
-                days = json.loads(window.get('days', '[]'))
-                if current_day in [d.lower() for d in days]:
+            if window.get('recurring'):
+                raw_days = window.get('days') or '[]'
+                try:
+                    days = json.loads(raw_days) if isinstance(raw_days, str) else raw_days
+                except (ValueError, TypeError):
+                    days = []
+                if not isinstance(days, list):
+                    continue
+                normalized_days = [
+                    day_aliases.get(d.strip().lower(), d.strip().lower())
+                    for d in days
+                    if isinstance(d, str)
+                ]
+                if current_day in normalized_days:
                     return True
             else:
                 return True
         
         return False
+
+    def prune_operational_data(self, retention_days: int = 30) -> int:
+        """Delete expired operational logs, job logs, alerts, and reports while preserving audit_log."""
+        from datetime import timedelta
+        retention_days = max(1, int(retention_days))
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
+        conn = self._get_conn()
+        total_deleted = 0
+        targets = (
+            ("logs", "timestamp"),
+            ("job_logs", "timestamp"),
+            ("job_timeline", "created_at"),
+            ("tape_alerts", "created_at"),
+            ("diagnostics_reports", "created_at"),
+        )
+        for table, col in targets:
+            try:
+                cur = conn.execute(f"DELETE FROM {table} WHERE {col} < ?", (cutoff,))
+                total_deleted += max(0, cur.rowcount or 0)
+            except sqlite3.OperationalError:
+                continue
+        conn.commit()
+        return total_deleted
     
     # =========================================================================
     # Catalog Backup (Section J5)
@@ -4472,9 +4719,12 @@ class Database:
                 nfs_export,
                 s3_bucket,
                 s3_region,
+                config_encrypted,
+                include_patterns,
+                exclude_patterns,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             source['id'],
             source.get('source_type', ''),
@@ -4483,17 +4733,128 @@ class Database:
             source.get('username', ''),
             source.get('password_encrypted', ''),
             source.get('domain', ''),
-            source.get('rsync_user', ''),
-            source.get('rsync_host', ''),
-            source.get('rsync_port'),
+            source.get('rsync_user') or source.get('username', ''),
+            source.get('rsync_host') or source.get('host', ''),
+            source.get('rsync_port') if source.get('rsync_port') is not None else source.get('port'),
             source.get('rsync_key_ref', ''),
             source.get('nfs_server', ''),
             source.get('nfs_export', ''),
             source.get('s3_bucket', ''),
             source.get('s3_region', ''),
+            source.get('config_encrypted', ''),
+            json.dumps(source['include_patterns']) if isinstance(source.get('include_patterns'), list) else source.get('include_patterns'),
+            json.dumps(source['exclude_patterns']) if isinstance(source.get('exclude_patterns'), list) else source.get('exclude_patterns'),
             now_utc_iso(),
         ))
         conn.commit()
+
+    def upsert_ssh_host_key(self, host: str, port: int, key_type: str, fingerprint: str, public_key: str) -> int:
+        self._ensure_sources_table()
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        now = now_utc_iso()
+        cursor.execute('''
+            INSERT INTO ssh_known_hosts (host, port, key_type, fingerprint, public_key, verified, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
+            ON CONFLICT(host, port, key_type) DO UPDATE SET
+                fingerprint = excluded.fingerprint,
+                public_key = excluded.public_key,
+                verified = CASE WHEN ssh_known_hosts.fingerprint = excluded.fingerprint THEN ssh_known_hosts.verified ELSE 0 END,
+                verified_by = CASE WHEN ssh_known_hosts.fingerprint = excluded.fingerprint THEN ssh_known_hosts.verified_by ELSE NULL END,
+                verified_at = CASE WHEN ssh_known_hosts.fingerprint = excluded.fingerprint THEN ssh_known_hosts.verified_at ELSE NULL END
+        ''', (host, int(port), key_type, fingerprint, public_key, now))
+        conn.commit()
+        cursor.execute('SELECT id FROM ssh_known_hosts WHERE host = ? AND port = ? AND key_type = ?', (host, int(port), key_type))
+        row = cursor.fetchone()
+        return int(row['id'])
+
+    def list_ssh_host_keys(self, host: Optional[str] = None, port: Optional[int] = None) -> List[Dict]:
+        self._ensure_sources_table()
+        conn = self._get_conn()
+        if host is not None and port is not None:
+            rows = conn.execute('SELECT * FROM ssh_known_hosts WHERE host = ? AND port = ? ORDER BY host, port, key_type', (host, int(port))).fetchall()
+        elif host is not None:
+            rows = conn.execute('SELECT * FROM ssh_known_hosts WHERE host = ? ORDER BY host, port, key_type', (host,)).fetchall()
+        else:
+            rows = conn.execute('SELECT * FROM ssh_known_hosts ORDER BY host, port, key_type').fetchall()
+        return [dict(r) for r in rows]
+
+    def get_verified_ssh_host_keys(self, host: str, port: int) -> List[Dict]:
+        self._ensure_sources_table()
+        conn = self._get_conn()
+        rows = conn.execute(
+            'SELECT * FROM ssh_known_hosts WHERE host = ? AND port = ? AND verified = 1 ORDER BY key_type',
+            (host, int(port)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def verify_ssh_host_key(self, key_id: int, verified_by: str) -> bool:
+        self._ensure_sources_table()
+        conn = self._get_conn()
+        cur = conn.execute(
+            'UPDATE ssh_known_hosts SET verified = 1, verified_by = ?, verified_at = ? WHERE id = ?',
+            (verified_by, now_utc_iso(), int(key_id)),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+    def delete_ssh_host_key(self, key_id: int) -> bool:
+        self._ensure_sources_table()
+        conn = self._get_conn()
+        cur = conn.execute('DELETE FROM ssh_known_hosts WHERE id = ?', (int(key_id),))
+        conn.commit()
+        return cur.rowcount > 0
+
+    def update_tape_vault(self, barcode: str, location: str, vault_container: Optional[str] = None) -> bool:
+        conn = self._get_conn()
+        cur = conn.execute(
+            'UPDATE tapes SET location = ?, vault_container = ? WHERE barcode = ?',
+            (location, vault_container, barcode),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+    def update_tape_pool(self, barcode: str, media_pool: str, retention_expires_at: Optional[str] = None) -> bool:
+        conn = self._get_conn()
+        cur = conn.execute(
+            'UPDATE tapes SET media_pool = ?, retention_expires_at = COALESCE(?, retention_expires_at) WHERE barcode = ?',
+            (media_pool, retention_expires_at, barcode),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+    def record_tape_telemetry(
+        self,
+        barcode: str,
+        drive_index: Optional[int] = None,
+        load_count: Optional[int] = None,
+        bytes_written: Optional[int] = None,
+        soft_errors: int = 0,
+        hard_errors: int = 0,
+        tape_alert_count: int = 0,
+        source: str = 'poll',
+    ) -> int:
+        self._ensure_sources_table()
+        conn = self._get_conn()
+        cur = conn.execute(
+            '''
+            INSERT INTO tape_telemetry_samples
+                (barcode, drive_index, load_count, bytes_written, soft_errors, hard_errors, tape_alert_count, source, recorded_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''',
+            (barcode, drive_index, load_count, bytes_written, int(soft_errors or 0), int(hard_errors or 0), int(tape_alert_count or 0), source, now_utc_iso()),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+
+    def get_tape_telemetry(self, barcode: str, limit: int = 50) -> List[Dict]:
+        self._ensure_sources_table()
+        conn = self._get_conn()
+        rows = conn.execute(
+            'SELECT * FROM tape_telemetry_samples WHERE barcode = ? ORDER BY recorded_at DESC, id DESC LIMIT ?',
+            (barcode, max(1, min(int(limit), 500))),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def get_source(self, source_id: str) -> Optional[Dict]:
         """Get a source by id."""
@@ -4718,7 +5079,8 @@ class Database:
             'name', 'cron', 'tapes', 'verify', 'compression', 
             'duplicate', 'drive', 'backup_mode', 'enabled', 
             'source_id', 'source_config', 'job_type', 'schedule_type',
-            'archival_policy', 'confirm_archive_delete',
+            'archival_policy', 'confirm_archive_delete', 'bandwidth_limit_mibps',
+            'library_id',
         )
         
         for key, value in kwargs.items():
@@ -4894,7 +5256,11 @@ class Database:
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute('''
-            SELECT file_path, file_path_on_tape, file_size, file_mtime, checksum, tape_barcode, tape_position
+            SELECT id, job_id, file_path, file_path_on_tape, file_size, file_mtime, checksum,
+                   checksum_algorithm, checksum_xxhash64,
+                   tape_barcode, tape_position, is_encrypted, compression, encryption_algorithm,
+                   file_mode, catalog_run, backup_set_id,
+                   bundle_path, bundle_member_offset, bundle_member_length, hardware_key_id
             FROM archived_files
             WHERE job_id = ?
             ORDER BY file_path
@@ -5019,16 +5385,18 @@ class Database:
     # =========================================================================
 
     def add_webhook(self, url: str, name: str = None, event_types: List[str] = None, secret: str = None) -> int:
-        """Add a new webhook configuration."""
+        """Add a new webhook configuration with encrypted signing secret."""
+        from backend.utils.encryption import encrypt_secret
         conn = self._get_conn()
         cursor = conn.cursor()
         
         events_str = ",".join(event_types) if event_types else "*"
+        stored_secret = encrypt_secret(secret) if secret else secret
         
         cursor.execute('''
             INSERT INTO webhooks (url, name, event_types, secret)
             VALUES (?, ?, ?, ?)
-        ''', (url, name, events_str, secret))
+        ''', (url, name, events_str, stored_secret))
         
         webhook_id = cursor.lastrowid
         conn.commit()
@@ -5068,6 +5436,7 @@ class Database:
 
     def update_webhook(self, webhook_id: int, updates: Dict) -> bool:
         """Update an existing webhook."""
+        from backend.utils.encryption import encrypt_secret
         if not isinstance(updates, dict) or not updates:
             return False
         invalid_keys = [k for k in updates.keys() if k not in self._ALLOWED_WEBHOOK_UPDATE_FIELDS]
@@ -5082,6 +5451,8 @@ class Database:
         for k, v in updates.items():
             if k == 'event_types' and isinstance(v, list):
                 v = ",".join(v)
+            elif k == 'secret' and v:
+                v = encrypt_secret(v)
             fields.append(f"{k} = ?")
             values.append(v)
 

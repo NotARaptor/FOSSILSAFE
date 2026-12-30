@@ -50,10 +50,13 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     const [confirmTapeInitOpen, setConfirmTapeInitOpen] = useState(false)
     const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
     const completeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+    const isMountedRef = useRef(true)
 
     useEffect(() => {
+        isMountedRef.current = true
         checkStatus()
         return () => {
+            isMountedRef.current = false
             if (pollIntervalRef.current) {
                 clearInterval(pollIntervalRef.current)
                 pollIntervalRef.current = null
@@ -223,11 +226,17 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         }
     }
 
-    const pollTapeInit = async () => {
-        if (pollIntervalRef.current) clearInterval(pollIntervalRef.current)
-        pollIntervalRef.current = setInterval(async () => {
+    const pollTapeInit = () => {
+        if (pollIntervalRef.current) {
+            clearInterval(pollIntervalRef.current)
+            pollIntervalRef.current = null
+        }
+
+        const runPoll = async () => {
+            if (!isMountedRef.current) return
             try {
                 const res = await api.get<{ running: boolean; current: number; total: number; last_barcode: string | null; error: string | null; complete: boolean }>('/api/setup/tape-init/status')
+                if (!isMountedRef.current) return
                 if (res.success && res.data) {
                     setInitProgress(res.data)
                     if (res.data.complete) {
@@ -235,7 +244,14 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                             clearInterval(pollIntervalRef.current)
                             pollIntervalRef.current = null
                         }
-                        completeTimeoutRef.current = setTimeout(() => setStep('complete'), 2000)
+                        if (completeTimeoutRef.current) {
+                            clearTimeout(completeTimeoutRef.current)
+                        }
+                        completeTimeoutRef.current = setTimeout(() => {
+                            if (isMountedRef.current) {
+                                setStep('complete')
+                            }
+                        }, 2000)
                     } else if (res.data.error) {
                         if (pollIntervalRef.current) {
                             clearInterval(pollIntervalRef.current)
@@ -247,7 +263,14 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             } catch (e) {
                 console.error("Polling tape init failed", e)
             }
-        }, 2000)
+        }
+
+        void runPoll()
+        if (isMountedRef.current) {
+            pollIntervalRef.current = setInterval(() => {
+                void runPoll()
+            }, 2000)
+        }
     }
 
     const handleComplete = () => {
@@ -489,18 +512,22 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                     )}
                                 </div>
 
-                                {initProgress?.running || initProgress?.complete ? (
+                                {initProgress?.running || initProgress?.complete ? (() => {
+                                    const progressPct = initProgress.total > 0
+                                        ? Math.min(100, Math.max(0, Math.round((initProgress.current / initProgress.total) * 100)))
+                                        : (initProgress.complete ? 100 : 0)
+                                    return (
                                     <div className="space-y-4 py-4">
                                         <div className="flex items-center justify-between text-[10px] uppercase font-bold tracking-widest">
                                             <span className="text-[#a1a1aa]">
                                                 {initProgress.complete ? 'Initialization Complete' : `Processing Tape ${initProgress.current} of ${initProgress.total}`}
                                             </span>
-                                            <span className="text-primary">{Math.round((initProgress.current / initProgress.total) * 100)}%</span>
+                                            <span className="text-primary">{progressPct}%</span>
                                         </div>
                                         <div className="h-2 bg-black/40 rounded-full overflow-hidden border border-[#27272a]">
                                             <div 
                                                 className="h-full bg-primary transition-all duration-500 shadow-[0_0_10px_rgba(25,230,100,0.5)]" 
-                                                style={{ width: `${(initProgress.current / initProgress.total) * 100}%` }}
+                                                style={{ width: `${progressPct}%` }}
                                             />
                                         </div>
                                         <div className="text-[10px] font-mono text-[#a1a1aa] flex items-center justify-center gap-2">
@@ -517,7 +544,8 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                             )}
                                         </div>
                                     </div>
-                                ) : (
+                                    )
+                                })() : (
                                     <div className="space-y-4">
                                         <button
                                             onClick={handleStartTapeInit}

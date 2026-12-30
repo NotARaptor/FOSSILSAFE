@@ -31,6 +31,7 @@ export interface Job {
     files_per_second?: number
     compression?: string
     encryption?: 'none' | 'software' | 'hardware'
+    bandwidth_limit_mibps?: number | null
     encryption_password?: string
     job_type?: string
     archival_policy?: string
@@ -190,6 +191,7 @@ export interface ScheduleRecord {
     next_run?: string
     archival_policy?: string
     confirm_archive_delete?: boolean
+    bandwidth_limit_mibps?: number | null
 }
 
 export interface SourceItem {
@@ -261,6 +263,45 @@ export interface WebhookRecord {
     created_at?: string
 }
 
+export interface MaintenanceWindow {
+    id?: number
+    name: string
+    start_time: string
+    end_time: string
+    recurring?: boolean
+    days?: Array<number | string>
+    created_at?: string
+}
+
+export interface LogEntryRecord {
+    id?: number | string
+    seq?: number
+    timestamp?: string
+    created_at?: string
+    level?: string
+    category?: string
+    message: string
+    details?: unknown
+}
+
+export interface LogStatsRecord {
+    total_in_memory?: number
+    total_persisted?: number
+    by_level?: Record<string, number>
+    [key: string]: unknown
+}
+
+export interface ReclaimCandidate {
+    barcode: string
+    alias?: string
+    status?: string
+    capacity_bytes?: number
+    used_bytes?: number
+    utilization_percent?: number
+    recoverable_bytes?: number
+    [key: string]: unknown
+}
+
 export interface GraphNode {
     id: string
     type: 'set' | 'snapshot' | 'tape'
@@ -284,6 +325,12 @@ export interface GraphData {
 // API Client class
 export class ApiClient {
     private baseUrl = ''
+    private csrfToken: string | null = null
+    private inflightGetTapes: Promise<ApiResponse<{ tapes: Tape[] }>> | null = null
+
+    clearCsrfToken(): void {
+        this.csrfToken = null
+    }
 
     private getToken(): string | null {
         try {
@@ -307,15 +354,18 @@ export class ApiClient {
     ): Promise<ApiResponse<T>> {
         const token = this.getToken()
 
-        // Fetch CSRF token for state-changing requests
-        let csrfToken: string | null = null
+        // Reuse cached CSRF token for state-changing requests (invalidated on 403/logout)
+        let csrfToken: string | null = this.csrfToken
         if (options.method && ['POST', 'PUT', 'DELETE', 'PATCH'].includes(options.method)) {
-            try {
-                const csrfRes = await fetch('/api/csrf-token', { credentials: 'include' })
-                const csrfData = await csrfRes.json()
-                csrfToken = csrfData.csrf_token || csrfData.data?.csrf_token || null
-            } catch {
-                // Continue without CSRF token
+            if (!csrfToken) {
+                try {
+                    const csrfRes = await fetch('/api/csrf-token', { credentials: 'include' })
+                    const csrfData = await csrfRes.json()
+                    csrfToken = csrfData.csrf_token || csrfData.data?.csrf_token || null
+                    this.csrfToken = csrfToken
+                } catch {
+                    // Continue without CSRF token
+                }
             }
         }
 
@@ -361,8 +411,12 @@ export class ApiClient {
             }
 
             if (!res.ok) {
+                if (res.status === 403) {
+                    this.csrfToken = null
+                }
                 // Determine if this is an auth failure
                 if (res.status === 401) {
+                    this.csrfToken = null
                     const isAuthEntry = endpoint.startsWith('/api/auth/login') || endpoint.startsWith('/api/auth/setup') || endpoint.startsWith('/api/auth/2fa/verify');
                     if (!isAuthEntry) {
                         localStorage.removeItem('token');
@@ -464,9 +518,75 @@ export class ApiClient {
     }
 
     async enable2FA(secret: string, code: string) {
-        return this.request<{ message: string }>('/api/auth/2fa/enable', {
+        return this.request<{ message: string; recovery_codes?: string[] }>('/api/auth/2fa/enable', {
             method: 'POST',
             body: JSON.stringify({ secret, code })
+        })
+    }
+
+    async getRecoveryCodesStatus() {
+        return this.request<{ remaining: number }>('/api/auth/2fa/recovery-codes/status')
+    }
+
+    async regenerateRecoveryCodes(password: string, code: string) {
+        return this.request<{ recovery_codes: string[]; remaining: number }>('/api/auth/2fa/recovery-codes', {
+            method: 'POST',
+            body: JSON.stringify({ password, code, totp_code: code })
+        })
+    }
+
+    async changePassword(currentPassword: string, newPassword: string) {
+        return this.request<{ message: string }>('/api/auth/change-password', {
+            method: 'POST',
+            body: JSON.stringify({ current_password: currentPassword, new_password: newPassword })
+        })
+    }
+
+    async adminResetPassword(userId: number, newPassword: string) {
+        return this.request<{ message: string }>(`/api/auth/users/${userId}/reset-password`, {
+            method: 'POST',
+            body: JSON.stringify({ new_password: newPassword })
+        })
+    }
+
+    async listApiKeys() {
+        return this.request<{
+            api_keys: Array<{
+                id: number;
+                name: string;
+                key_prefix: string;
+                role: 'admin' | 'operator' | 'viewer';
+                created_by?: number | null;
+                created_at: string;
+                expires_at?: string | null;
+                revoked_at?: string | null;
+                last_used_at?: string | null;
+            }>;
+        }>('/api/auth/api-keys')
+    }
+
+    async createApiKey(payload: { name: string; role: 'admin' | 'operator' | 'viewer'; expires_in_days?: number | null }) {
+        return this.request<{
+            api_key: {
+                id: number;
+                name: string;
+                key_prefix: string;
+                role: 'admin' | 'operator' | 'viewer';
+                created_at: string;
+                expires_at?: string | null;
+                revoked_at?: string | null;
+                last_used_at?: string | null;
+            };
+            key: string;
+        }>('/api/auth/api-keys', {
+            method: 'POST',
+            body: JSON.stringify(payload)
+        })
+    }
+
+    async revokeApiKey(keyId: number) {
+        return this.request<{ message: string }>(`/api/auth/api-keys/${keyId}`, {
+            method: 'DELETE'
         })
     }
 
@@ -531,6 +651,8 @@ export class ApiClient {
             client_secret: string;
             redirect_uri?: string;
             provider_name?: string;
+            groups_claim?: string;
+            role_map?: Record<string, string>;
         }>('/api/auth/sso/config')
     }
 
@@ -539,6 +661,8 @@ export class ApiClient {
         issuer: string;
         client_id: string;
         client_secret: string;
+        groups_claim?: string;
+        role_map?: Record<string, string>;
     }) {
         return this.request<{ message: string; config: Record<string, unknown> }>('/api/auth/sso/config', {
             method: 'POST',
@@ -636,6 +760,12 @@ export class ApiClient {
         return this.request<void>(`/api/schedules/${scheduleId}`, { method: 'DELETE' })
     }
 
+    async toggleSchedule(scheduleId: string | number) {
+        return this.request<{ message: string; enabled: boolean }>(`/api/schedules/${scheduleId}/toggle`, {
+            method: 'POST',
+        })
+    }
+
     async updateSchedule(scheduleId: string | number, scheduleData: Partial<ScheduleRecord> & Record<string, unknown>) {
         return this.request<{ message: string }>(`/api/schedules/${scheduleId}`, {
             method: 'PUT',
@@ -644,19 +774,32 @@ export class ApiClient {
     }
 
     // Tapes
-    async getTapes() {
-        const res = await this.request<{ tapes: Array<Tape & { slot?: number }> }>('/api/tapes')
-        if (res.success && res.data?.tapes) {
-            res.data.tapes = res.data.tapes.map((t) => ({
-                ...t,
-                // Only map slot→slot_number for tapes physically in a slot.
-                // Drive tapes keep slot_number undefined so they don't appear in the matrix.
-                slot_number: t.location_type === 'drive'
-                    ? undefined
-                    : (t.slot_number ?? t.slot ?? undefined),
-            }))
+    async getTapes(): Promise<ApiResponse<{ tapes: Tape[] }>> {
+        if (this.inflightGetTapes) {
+            return this.inflightGetTapes
         }
-        return res as ApiResponse<{ tapes: Tape[] }>
+        const pending = (async () => {
+            const res = await this.request<{ tapes: Array<Tape & { slot?: number }> }>('/api/tapes')
+            if (res.success && res.data?.tapes) {
+                res.data.tapes = res.data.tapes.map((t) => ({
+                    ...t,
+                    // Only map slot→slot_number for tapes physically in a slot.
+                    // Drive tapes keep slot_number undefined so they don't appear in the matrix.
+                    slot_number: t.location_type === 'drive'
+                        ? undefined
+                        : (t.slot_number ?? t.slot ?? undefined),
+                }))
+            }
+            return res as ApiResponse<{ tapes: Tape[] }>
+        })()
+        this.inflightGetTapes = pending
+        try {
+            return await pending
+        } finally {
+            if (this.inflightGetTapes === pending) {
+                this.inflightGetTapes = null
+            }
+        }
     }
 
     async importTape() {
@@ -697,6 +840,36 @@ export class ApiClient {
         return this.request<{ message: string }>('/api/library/unload', {
             method: 'POST',
             body: JSON.stringify({ drive })
+        })
+    }
+
+    async forceUnloadTape(drive = 0, destSlot?: number) {
+        return this.request<{ job_id: number }>('/api/library/force-unload', {
+            method: 'POST',
+            body: JSON.stringify({
+                drive,
+                ...(destSlot !== undefined ? { dest_slot: destSlot } : {}),
+            })
+        })
+    }
+
+    async getReclaimCandidates(thresholdPercent = 50, limit = 100) {
+        const params = new URLSearchParams({
+            threshold: String(thresholdPercent),
+            limit: String(limit),
+        })
+        return this.request<{ candidates: ReclaimCandidate[]; stats?: Record<string, unknown> }>(
+            `/api/tapes/reclaim/candidates?${params.toString()}`
+        )
+    }
+
+    async startReclaimJob(sourceBarcodes: string[], destBarcode: string) {
+        return this.request<{ job_id: number }>('/api/tapes/reclaim/start', {
+            method: 'POST',
+            body: JSON.stringify({
+                source_barcodes: sourceBarcodes,
+                dest_barcode: destBarcode,
+            })
         })
     }
 
@@ -804,8 +977,14 @@ export class ApiClient {
         })
     }
 
-    async getRestoreJobs(limit = 50) {
-        return this.request<{ jobs: RestoreJobRecord[] }>(`/api/restore/jobs?limit=${limit}`)
+    async getRestoreJobs(limit = 50, offset = 0) {
+        const params = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+        return this.request<{
+            jobs: RestoreJobRecord[]
+            total?: number
+            limit?: number
+            offset?: number
+        }>(`/api/restore/jobs?${params.toString()}`)
     }
 
     async getVerificationReports(limit = 50) {
@@ -840,9 +1019,9 @@ export class ApiClient {
     async getLogs(params: { level?: string; category?: string; limit?: number; offset?: number; since_id?: string }) {
         const searchParams = new URLSearchParams()
         Object.entries(params).forEach(([k, v]) => {
-            if (v !== undefined && v !== null) searchParams.set(k, String(v))
+            if (v !== undefined && v !== null && v !== '') searchParams.set(k, String(v))
         })
-        return this.request<{ logs?: unknown[] }>(`/api/logs?${searchParams.toString()}`)
+        return this.request<{ logs?: LogEntryRecord[]; total?: number; has_more?: boolean }>(`/api/logs?${searchParams.toString()}`)
     }
 
     async logFrontendError(data: { level: string; message: string; category?: string; details?: unknown }) {
@@ -860,7 +1039,83 @@ export class ApiClient {
     }
 
     async getLogStats() {
-        return this.request<Record<string, unknown>>('/api/logs/stats')
+        return this.request<LogStatsRecord>('/api/logs/stats')
+    }
+
+    // Maintenance Windows & Configuration Export/Import
+    async getMaintenanceWindows() {
+        return this.request<{ windows: MaintenanceWindow[] }>('/api/maintenance/windows')
+    }
+
+    async addMaintenanceWindow(windowData: {
+        name: string
+        start_time: string
+        end_time: string
+        recurring?: boolean
+        days?: Array<number | string>
+    }) {
+        return this.request<{ window_id: number }>('/api/maintenance/windows', {
+            method: 'POST',
+            body: JSON.stringify(windowData)
+        })
+    }
+
+    async exportConfig() {
+        const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+        return this.downloadBlob('/api/config/export', `fossilsafe_config_${datePart}.json`)
+    }
+
+    async importConfig(configOrFile: Record<string, unknown> | File): Promise<ApiResponse<{ imported: string[] }>> {
+        if (typeof File !== 'undefined' && configOrFile instanceof File) {
+            const token = this.getToken()
+            if (!this.csrfToken) {
+                try {
+                    const csrfRes = await fetch('/api/csrf-token', { credentials: 'include' })
+                    const csrfData = await csrfRes.json()
+                    this.csrfToken = csrfData.csrf_token || csrfData.data?.csrf_token || null
+                } catch {
+                    // Proceed without CSRF token if endpoint unavailable
+                }
+            }
+            const formData = new FormData()
+            formData.append('file', configOrFile)
+            const headers: HeadersInit = {
+                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                ...(this.csrfToken ? { 'X-CSRFToken': this.csrfToken } : {}),
+            }
+            try {
+                const res = await fetch(`${this.baseUrl}/api/config/import`, {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers,
+                    body: formData,
+                })
+                const data = await res.json().catch(() => ({}))
+                if (!res.ok || data.success === false) {
+                    if (res.status === 403 || res.status === 401) {
+                        this.csrfToken = null
+                    }
+                    return {
+                        success: false,
+                        error: this.extractErrorMessage(data.error, `Import failed (${res.status})`),
+                    }
+                }
+                return {
+                    success: true,
+                    data: { imported: Array.isArray(data.imported) ? data.imported : (data.data?.imported || []) },
+                }
+            } catch (err) {
+                return {
+                    success: false,
+                    error: err instanceof Error ? err.message : 'Network error',
+                }
+            }
+        }
+
+        return this.request<{ imported: string[] }>('/api/config/import', {
+            method: 'POST',
+            body: JSON.stringify(configOrFile),
+        })
     }
 
     // Dashboard / System Status
@@ -998,10 +1253,10 @@ export class ApiClient {
         })
     }
 
-    async importCatalog(tapeBarcode: string) {
+    async importCatalog(tapeBarcode: string, allowUntrusted = false) {
         return this.request<{ message: string; catalog_info: { backup_sets?: number; total_files?: number; [key: string]: unknown } }>('/api/catalog/import', {
             method: 'POST',
-            body: JSON.stringify({ tape_barcode: tapeBarcode })
+            body: JSON.stringify({ tape_barcode: tapeBarcode, allow_untrusted: allowUntrusted })
         })
     }
     async importCatalogFile(catalog: Record<string, unknown>, allowUntrusted = false) {
@@ -1256,6 +1511,477 @@ export class ApiClient {
             method: 'POST',
             body: JSON.stringify({ actions: [action] }),
         })
+    }
+
+    async applyLibraryReconciliation(actions: Array<Record<string, unknown>>) {
+        return this.request<{
+            results: Array<Record<string, unknown>>
+        }>('/api/library/reconcile', {
+            method: 'POST',
+            body: JSON.stringify({ actions }),
+        })
+    }
+
+    async getMaintenanceActive() {
+        return this.request<{ active: boolean }>('/api/maintenance/active')
+    }
+
+    async recoverLibrary(drive = 0) {
+        return this.request<{ result: unknown }>('/api/library/recover', {
+            method: 'POST',
+            body: JSON.stringify({ drive }),
+        })
+    }
+
+    async getAutopilotStatus() {
+        return this.request<{ status: Record<string, unknown> }>('/api/autopilot/status')
+    }
+
+    async getAutopilotNextAction() {
+        return this.request<{ action: Record<string, unknown> | string | null }>('/api/autopilot/next-action')
+    }
+
+    async getAutopilotSettings() {
+        return this.request<{
+            settings: {
+                auto_resolve_enabled: boolean;
+                destructive_automation_enabled: boolean;
+                max_retries: number;
+                retry_backoff_base: number;
+            };
+        }>('/api/autopilot/settings')
+    }
+
+    async updateAutopilotSettings(settings: {
+        auto_resolve_enabled?: boolean;
+        destructive_automation_enabled?: boolean;
+    }) {
+        return this.request<{ message?: string }>('/api/autopilot/settings', {
+            method: 'POST',
+            body: JSON.stringify(settings),
+        })
+    }
+
+    async getAutopilotAlerts(acknowledged = false) {
+        return this.request<{
+            alerts: Array<{
+                id: string;
+                level: string;
+                message: string;
+                job_id?: number | null;
+                timestamp?: string;
+                acknowledged?: number | boolean;
+                acknowledged_at?: string | null;
+                acknowledged_by?: string | null;
+            }>;
+        }>(`/api/autopilot/alerts?acknowledged=${acknowledged ? 'true' : 'false'}`)
+    }
+
+    async acknowledgeAutopilotAlert(alertId: string) {
+        return this.request<{ message?: string }>(`/api/autopilot/alerts/${encodeURIComponent(alertId)}/acknowledge`, {
+            method: 'POST',
+        })
+    }
+
+    async getAutopilotActions(limit = 50) {
+        return this.request<{
+            actions: Array<{
+                id: number;
+                action_type: string;
+                target?: string | null;
+                status: string;
+                message?: string | null;
+                correlation_id?: string | null;
+                timestamp?: string;
+            }>;
+        }>(`/api/autopilot/actions?limit=${limit}`)
+    }
+
+    async listExternalMedia() {
+        return this.request<{
+            drives: Array<{
+                device: string;
+                name: string;
+                size: number;
+                size_human: string;
+                filesystem: string;
+                mount_point?: string | null;
+                uuid?: string | null;
+                is_mounted: boolean;
+                platform?: string;
+            }>;
+        }>('/api/external-media')
+    }
+
+    async getExternalMediaInfo(device: string) {
+        return this.request<{
+            drive: {
+                device: string;
+                name: string;
+                size: number;
+                size_human: string;
+                filesystem: string;
+                mount_point?: string | null;
+                uuid?: string | null;
+                is_mounted: boolean;
+                platform?: string;
+            };
+        }>(`/api/external-media/${encodeURIComponent(device)}/info`)
+    }
+
+    async mountExternalMedia(device: string, mountPoint?: string) {
+        const body = mountPoint && mountPoint.trim() ? { mount_point: mountPoint.trim() } : {}
+        return this.request<{ mount_point: string }>(`/api/external-media/${encodeURIComponent(device)}/mount`, {
+            method: 'POST',
+            body: JSON.stringify(body),
+        })
+    }
+
+    async unmountExternalMedia(device: string) {
+        return this.request<{ message: string }>(`/api/external-media/${encodeURIComponent(device)}/unmount`, {
+            method: 'POST',
+        })
+    }
+
+    async listSshHostKeys() {
+        return this.request<{
+            host_keys: Array<{
+                id: number;
+                host: string;
+                port: number;
+                key_type: string;
+                fingerprint: string;
+                verified: number;
+                verified_by?: string | null;
+                verified_at?: string | null;
+            }>;
+        }>('/api/sources/ssh-host-keys')
+    }
+
+    async probeSshHostKey(host: string, port = 22) {
+        return this.request<{ host_keys: Array<{ id: number; host: string; port: number; key_type: string; fingerprint: string; verified: number }> }>(
+            '/api/sources/ssh-host-keys/probe',
+            { method: 'POST', body: JSON.stringify({ host, port }) }
+        )
+    }
+
+    async verifySshHostKey(keyId: number) {
+        return this.request<{ message: string }>(`/api/sources/ssh-host-keys/${keyId}/verify`, { method: 'POST' })
+    }
+
+    async deleteSshHostKey(keyId: number) {
+        return this.request<{ message: string }>(`/api/sources/ssh-host-keys/${keyId}`, { method: 'DELETE' })
+    }
+
+    async getRetentionStatus() {
+        return this.request<{ retention: Record<string, unknown> }>('/api/retention/status')
+    }
+
+    async evaluateRetention(apply = false) {
+        return this.request<Record<string, unknown>>('/api/retention/evaluate', {
+            method: 'POST',
+            body: JSON.stringify({ apply }),
+        })
+    }
+
+    async getBackupSetTree(backupSetId: string, snapshotId?: string | number, path = '') {
+        const params = new URLSearchParams()
+        if (snapshotId !== undefined && snapshotId !== '') params.set('snapshot_id', String(snapshotId))
+        if (path) params.set('path', path)
+        const qs = params.toString()
+        return this.request<{
+            path: string;
+            snapshot_id: number | string | null;
+            directories: string[];
+            files: Array<{ name: string; path: string; size: number; checksum: string; snapshot_id: number | string }>;
+        }>(`/api/backup-sets/${encodeURIComponent(backupSetId)}/tree${qs ? `?${qs}` : ''}`)
+    }
+
+    async updateTapeVault(barcode: string, location: 'library' | 'offsite' | 'transit' | 'retired', vaultContainer?: string) {
+        return this.request<{ barcode: string; location: string; vault_container?: string | null }>(
+            `/api/tapes/${encodeURIComponent(barcode)}/vault`,
+            { method: 'PUT', body: JSON.stringify({ location, vault_container: vaultContainer || null }) }
+        )
+    }
+
+    async getTapeTelemetry(barcode: string, limit = 50) {
+        return this.request<{ barcode: string; lifecycle: Record<string, unknown>; samples: Array<Record<string, unknown>> }>(
+            `/api/tapes/${encodeURIComponent(barcode)}/telemetry?limit=${limit}`
+        )
+    }
+
+    async downloadRestoredFile(restoreId: number, relPath: string) {
+        const filename = relPath.split('/').pop() || 'restored_file'
+        return this.downloadBlob(
+            `/api/restore/jobs/${restoreId}/download?path=${encodeURIComponent(relPath)}`,
+            filename
+        )
+    }
+
+    async exportRecoveryKit(passphrase: string, outputPath: string) {
+        return this.request<{ output_path: string; files_included: string[]; file_count: number; kit_sha256: string }>(
+            '/api/recovery/kit/export',
+            { method: 'POST', body: JSON.stringify({ passphrase, output_path: outputPath }) }
+        )
+    }
+
+    async restoreRecoveryKit(kitPath: string, passphrase: string, verifyOnly = false) {
+        return this.request<{ verified: boolean; applied: boolean; files?: string[]; restored_files?: string[] }>(
+            '/api/restore',
+            {
+                method: 'POST',
+                body: JSON.stringify({
+                    restoreType: 'system',
+                    recovery_kit_path: kitPath,
+                    passphrase,
+                    verify_only: verifyOnly,
+                    confirm: true,
+                }),
+            }
+        )
+    }
+
+    async downloadJobReportPdf(jobId: number) {
+        return this.downloadBlob(`/api/jobs/${jobId}/report.pdf`, `fossilsafe-job-${jobId}-report.pdf`)
+    }
+
+    async downloadJobReportCsv(jobId: number) {
+        return this.downloadBlob(`/api/jobs/${jobId}/report.csv`, `fossilsafe-job-${jobId}-report.csv`)
+    }
+
+    async downloadTapeManifestPdf(barcode: string) {
+        return this.downloadBlob(`/api/tapes/${encodeURIComponent(barcode)}/manifest.pdf`, `fossilsafe-tape-${barcode}-manifest.pdf`)
+    }
+
+    async downloadTapeManifestCsv(barcode: string) {
+        return this.downloadBlob(`/api/tapes/${encodeURIComponent(barcode)}/manifest.csv`, `fossilsafe-tape-${barcode}-manifest.csv`)
+    }
+
+    async downloadVerificationReportPdf(reportId: number) {
+        return this.downloadBlob(`/api/verification/reports/${reportId}/report.pdf`, `fossilsafe-verification-${reportId}.pdf`)
+    }
+
+    async generateBarcodeLabelsPdf(payload: {
+        barcodes?: string[]
+        prefix?: string
+        start?: number
+        count?: number
+        media_suffix?: string
+        layout?: 'avery_5160' | 'a4_grid' | 'letter_grid'
+        color_coded?: boolean
+    }) {
+        const token = this.getToken()
+        if (!this.csrfToken) {
+            try {
+                const csrfRes = await fetch('/api/csrf-token', { credentials: 'include' })
+                const csrfData = await csrfRes.json()
+                this.csrfToken = csrfData.csrf_token || csrfData.data?.csrf_token || null
+            } catch {
+                // Continue without CSRF token
+            }
+        }
+        const doPost = () => fetch(`${this.baseUrl}/api/tapes/barcodes/pdf`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+                'Content-Type': 'application/json',
+                ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
+                ...(this.csrfToken ? { 'X-CSRFToken': this.csrfToken } : {}),
+            },
+            body: JSON.stringify(payload),
+        })
+        let res = await doPost()
+        if (res.status === 403) {
+            this.csrfToken = null
+            try {
+                const csrfRes = await fetch('/api/csrf-token', { credentials: 'include' })
+                const csrfData = await csrfRes.json()
+                this.csrfToken = csrfData.csrf_token || csrfData.data?.csrf_token || null
+            } catch {
+                // Ignore refresh failure
+            }
+            res = await doPost()
+        }
+        if (res.status === 401) {
+            localStorage.removeItem('token')
+            window.dispatchEvent(new CustomEvent('fossilsafe:unauthorized'))
+            throw new Error('Session expired')
+        }
+        if (!res.ok) {
+            throw new Error(`Barcode PDF failed (HTTP ${res.status})`)
+        }
+        const blob = await res.blob()
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = `fossilsafe-barcodes-${payload.layout || 'avery_5160'}.pdf`
+        document.body.appendChild(a)
+        a.click()
+        a.remove()
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+
+    async listLtfsGenerations(barcode: string, drive = 0) {
+        return this.request<{
+            barcode: string
+            drive: number
+            device: string
+            latest_generation: number | null
+            generations: Array<{ generation: number; timestamp?: string | null; partition?: string | null; volume_uuid?: string | null; state: string }>
+            raw_output?: string
+        }>(`/api/tapes/${encodeURIComponent(barcode)}/ltfs-generations?drive=${drive}`)
+    }
+
+    async rollbackLtfsIndex(barcode: string, generation: number, confirmPhrase: string, drive = 0) {
+        return this.request(`/api/tapes/${encodeURIComponent(barcode)}/ltfs-rollback`, {
+            method: 'POST',
+            body: JSON.stringify({ generation, drive, confirm: true, confirm_phrase: confirmPhrase }),
+        })
+    }
+
+    async repairLtfsConsistency(barcode: string, confirmPhrase: string, drive = 0) {
+        return this.request(`/api/tapes/${encodeURIComponent(barcode)}/ltfs-repair`, {
+            method: 'POST',
+            body: JSON.stringify({ drive, confirm: true, confirm_phrase: confirmPhrase }),
+        })
+    }
+
+    async verifyAscmhlDirectory(path: string) {
+        return this.request<{ result: { found: boolean; valid: boolean; verified: number; mismatched: Array<Record<string, string>>; missing: string[]; chain_errors: string[] } }>(
+            '/api/verification/ascmhl/verify',
+            { method: 'POST', body: JSON.stringify({ path }) }
+        )
+    }
+
+    async getStreamingTelemetry() {
+        return this.request<{
+            enabled: boolean
+            codec_version: string
+            state: string
+            buffer_bytes: number
+            buffer_fill_pct: number
+            high_water_bytes: number
+            low_water_bytes: number
+            max_staging_bytes: number
+            feeder_rate_bps: number
+            writer_rate_bps: number
+            underrun_count: number
+            reposition_count: number
+        }>('/api/system/streaming/telemetry')
+    }
+
+    async searchMediaAssets(params: Record<string, string | number | undefined>) {
+        const qs = new URLSearchParams()
+        Object.entries(params).forEach(([k, v]) => {
+            if (v !== undefined && v !== '') qs.set(k, String(v))
+        })
+        return this.request<{
+            assets: Array<Record<string, unknown>>
+            total: number
+            limit: number
+            offset: number
+        }>(`/api/media/search${qs.toString() ? `?${qs.toString()}` : ''}`)
+    }
+
+    async getMediaCacheStats() {
+        return this.request<{ file_count: number; total_bytes: number; max_cache_bytes: number; utilization_pct: number }>('/api/media/cache/stats')
+    }
+
+    async pruneMediaCache(maxBytes?: number) {
+        return this.request('/api/media/cache/prune', {
+            method: 'POST',
+            body: JSON.stringify(maxBytes !== undefined ? { max_bytes: maxBytes } : {}),
+        })
+    }
+
+    async listHardwareKeys() {
+        return this.request<{ keys: Array<{ key_id: string; label: string; provider: string; fingerprint: string; status: string; rotated_from?: string | null; created_at: string }> }>(
+            '/api/kms/hardware-keys'
+        )
+    }
+
+    async generateHardwareKey(label: string) {
+        return this.request<{ key: Record<string, unknown> }>('/api/kms/hardware-keys/generate', {
+            method: 'POST',
+            body: JSON.stringify({ label }),
+        })
+    }
+
+    async rotateHardwareKey(keyId: string) {
+        return this.request<{ key: Record<string, unknown> }>(`/api/kms/hardware-keys/${encodeURIComponent(keyId)}/rotate`, {
+            method: 'POST',
+        })
+    }
+
+    async exportHardwareKey(keyId: string, payload: { mode: 'encrypted' | 'shamir'; passphrase?: string; threshold?: number; total_shares?: number }) {
+        return this.request<Record<string, unknown>>(`/api/kms/hardware-keys/${encodeURIComponent(keyId)}/export`, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        })
+    }
+
+    async importHardwareKey(payload: { label?: string; key_id?: string; bundle?: Record<string, unknown>; passphrase?: string; shares?: string[]; key_hex?: string; expected_fingerprint?: string }) {
+        return this.request<{ key: Record<string, unknown> }>('/api/kms/hardware-keys/import', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        })
+    }
+
+    async unlockDriveHardwareKey(keyId: string, drive = 0) {
+        return this.request<{ key_id: string; drive: number; loaded: boolean }>(`/api/kms/hardware-keys/${encodeURIComponent(keyId)}/unlock-drive`, {
+            method: 'POST',
+            body: JSON.stringify({ drive }),
+        })
+    }
+
+    async clearDriveHardwareKey(drive = 0) {
+        return this.request<{ drive: number; cleared: boolean }>('/api/kms/hardware-keys/clear-drive', {
+            method: 'POST',
+            body: JSON.stringify({ drive }),
+        })
+    }
+
+    async retryDuplicationCopy(jobId: number, payload: { target_tape?: string; drive?: number; encryption_password?: string } = {}) {
+        return this.request(`/api/jobs/${jobId}/retry-copy`, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        })
+    }
+
+    async getMoveCapabilities(sourcePath = '', sourceType = 'local') {
+        const qs = new URLSearchParams({ source_path: sourcePath, source_type: sourceType })
+        return this.request<Record<string, unknown>>(`/api/move/capabilities?${qs.toString()}`)
+    }
+
+    async listMoveQuarantine(jobId?: number) {
+        const qs = jobId !== undefined ? `?job_id=${jobId}` : ''
+        return this.request<{ entries: Array<Record<string, unknown>>; purge_paused: boolean; allow_verified_move: boolean }>(
+            `/api/move/quarantine${qs}`
+        )
+    }
+
+    async rollbackMoveEntry(entryId: number) {
+        return this.request(`/api/move/quarantine/${entryId}/rollback`, { method: 'POST' })
+    }
+
+    async abortMoveJob(jobId: number) {
+        return this.request(`/api/move/quarantine/job/${jobId}/abort`, { method: 'POST' })
+    }
+
+    async pauseMovePurge() {
+        return this.request('/api/move/pause', { method: 'POST' })
+    }
+
+    async resumeMovePurge() {
+        return this.request('/api/move/resume', { method: 'POST' })
+    }
+
+    async purgeDueMoveEntries() {
+        return this.request('/api/move/quarantine/purge-due', { method: 'POST' })
+    }
+
+    async getMoveAudit(limit = 100) {
+        return this.request<{ events: Array<Record<string, unknown>> }>(`/api/move/audit?limit=${limit}`)
     }
 }
 

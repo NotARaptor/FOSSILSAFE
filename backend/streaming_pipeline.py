@@ -35,8 +35,29 @@ class PipelineConfig:
     staging_dir: str = field(default_factory=get_default_staging_dir)
     producer_threads: int = 2  # Parallel SMB fetchers
     prefetch_enabled: bool = True
-    safety_threshold_gb: int = 2 # Start writing only after 2GB staged
-    io_window_seconds: int = 5   # Window for rate calculation
+    safety_threshold_gb: int = 2  # Start writing only after 2GB staged
+    io_window_seconds: int = 5    # Window for rate calculation
+    high_water_bytes: Optional[int] = None  # Explicit burst start/resume mark (overrides safety_threshold_gb)
+    low_water_bytes: Optional[int] = None   # Explicit pause mark when buffer drains during active feed
+    max_staging_bytes: Optional[int] = None  # Explicit max staging cap (overrides max_queue_size_gb)
+    codec_version: str = "v3"     # "v3" (FSLTO03 single-pass) or "v2" (FSLTO02)
+    checksum_algorithm: str = "sha256"
+
+    def resolved_max_bytes(self) -> int:
+        if self.max_staging_bytes is not None and self.max_staging_bytes > 0:
+            return int(self.max_staging_bytes)
+        return int(self.max_queue_size_gb) * 1024 * 1024 * 1024
+
+    def resolved_high_water_bytes(self) -> int:
+        if self.high_water_bytes is not None and self.high_water_bytes > 0:
+            return int(self.high_water_bytes)
+        return int(self.safety_threshold_gb) * 1024 * 1024 * 1024
+
+    def resolved_low_water_bytes(self) -> int:
+        hw = self.resolved_high_water_bytes()
+        if self.low_water_bytes is not None and self.low_water_bytes >= 0:
+            return min(int(self.low_water_bytes), hw)
+        return hw // 4
 
 
 class IOStatTracker:
@@ -110,14 +131,35 @@ class StreamingBackupPipeline:
             'bytes_staged': 0.0,
             'bytes_written': 0.0,
             'producer_wait_time': 0.0,
-            'consumer_wait_time': 0.0
+            'consumer_wait_time': 0.0,
+            'underrun_count': 0.0,
+            'reposition_count': 0.0,
+            'bursts_started': 0.0,
+            'volumes_written': 1.0,
         }
+        self.buffer_state: str = "idle"
         self.feeder_tracker = IOStatTracker(config.io_window_seconds)
         self.ingest_tracker = IOStatTracker(config.io_window_seconds)
+        self.rollover_callback: Optional[Callable[[str, int, int], Optional[str]]] = None
+        self.catalog_callback: Optional[Callable[[str, str, List[Dict]], None]] = None
+        self._volume_records: Dict[str, List[Dict]] = {}
         
         # Database Batching (Added)
         self.db_buffer = []
         self.db_buffer_limit = 1000
+
+    def _check_staging_disk_space(self, required_bytes: int) -> None:
+        """Fail closed if staging filesystem cannot accommodate required bytes."""
+        try:
+            usage = shutil.disk_usage(self.staging_dir)
+        except OSError as exc:
+            raise OSError(f"Cannot inspect staging directory {self.staging_dir}: {exc}") from exc
+        reserve = min(64 * 1024 * 1024, int(usage.total * 0.05))
+        if usage.free < max(0, required_bytes) + reserve:
+            raise OSError(
+                f"Insufficient staging space (ENOSPC): need {required_bytes + reserve} bytes, "
+                f"only {usage.free} bytes free in {self.staging_dir}"
+            )
     
     def execute_streaming_backup(self, job_id: int, source_path: str,
                                  tape_barcode: str, credential: Optional[Dict] = None,
@@ -134,11 +176,45 @@ class StreamingBackupPipeline:
         """
         if not self.config.enabled:
             raise Exception("Streaming pipeline is not enabled")
+
+        if encryption == 'software' and not encryption_password:
+            msg = "Encryption password is required for software encryption"
+            logger.error(f"Streaming backup failed: {msg}")
+            self.db.update_job_status(job_id, 'failed', error=msg)
+            return False
         
         logger.info(f"Starting streaming backup: job={job_id}, tape={tape_barcode}")
         
         self.db.update_job_status(job_id, 'running')
         
+        # Reset mutable per-run state so reused pipeline instances start clean.
+        self.stop_requested = False
+        self.producer_error = None
+        self.consumer_error = None
+        self.producers_done = False
+        self.buffer_state = "idle"
+        self.db_buffer = []
+        self._volume_records = {}
+        self.stats = {
+            'files_staged': 0.0,
+            'files_written': 0.0,
+            'bytes_staged': 0.0,
+            'bytes_written': 0.0,
+            'producer_wait_time': 0.0,
+            'consumer_wait_time': 0.0,
+            'underrun_count': 0.0,
+            'reposition_count': 0.0,
+            'bursts_started': 0.0,
+            'volumes_written': 1.0,
+        }
+        with self.queue_lock:
+            self.queue_size_bytes = 0
+            while True:
+                try:
+                    self.queue.get_nowait()
+                except queue.Empty:
+                    break
+
         try:
             # Clean staging area
             self._cleanup_staging()
@@ -249,12 +325,25 @@ class StreamingBackupPipeline:
                 staged_path = self._stage_file(file_info, credential, source_path, source_type, compression, encryption, encryption_password)
                 
                 if staged_path:
-                    # Add to queue
+                    item = {
+                        'file_info': file_info,
+                        'staged_path': staged_path,
+                    }
+                    # Never hold queue_lock while blocking on queue.put (prevents producer/consumer deadlock)
+                    enqueued = False
+                    while not self.stop_requested and not enqueued:
+                        try:
+                            self.queue.put(item, timeout=0.5)
+                            enqueued = True
+                        except queue.Full:
+                            continue
+                    if not enqueued:
+                        try:
+                            os.unlink(staged_path)
+                        except OSError:
+                            pass
+                        break
                     with self.queue_lock:
-                        self.queue.put({
-                            'file_info': file_info,
-                            'staged_path': staged_path
-                        })
                         self.queue_size_bytes += file_info['size']
                         self.stats['files_staged'] += 1
                         self.stats['bytes_staged'] += file_info['size']
@@ -267,100 +356,194 @@ class StreamingBackupPipeline:
         except Exception as e:
             logger.error(f"Producer {thread_id} error: {e}")
             self.producer_error = e
-            # Signal error to consumer
-            self.queue.put(None)
+            self.stop_requested = True
+            # Signal error to consumer without hanging on a full queue
+            try:
+                self.queue.put_nowait(None)
+            except queue.Full:
+                pass
     
     def _consumer_thread(self, job_id: int, tape_barcode: str, drive: int, encryption: str = 'none'):
         """
         Consumer thread: write staged files to tape.
         """
+        loaded = False
+        mount_point = None
+        hw_enc_attempted = False
+        unmount_ok = False
         try:
-            safety_limit = self.config.safety_threshold_gb * 1024 * 1024 * 1024
-            while self.queue_size_bytes < safety_limit and not self.stop_requested:
-                if self.producer_error or self.producers_done: # If producers done or error, proceed anyway
+            high_water = self.config.resolved_high_water_bytes()
+            low_water = self.config.resolved_low_water_bytes()
+            self.buffer_state = "pre_staging"
+            while self.queue_size_bytes < high_water and not self.stop_requested:
+                # Break out on full count queue too (avoids small-file deadlock when >max_queue_files < high_water)
+                if (
+                    self.producer_error
+                    or self.producers_done
+                    or self.queue.full()
+                    or self.queue.qsize() >= max(1, self.config.max_queue_files - 1)
+                ):
                     break
-                time.sleep(1.0)
+                time.sleep(0.05)
 
             # Resolve controller
             controller = self.tape_controller
             if self.library_manager:
                 found = self.library_manager.find_controller_for_tape(tape_barcode)
-                if found: controller = found
+                if found:
+                    controller = found
 
             # Load and mount tape
             logger.info(f"Consumer (Drive {drive}): loading tape {tape_barcode}")
             controller.load_tape(tape_barcode, drive)
-            
-            # Enable hardware encryption if configured
+            loaded = True
+
+            # Enable hardware encryption if configured (fail closed on False)
             if encryption == 'hardware':
-                try:
-                    logger.info(f"Consumer: Enabling hardware encryption for drive {drive}")
-                    controller.enable_hardware_encryption(drive)
-                except Exception as e:
-                    logger.error(f"Failed to enable hardware encryption: {e}")
-                    raise Exception(f"Hardware encryption setup failed: {e}")
+                logger.info(f"Consumer: Enabling hardware encryption for drive {drive}")
+                hw_enc_attempted = True
+                enabled = controller.enable_hardware_encryption(drive)
+                if enabled is False:
+                    raise RuntimeError("Hardware encryption setup returned False")
 
             mount_point = controller.mount_ltfs(tape_barcode, drive)
+            self.buffer_state = "streaming"
+            self.stats['bursts_started'] += 1
+            current_barcode = tape_barcode
+            self._volume_records.setdefault(current_barcode, [])
             
             logger.info(f"Consumer: tape mounted at {mount_point}")
             
-            try:
-                while not self.stop_requested:
-                    # Get next file from queue
-                    try:
-                        item = self.queue.get(timeout=1.0)
-                    except queue.Empty:
-                        continue
-                    
-                    if item is None:
-                        # Producers finished or error
+            write_errors = []
+            while not self.stop_requested:
+                with self.queue_lock:
+                    cur_qbytes = self.queue_size_bytes
+                # Hysteresis: if buffer drains below low-water while producers are still feeding,
+                # pause tape writes to prevent shoe-shining until high-water or producer EOF.
+                if (
+                    low_water > 0
+                    and not self.producers_done
+                    and not self.producer_error
+                    and cur_qbytes < low_water
+                    and not self.queue.full()
+                ):
+                    self.buffer_state = "paused_low_water"
+                    self.stats['underrun_count'] += 1
+                    self.stats['reposition_count'] += 1
+                    pause_start = time.time()
+                    while (
+                        not self.stop_requested
+                        and not self.producers_done
+                        and not self.producer_error
+                        and not self.queue.full()
+                    ):
+                        with self.queue_lock:
+                            if self.queue_size_bytes >= high_water:
+                                break
+                        time.sleep(0.05)
+                    self.stats['consumer_wait_time'] += (time.time() - pause_start)
+                    self.buffer_state = "draining" if self.producers_done else "streaming"
+                    self.stats['bursts_started'] += 1
+
+                # Get next file from queue
+                try:
+                    item = self.queue.get(timeout=0.5)
+                except queue.Empty:
+                    if self.producers_done:
                         break
-                    
-                    # Copy from staging to tape
-                    try:
-                        self._copy_staged_to_tape(
-                            item['staged_path'],
-                            item['file_info'],
-                            mount_point,
-                            job_id,
-                            tape_barcode
-                        )
-                        
-                        self.stats['files_written'] += 1
-                        self.stats['bytes_written'] += item['file_info']['size']
-                        self.ingest_tracker.record(item['file_info']['size'])
-                        
-                        # Flush DB buffer if full
-                        if len(self.db_buffer) >= self.db_buffer_limit:
-                            self._flush_db_buffer(job_id)
-                        
-                    except Exception as e:
-                        logger.error(f"Failed to write {item['file_info']['path']}: {e}")
-                    
-                    # Remove from staging
-                    try:
-                        os.unlink(item['staged_path'])
-                    except OSError:
-                        pass
-                    
-                    # Update queue size
-                    with self.queue_lock:
-                        self.queue_size_bytes -= item['file_info']['size']
+                    continue
                 
-                # Final flush
-                self._flush_db_buffer(job_id, final=True)
-                
-                logger.info("Consumer: finished writing files")
-                
-            finally:
-                # Unmount tape
-                logger.info(f"Consumer: unmounting tape")
-                controller.unmount_ltfs(mount_point, drive)
-                controller.unload_tape(drive)
+                if item is None:
+                    # Producers finished or error
+                    break
+
+                # Optional multi-volume spanning rollover when remaining space is insufficient.
+                if self.rollover_callback is not None:
+                    next_barcode = self.rollover_callback(current_barcode, item['file_info']['size'], drive)
+                    if next_barcode and next_barcode != current_barcode:
+                        if self.catalog_callback is not None:
+                            self.catalog_callback(current_barcode, mount_point, self._volume_records.get(current_barcode, []))
+                        controller.unmount_ltfs(mount_point, drive)
+                        controller.unload_tape(drive)
+                        current_barcode = next_barcode
+                        self._volume_records.setdefault(current_barcode, [])
+                        self.stats['volumes_written'] += 1
+                        controller.load_tape(current_barcode, drive)
+                        mount_point = controller.mount_ltfs(current_barcode, drive)
+
+                # Copy from staging to tape
+                try:
+                    rec = self._copy_staged_to_tape(
+                        item['staged_path'],
+                        item['file_info'],
+                        mount_point,
+                        job_id,
+                        current_barcode
+                    )
+                    if rec is not None:
+                        self._volume_records.setdefault(current_barcode, []).append(rec)
+
+                    self.stats['files_written'] += 1
+                    self.stats['bytes_written'] += item['file_info']['size']
+                    self.ingest_tracker.record(item['file_info']['size'])
+
+                    # Flush DB buffer if full
+                    if len(self.db_buffer) >= self.db_buffer_limit:
+                        self._flush_db_buffer(job_id)
+
+                except Exception as e:
+                    logger.error(f"Failed to write {item['file_info']['path']}: {e}")
+                    write_errors.append(f"{item['file_info']['path']}: {e}")
+
+                # Remove from staging
+                try:
+                    os.unlink(item['staged_path'])
+                except OSError:
+                    pass
+
+                # Update queue size
+                with self.queue_lock:
+                    self.queue_size_bytes = max(0, self.queue_size_bytes - item['file_info']['size'])
+
+            # Emit signed catalog for the final written volume if callback wired.
+            if self.catalog_callback is not None and not write_errors:
+                self.catalog_callback(current_barcode, mount_point, self._volume_records.get(current_barcode, []))
+
+            # Final flush
+            self._flush_db_buffer(job_id, final=True)
+            self.buffer_state = "idle"
+            if write_errors:
+                self.consumer_error = RuntimeError(
+                    f"Streaming backup had {len(write_errors)} write failure(s): {write_errors[0]}"
+                )
+
+            logger.info("Consumer: finished writing files")
             
         except Exception as e:
             logger.error(f"Consumer error: {e}")
             self.consumer_error = e
+        finally:
+            if hw_enc_attempted:
+                try:
+                    controller.disable_hardware_encryption(drive=drive)
+                except Exception as enc_err:
+                    logger.error(f"Failed to disable hardware encryption on drive {drive}: {enc_err}")
+            if mount_point:
+                logger.info("Consumer: unmounting tape")
+                try:
+                    unmount_res = controller.unmount_ltfs(mount_point, drive)
+                    unmount_ok = unmount_res is not False
+                except Exception as um_err:
+                    logger.error(f"Consumer unmount failed: {um_err}")
+                    self.consumer_error = self.consumer_error or um_err
+            else:
+                unmount_ok = True
+            if loaded and unmount_ok:
+                try:
+                    controller.unload_tape(drive)
+                except Exception as ul_err:
+                    logger.error(f"Consumer unload failed: {ul_err}")
+                    self.consumer_error = self.consumer_error or ul_err
     
     def _enumerate_source_files(self, source_path: str, credential: Optional[Dict]):
         """Enumerate files from source"""
@@ -379,7 +562,10 @@ class StreamingBackupPipeline:
                 }
             return
 
-        for root, _, files in os.walk(source_path):
+        from backend.utils.posix_atomic import QUARANTINE_DIR_NAME
+
+        for root, dirs, files in os.walk(source_path):
+            dirs[:] = [d for d in dirs if d != QUARANTINE_DIR_NAME]
             for filename in files:
                 filepath = os.path.join(root, filename)
                 try:
@@ -430,7 +616,7 @@ class StreamingBackupPipeline:
 
         with self.queue_lock:
             # 2. Soft Limit Check
-            max_size_bytes = self.config.max_queue_size_gb * 1024 * 1024 * 1024
+            max_size_bytes = self.config.resolved_max_bytes()
             
             # If queue is empty, we MUST allow the file if it fits physically (handled above),
             # even if it exceeds the soft limit. Otherwise we stall on large files.
@@ -453,8 +639,14 @@ class StreamingBackupPipeline:
             Path to staged file, or None if failed
         """
         try:
-            # Create staging file
-            staged_path = self.staging_dir / f"staged_{os.getpid()}_{time.time()}.tmp"
+            import uuid
+            from backend.utils.checksums import compute_file_checksums
+            from backend.utils.payload_codec import PayloadCodec
+
+            src_size = int(file_info.get('size') or 0)
+            self._check_staging_disk_space(src_size)
+
+            staged_path = self.staging_dir / f"staged_{os.getpid()}_{uuid.uuid4().hex}.tmp"
 
             # Copy to staging
             if file_info.get('smb_path'):
@@ -473,11 +665,9 @@ class StreamingBackupPipeline:
             elif source_type == 'rsync':
                 if not credential:
                     raise Exception("SSH credentials required for staging")
-                # Use SSHSource to download single file
                 host = credential.get('rsync_host')
                 user = credential.get('rsync_user')
                 port = credential.get('rsync_port', 22)
-                # In streaming, file_info['path'] is relative to source_path
                 remote_full_path = os.path.join(source_path, file_info['path'])
                 success = SSHSource.download_single_file(host, user, remote_full_path, str(staged_path), port)
                 if not success:
@@ -485,51 +675,84 @@ class StreamingBackupPipeline:
             elif source_type == 's3':
                 if not credential:
                     raise Exception("S3 credentials required for staging")
-                # Use RcloneSource to download single file
                 bucket = credential.get('s3_bucket')
-                remote_full_path = file_info['path'] # rclone uses relative to bucket
+                remote_full_path = file_info['path']
                 success = RcloneSource.download_single_file(bucket, remote_full_path, str(staged_path))
                 if not success:
                     raise Exception(f"Rclone download failed: {file_info['path']}")
             else:
                 shutil.copy2(file_info['path'], staged_path)
-            
-            # Apply compression if requested
+
+            # Compute plaintext checksum(s) before optional transform.
+            alg = self.config.checksum_algorithm or 'sha256'
+            hashes = compute_file_checksums(staged_path, algorithm=alg)
+            file_info['checksum_algorithm'] = alg
+            if hashes.get('sha256'):
+                file_info['checksum'] = hashes['sha256']
+            if hashes.get('xxhash64'):
+                file_info['checksum_xxhash64'] = hashes['xxhash64']
+
             final_path = str(staged_path)
-            if compression and compression != 'none':
-                try:
-                    compressed_path = self._compress_file(final_path, compression)
-                    if compressed_path != final_path:
-                        if os.path.exists(final_path):
-                            os.remove(final_path)
-                        final_path = compressed_path
-                except Exception as e:
-                    logger.error(f"Compression failed for {file_info['path']}: {e}")
-                    return None
-            
-            # Apply software encryption if configured
-            if encryption == 'software' and encryption_password:
-                try:
-                    encrypted_path = final_path + '.enc'
-                    key, salt = EncryptionManager.derive_key(encryption_password)
-                    manager = EncryptionManager(key, salt=salt)
-                    manager.encrypt_file(final_path, encrypted_path)
+            # Use single-pass FSLTO03 PayloadCodec when software encryption is requested or compression is configured.
+            if (compression and compression != 'none') or encryption == 'software':
+                if encryption == 'software' and not encryption_password:
+                    raise ValueError("Encryption password is required for software encryption")
+                if self.config.codec_version == 'v3' and encryption == 'software':
+                    encoded_path = final_path + '.fslto3'
+                    PayloadCodec.stream_encode(
+                        final_path,
+                        encoded_path,
+                        compression=compression or 'none',
+                        encryption='software',
+                        encryption_password=encryption_password,
+                    )
                     if os.path.exists(final_path):
                         os.remove(final_path)
-                    final_path = encrypted_path
-                except Exception as e:
-                    logger.error(f"Encryption failed for {file_info['path']}: {e}")
-                    return None
+                    final_path = encoded_path
+                    file_info['compression'] = compression or 'none'
+                    file_info['encryption_algorithm'] = 'aes-256-gcm'
+                else:
+                    if compression and compression != 'none':
+                        try:
+                            compressed_path = self._compress_file(final_path, compression)
+                            if compressed_path != final_path:
+                                if os.path.exists(final_path):
+                                    os.remove(final_path)
+                                final_path = compressed_path
+                        except Exception as e:
+                            logger.error(f"Compression failed for {file_info['path']}: {e}")
+                            return None
+                    if encryption == 'software':
+                        try:
+                            encrypted_path = final_path + '.enc'
+                            key, salt = EncryptionManager.derive_key(encryption_password)
+                            manager = EncryptionManager(key, salt=salt)
+                            manager.encrypt_file(final_path, encrypted_path)
+                            if os.path.exists(final_path):
+                                os.remove(final_path)
+                            final_path = encrypted_path
+                            file_info['encryption_algorithm'] = 'aes-256-gcm'
+                        except Exception as e:
+                            logger.error(f"Encryption failed for {file_info['path']}: {e}")
+                            return None
             
             # Update file_info with the actual size of the staged (compressed/encrypted) file
-            # This is important for the consumer thread to track honest bytes written to tape
             actual_size = os.path.getsize(final_path)
-            file_info['original_size'] = file_info['size'] # Keep original for reference if needed
+            file_info['original_size'] = file_info['size']
             file_info['size'] = actual_size
             
             return final_path
             
+        except ValueError:
+            raise
+        except OSError as e:
+            if "ENOSPC" in str(e) or getattr(e, "errno", None) == 28:
+                raise
+            logger.error(f"Failed to stage {file_info['path']}: {e}")
+            return None
         except Exception as e:
+            if "ENOSPC" in str(e):
+                raise
             logger.error(f"Failed to stage {file_info['path']}: {e}")
             return None
     
@@ -565,10 +788,16 @@ class StreamingBackupPipeline:
             'file_path': file_path,
             'file_size': file_info['size'],
             'checksum': file_info.get('checksum'),
+            'checksum_algorithm': file_info.get('checksum_algorithm', 'sha256'),
+            'checksum_xxhash64': file_info.get('checksum_xxhash64'),
+            'compression': file_info.get('compression', 'none'),
+            'encryption_algorithm': file_info.get('encryption_algorithm', 'none'),
+            'is_encrypted': file_info.get('encryption_algorithm', 'none') != 'none',
             'file_path_on_tape': relative_path,
             'tape_position': tape_position
         }
         self.db_buffer.append(record)
+        return record
     
     def _flush_db_buffer(self, job_id: int, final: bool = False):
         """Flush buffered database records"""
@@ -626,32 +855,42 @@ class StreamingBackupPipeline:
         return None
     
     def _cleanup_staging(self):
-        """Clean up staging directory"""
+        """Clean up all temporary staging artifacts."""
         try:
-            for file in self.staging_dir.glob("staged_*.tmp"):
-                try:
-                    file.unlink()
-                except OSError:
-                    pass
+            for pattern in ("staged_*.tmp", "staged_*.compressed", "staged_*.enc", "staged_*"):
+                for file in self.staging_dir.glob(pattern):
+                    try:
+                        if file.is_file() or file.is_symlink():
+                            file.unlink()
+                    except OSError:
+                        pass
         except Exception as e:
             logger.warning(f"Staging cleanup failed: {e}")
     
     def get_stats(self) -> Dict:
-        """Get pipeline statistics"""
+        """Get pipeline statistics and adaptive buffer telemetry."""
         feeder_rate = self.feeder_tracker.get_rate()
         ingest_rate = self.ingest_tracker.get_rate()
-        
-        # Buffer health (0.0 to 1.0)
-        max_bytes = self.config.max_queue_size_gb * 1024 * 1024 * 1024
-        buffer_percentage = (self.queue_size_bytes / max_bytes) if max_bytes > 0 else 0
-        
+
+        max_bytes = self.config.resolved_max_bytes()
+        high_water = self.config.resolved_high_water_bytes()
+        low_water = self.config.resolved_low_water_bytes()
+        buffer_ratio = (self.queue_size_bytes / max_bytes) if max_bytes > 0 else 0.0
+
         return {
             **self.stats,
+            'state': self.buffer_state,
+            'buffer_bytes': self.queue_size_bytes,
             'queue_size_bytes': self.queue_size_bytes,
             'queue_length': self.queue.qsize(),
+            'high_water_bytes': high_water,
+            'low_water_bytes': low_water,
+            'max_staging_bytes': max_bytes,
             'feeder_rate_bps': feeder_rate,
+            'writer_rate_bps': ingest_rate,
             'ingest_rate_bps': ingest_rate,
-            'buffer_health': buffer_percentage
+            'buffer_health': buffer_ratio,
+            'buffer_fill_pct': round(min(100.0, max(0.0, buffer_ratio * 100.0)), 2),
         }
 
     def _compress_file(self, file_path: str, compression: str) -> str:

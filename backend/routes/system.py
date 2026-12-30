@@ -1,5 +1,6 @@
-from flask import Blueprint, jsonify
+from flask import Blueprint, current_app, jsonify, request
 from backend.auth import require_role
+from backend.routes._deps import resolve_main_attr, resolve_runtime_dep
 from backend.version import appliance_version
 from backend.utils.validation import is_cleaning_barcode
 import os
@@ -18,14 +19,14 @@ def _get_uptime():
 @require_role('viewer')
 def get_system_info():
     """Get general system info"""
-    from flask import current_app
-    avail = getattr(current_app, 'hardware_availability', {}) or {}
+    avail = resolve_runtime_dep('hardware_availability') or {}
+    tape_controller = resolve_runtime_dep('tape_controller')
     return jsonify({
         'version': appliance_version(),
         'hostname': os.uname().nodename,
         'uptime': _get_uptime(),
         'load_avg': os.getloadavg(),
-        'hardware_available': bool(avail.get('hardware_available', bool(getattr(current_app, 'tape_controller', None)))),
+        'hardware_available': bool(avail.get('hardware_available', bool(tape_controller))),
         'hardware_reason': avail.get('hardware_reason'),
     })
 
@@ -61,12 +62,11 @@ def get_system_mounts():
 @require_role('viewer')
 def list_libraries():
     """List all configured tape libraries."""
-    from flask import current_app
-    library_manager = getattr(current_app, 'library_manager', None)
+    library_manager = resolve_runtime_dep('library_manager')
     
     if not library_manager:
         # Fallback for single library mode
-        tape_controller = getattr(current_app, 'tape_controller', None)
+        tape_controller = resolve_runtime_dep('tape_controller')
         if tape_controller:
              return jsonify({
                  'success': True, 
@@ -96,9 +96,10 @@ def get_ssh_public_key():
 @require_role('viewer')
 def get_system_stats():
     """Get real-time system resource usage."""
-    from flask import current_app
-    db = getattr(current_app, 'db', None)
-    tape_controller = getattr(current_app, 'tape_controller', None)
+    db = resolve_runtime_dep('db')
+    tape_controller = resolve_runtime_dep('tape_controller')
+    log_info = resolve_main_attr('log_info')
+    log_error = resolve_main_attr('log_error')
     
     # Initialize defaults
     cpu_percent = 0.0
@@ -190,7 +191,8 @@ def get_system_stats():
             # Get Library Info for precise slot count and drive-only flag
             if hasattr(tape_controller, 'get_library_info'):
                 if db and hardware_locked:
-                    current_app.log_info("Skipping get_library_info - bus is locked by active erase/format operation", "system")
+                    if log_info:
+                        log_info("Skipping get_library_info - bus is locked by active erase/format operation", "system")
                     lib_info = getattr(tape_controller, '_library_info_cache', None)
                 else:
                     lib_info = tape_controller.get_library_info()
@@ -200,7 +202,8 @@ def get_system_stats():
                     mailslot_count = lib_info.get('mailslot_count', 0)
                 
         except Exception as e:
-            current_app.log_error(f"Error getting tape stats: {e}", "system")
+            if log_error:
+                log_error(f"Error getting tape stats: {e}", "system")
 
     return jsonify({
         'success': True,
@@ -237,9 +240,9 @@ def update_mailslots_config():
     from flask import request
     from backend.config_store import update_config
     
-    data = request.get_json()
-    if not data:
-        return jsonify({'success': False, 'error': 'No data provided'}), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data:
+        return jsonify({'success': False, 'error': 'Mail slot configuration must be a non-empty JSON object'}), 400
         
     # We expect a subset of the preferences dict
     # We wrap it in the 'tape' key for config_store compatibility
@@ -256,10 +259,11 @@ def update_mailslots_config():
 @require_role('viewer')
 def get_prometheus_metrics():
     """Get system metrics in Prometheus format."""
-    from flask import current_app, Response
+    from flask import Response
     
     # Check if metrics service is available
-    metrics_service = getattr(current_app, 'metrics_service', None)
+    metrics_service = resolve_runtime_dep('metrics_service')
+    log_error = resolve_main_attr('log_error')
     if not metrics_service:
         return Response(
             "# Metrics service unavailable", 
@@ -271,7 +275,8 @@ def get_prometheus_metrics():
         metrics_data = metrics_service.get_prometheus_metrics()
         return Response(metrics_data, mimetype='text/plain')
     except Exception as e:
-        current_app.log_error(f"Error generating metrics: {e}", "system")
+        if log_error:
+            log_error(f"Error generating metrics: {e}", "system")
         return Response(
             f"# Error generating metrics: {str(e)}", 
             mimetype='text/plain', 
@@ -283,20 +288,26 @@ def get_prometheus_metrics():
 @require_role('admin')
 def get_streaming_config():
     """Get streaming pipeline configuration."""
-    from flask import current_app
     from backend.streaming_pipeline import get_streaming_config
     
-    config = get_streaming_config(current_app.db)
+    db = resolve_runtime_dep('db')
+    if not db:
+        return jsonify({'success': False, 'error': 'Database unavailable'}), 503
+    config = get_streaming_config(db)
     return jsonify({'success': True, 'data': config.__dict__})
 
 @system_bp.route('/api/system/streaming', methods=['POST'])
 @require_role('admin')
 def update_streaming_config():
     """Update streaming pipeline configuration."""
-    from flask import request, current_app
-    
-    data = request.get_json(silent=True) or {}
-    db = current_app.db
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    elif not isinstance(data, dict):
+        return jsonify({'success': False, 'error': 'JSON body must be an object'}), 400
+    db = resolve_runtime_dep('db')
+    if not db:
+        return jsonify({'success': False, 'error': 'Database unavailable'}), 503
     
     try:
         if 'enabled' in data:
@@ -315,14 +326,14 @@ def update_streaming_config():
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
 
+
 @system_bp.route('/api/system/health/drives')
 @require_role('viewer')
 def get_drives_health():
     """Get predictive health scores for all tape drives."""
-    from flask import current_app
-    health_service = getattr(current_app, 'health_service', None)
-    tape_controller = getattr(current_app, 'tape_controller', None)
-    db = getattr(current_app, 'db', None)
+    health_service = resolve_runtime_dep('health_service')
+    tape_controller = resolve_runtime_dep('tape_controller')
+    db = resolve_runtime_dep('db')
     
     if not health_service or not tape_controller:
         return jsonify({'success': False, 'error': 'Health service unavailable'}), 503
@@ -356,3 +367,222 @@ def get_drives_health():
         })
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@system_bp.route('/api/stats/dashboard')
+@require_role('viewer')
+def api_get_dashboard_stats():
+    """Get aggregated dashboard statistics."""
+    db = resolve_runtime_dep('db')
+    make_error = resolve_main_attr('_make_error_response')
+    log_error = resolve_main_attr('log_error')
+    try:
+        stats = db.get_dashboard_stats()
+        return jsonify({'success': True, 'stats': stats})
+    except Exception as e:
+        log_error(f"Failed to get dashboard stats: {e}", 'system')
+        return make_error("stats_error", str(e), 500)
+
+
+@system_bp.route('/api/drive/health')
+@require_role('viewer')
+def get_drive_health():
+    """Get drive health status including cleaning requirements."""
+    db = resolve_runtime_dep('db')
+    tape_controller = resolve_runtime_dep('tape_controller')
+    make_error = resolve_main_attr('_make_error_response')
+    log_info = resolve_main_attr('log_info')
+    try:
+        drive_id = request.args.get('drive')
+
+        active_jobs = db.get_active_jobs() if db else []
+        hardware_locked = any(j.get('job_type') in ('tape_wipe', 'tape_format') for j in active_jobs)
+        if hardware_locked:
+            if drive_id is not None:
+                return jsonify({'success': True, 'health': {'status': 'busy', 'message': 'Operation in progress'}})
+            drive_count = len(getattr(tape_controller, 'drive_devices', [0])) if tape_controller else 1
+            busy_drives = [{
+                'id': i,
+                'type': 'LTO',
+                'status': 'busy',
+                'current_tape': None,
+                'cleaning_needed': False,
+                'health': {'status': 'busy', 'message': 'Operation in progress'},
+            } for i in range(drive_count)]
+            return jsonify({'success': True, 'data': {'drives': busy_drives}, 'drives': busy_drives})
+
+        from backend.drive_maintenance import DriveMaintenanceManager
+        settings = db.get_settings()
+        maintenance_config = settings.get('maintenance', {})
+
+        manager = DriveMaintenanceManager(
+            tape_controller,
+            config=maintenance_config,
+            log_callback=lambda msg, lvl: log_info(msg, lvl),
+            db=db,
+        )
+
+        if drive_id is not None:
+            drive_idx = int(drive_id)
+            health = manager.get_drive_health(drive_idx)
+            cleaning_tapes = manager.get_cleaning_tape_usage()
+            return jsonify({
+                'success': True,
+                'health': {
+                    'cleaning_required': health.cleaning_required,
+                    'cleaning_suggested': health.cleaning_suggested,
+                    'last_cleaned': health.last_cleaned.isoformat() if health.last_cleaned else None,
+                    'cleaning_cycles': health.cleaning_cycles,
+                    'head_hours': health.head_hours,
+                    'error_rate': health.error_rate,
+                    'last_check': health.last_check.isoformat() if health.last_check else None,
+                    'cleaning_tapes': cleaning_tapes,
+                },
+            })
+        else:
+            drives = []
+            cleaning_tapes = manager.get_cleaning_tape_usage()
+            if tape_controller:
+                drive_count = len(getattr(tape_controller, 'drive_devices', [0]))
+                for i in range(drive_count):
+                    health = manager.get_drive_health(i)
+                    status = "idle"
+                    current_tape = None
+                    try:
+                        info = tape_controller.get_drive_status(i)
+                        status = info.get('status', 'idle')
+                        current_tape = info.get('current_tape')
+                    except Exception:
+                        pass
+
+                    drives.append({
+                        'id': i,
+                        'type': 'LTO',
+                        'status': status,
+                        'current_tape': current_tape,
+                        'cleaning_needed': health.cleaning_required,
+                        'health': {
+                            'cleaning_required': health.cleaning_required,
+                            'cleaning_suggested': health.cleaning_suggested,
+                            'last_cleaned': health.last_cleaned.isoformat() if health.last_cleaned else None,
+                            'cleaning_cycles': health.cleaning_cycles,
+                            'head_hours': health.head_hours,
+                            'error_rate': health.error_rate,
+                        },
+                    })
+
+            return jsonify({
+                'success': True,
+                'data': {'drives': drives, 'cleaning_tapes': cleaning_tapes},
+                'drives': drives,
+                'cleaning_tapes': cleaning_tapes,
+            })
+    except Exception as e:
+        current_app.logger.exception("Failed to get drive health")
+        return make_error("drive_error", str(e), 500)
+
+
+@system_bp.route('/api/drive/clean', methods=['POST'])
+@require_role('operator')
+def trigger_drive_cleaning():
+    """Trigger drive cleaning operation."""
+    db = resolve_runtime_dep('db')
+    tape_controller = resolve_runtime_dep('tape_controller')
+    make_error = resolve_main_attr('_make_error_response')
+    log_info = resolve_main_attr('log_info')
+    try:
+        payload = request.get_json(silent=True) or {}
+        raw_drive = payload.get('drive_id') if payload.get('drive_id') is not None else payload.get('drive', 0)
+        drive = int(raw_drive)
+        force = payload.get('force', False)
+
+        from backend.drive_reservations import drive_reservations
+        owner_id = f"clean:{drive}:{int(time.time() * 1000)}"
+        acquired, busy_reason = drive_reservations.acquire(drive, "drive_clean", owner_id)
+        if not acquired:
+            return make_error("drive_busy", busy_reason or f"Drive {drive} is busy", 409)
+
+        from backend.drive_maintenance import DriveMaintenanceManager
+        settings = db.get_settings()
+        maintenance_config = settings.get('maintenance', {})
+
+        manager = DriveMaintenanceManager(
+            tape_controller,
+            config=maintenance_config,
+            log_callback=lambda msg, lvl: log_info(msg, lvl),
+            db=db,
+        )
+
+        try:
+            success, message = manager.run_cleaning(drive, force=force)
+        finally:
+            drive_reservations.release(drive, owner_id)
+
+        if success:
+            log_info(f"Drive {drive} cleaning completed", 'system')
+            return jsonify({'success': True, 'message': message})
+        else:
+            return make_error("cleaning_failed", message, 400)
+    except Exception as e:
+        current_app.logger.exception("Failed to clean drive")
+        return make_error("drive_error", str(e), 500)
+
+
+@system_bp.route('/api/drive/cleaning-tapes')
+@require_role('viewer')
+def get_cleaning_tapes():
+    """Get list of cleaning tapes and their usage."""
+    db = resolve_runtime_dep('db')
+    tape_controller = resolve_runtime_dep('tape_controller')
+    make_error = resolve_main_attr('_make_error_response')
+    try:
+        from backend.drive_maintenance import DriveMaintenanceManager
+        settings = db.get_settings()
+        maintenance_config = settings.get('maintenance', {})
+
+        manager = DriveMaintenanceManager(
+            tape_controller,
+            config=maintenance_config,
+            db=db,
+        )
+
+        tapes = manager.get_cleaning_tape_usage()
+        return jsonify({'success': True, 'tapes': tapes})
+    except Exception as e:
+        current_app.logger.exception("Failed to get cleaning tapes")
+        return make_error("drive_error", str(e), 500)
+
+
+@system_bp.route('/api/system/streaming/telemetry', methods=['GET'])
+@require_role('viewer')
+def get_streaming_telemetry():
+    """Return real-time adaptive staging buffer and shoe-shining protection telemetry."""
+    pipeline = resolve_runtime_dep('streaming_pipeline')
+    db = resolve_runtime_dep('db')
+    from backend.streaming_pipeline import get_streaming_config
+    cfg = get_streaming_config(db)
+    if pipeline and hasattr(pipeline, 'get_stats'):
+        stats = pipeline.get_stats()
+    else:
+        stats = {
+            'state': 'idle',
+            'buffer_bytes': 0,
+            'buffer_fill_pct': 0.0,
+            'buffer_health': 0.0,
+            'queue_length': 0,
+            'high_water_bytes': cfg.resolved_high_water_bytes(),
+            'low_water_bytes': cfg.resolved_low_water_bytes(),
+            'max_staging_bytes': cfg.resolved_max_bytes(),
+            'feeder_rate_bps': 0.0,
+            'writer_rate_bps': 0.0,
+            'underrun_count': 0.0,
+            'reposition_count': 0.0,
+        }
+    return jsonify({
+        'success': True,
+        'data': {
+            'enabled': cfg.enabled,
+            'codec_version': cfg.codec_version,
+            **stats,
+        },
+    })

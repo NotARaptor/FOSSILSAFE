@@ -8,8 +8,15 @@ interface Library {
     is_default: boolean
 }
 
-const LibrarySelector: React.FC = () => {
+const STORAGE_KEY = 'fossilsafe_active_library_id'
+
+interface LibrarySelectorProps {
+    onChange?: (libraryId: string) => void
+}
+
+const LibrarySelector: React.FC<LibrarySelectorProps> = ({ onChange }) => {
     const [libraries, setLibraries] = useState<Library[]>([])
+    const [selectedId, setSelectedId] = useState<string>('')
     const [loading, setLoading] = useState(true)
 
     useEffect(() => {
@@ -22,6 +29,14 @@ const LibrarySelector: React.FC = () => {
                     : (rawData?.data || rawData?.libraries || [])
                 if (res.success && libs.length > 0) {
                     setLibraries(libs)
+                    let saved = ''
+                    try {
+                        saved = window.sessionStorage?.getItem(STORAGE_KEY) || ''
+                    } catch {
+                        saved = ''
+                    }
+                    const fallback = libs.find((l) => l.is_default)?.id || libs[0].id
+                    setSelectedId(libs.some((l) => l.id === saved) ? saved : fallback)
                 }
             } catch (err) {
                 console.error('Failed to fetch libraries', err)
@@ -34,21 +49,42 @@ const LibrarySelector: React.FC = () => {
 
     if (loading || libraries.length <= 1) return null
 
-    const currentLib = libraries.find(l => l.is_default) || libraries[0]
+    const handleSelect = (nextId: string) => {
+        setSelectedId(nextId)
+        try {
+            window.sessionStorage?.setItem(STORAGE_KEY, nextId)
+        } catch {
+            // Ignore storage restrictions
+        }
+        window.dispatchEvent(new CustomEvent('fossilsafe:library-changed', { detail: { libraryId: nextId } }))
+        onChange?.(nextId)
+    }
 
     return (
         <div
-            className="flex items-center gap-3 bg-[#121214] border border-[#27272a] px-4 py-2 rounded"
-            title="Multi-library runtime switching is not active; displaying the configured default library."
+            className="flex items-center gap-3 bg-[#121214] border border-[#27272a] px-3 py-1.5 rounded"
+            data-testid="library-selector"
         >
-            <Server className="size-4 text-primary" />
+            <Server className="size-4 text-primary shrink-0" />
             <div className="text-left">
-                <div className="text-[8px] font-bold text-[#a1a1aa] uppercase tracking-widest leading-none mb-1">
-                    Active Library ({libraries.length} Configured · Single-Context)
-                </div>
-                <div className="text-[10px] font-bold text-white uppercase tracking-wider">
-                    {currentLib.display_name}
-                </div>
+                <label
+                    htmlFor="active-library-select"
+                    className="block text-[8px] font-bold text-[#a1a1aa] uppercase tracking-widest leading-none mb-1"
+                >
+                    Active Library ({libraries.length})
+                </label>
+                <select
+                    id="active-library-select"
+                    value={selectedId}
+                    onChange={(e) => handleSelect(e.target.value)}
+                    className="bg-transparent text-[10px] font-bold text-white uppercase tracking-wider outline-none cursor-pointer"
+                >
+                    {libraries.map((lib) => (
+                        <option key={lib.id} value={lib.id} className="bg-[#121214] text-white">
+                            {lib.display_name}
+                        </option>
+                    ))}
+                </select>
             </div>
         </div>
     )

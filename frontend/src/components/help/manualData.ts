@@ -410,10 +410,10 @@ export const MANUAL_SECTIONS: ManualSection[] = [
                 permissions: '`Operator` or `Admin`.',
                 options: [
                     { name: 'SMB / CIFS (`smb`)', defaultVal: 'Implemented', notes: 'Supported for manual jobs, API jobs, and recurring cron schedules.' },
-                    { name: 'Local Directory (`local`)', defaultVal: 'Implemented (manual)', notes: 'Supported for manual and API-triggered jobs. Unsupported in recurring schedules (returns HTTP `501`).' },
-                    { name: 'NFS Export (`nfs`)', defaultVal: 'Implemented (manual)', notes: 'Requires `nfs-common` on the host; mounts read-only under `/mnt/fossilsafe/nfs/`. Unsupported in recurring schedules (returns HTTP `501`).' },
+                    { name: 'Local Directory (`local`)', defaultVal: 'Implemented', notes: 'Supported for manual jobs, API jobs, and recurring cron schedules.' },
+                    { name: 'NFS Export (`nfs`)', defaultVal: 'Implemented', notes: 'Requires `nfs-common` on the host; mounts read-only under `/mnt/fossilsafe/nfs/`. Supported for manual jobs, API jobs, and recurring cron schedules.' },
                     { name: 'Browser Upload (`//browser/<session>`)', defaultVal: '16 MiB chunks', notes: 'Uploads local workstation files in chunks into appliance staging before writing to tape.' },
-                    { name: 'SSH / Rsync / S3 / B2', defaultVal: 'Unavailable for Jobs', notes: 'Definitions can be saved under `Settings` -> `Sources`, but creating backup jobs for `ssh`, `rsync`, `s3`, or `b2` is rejected in this alpha build. (`s3`/`b2` are used for catalog cloud sync).' },
+                    { name: 'SSH / Rsync / S3 / B2', defaultVal: 'Implemented (manual/API)', notes: 'Supported in `JobService` and `BackupEngine`: `ssh`/`rsync` require admin-verified host-key pinning (`/api/sources/ssh-host-keys*`), and `s3`/`b2` render ephemeral `0600` `rclone.conf` files removed after each job. Recurring schedules for these types return HTTP `501`.' },
                 ],
                 expectedResult: 'Source files are enumerated and staged or streamed cleanly into the job pipeline.',
                 limitations: [
@@ -433,8 +433,8 @@ export const MANUAL_SECTIONS: ManualSection[] = [
                     { name: 'Job Statuses', defaultVal: 'Lifecycle', notes: '`queued`, `waiting_for_drive`, `running`, `paused`, `cancel_requested`, `completed`, `warning`, `completed_with_errors`, `failed`, `cancelled`.' },
                     { name: 'Backup Mode', defaultVal: 'full', notes: '`full` writes all selected files; `incremental` computes SHA-256 checksums and copies only new or changed files relative to prior cataloged snapshots.' },
                     { name: 'Compression', defaultVal: 'none', notes: '`none` (standard OS-readable LTFS), `zstd`, `gzip`, or `lz4`.' },
-                    { name: 'Encryption', defaultVal: 'none', notes: '`none` or `software` (zero-knowledge chunked AES-256-GCM + Scrypt; passphrase kept in memory only). Hardware LTO encryption (`stenc`) is currently **Unavailable** in alpha.' },
-                    { name: 'Duplication (`duplicate`)', defaultVal: 'false', notes: 'Queues a secondary copy to a second tape for SMB/local/pre-mounted paths; secondary copies skip compression and encryption.' },
+                    { name: 'Encryption', defaultVal: 'none', notes: '`none`, `software` (zero-knowledge chunked AES-256-GCM + Scrypt; `FSLTO02\\0` / streaming `FSLTO03\\0`; passphrase kept in memory only), or `hardware` (LTO-4+ native drive encryption via `stenc`, conditional on installed `stenc` and compatible drive).' },
+                    { name: 'Duplication (`duplicate`)', defaultVal: 'false', notes: 'Writes an independent A/B secondary copy (simultaneous dual-drive when two compatible drives are available, otherwise sequential two-pass) with matching compression/encryption codecs and signed v2 catalogs.' },
                     { name: 'Pre/Post Hooks', defaultVal: 'None', notes: 'Runs administrator-placed executable scripts from `/etc/fossilsafe/hooks.d/`.' },
                 ],
                 procedure: [
@@ -478,7 +478,7 @@ export const MANUAL_SECTIONS: ManualSection[] = [
                 ],
                 expectedResult: 'You can identify every tape cartridge required for a point-in-time incremental restore before mounting media.',
                 limitations: [
-                    'Automated GFS snapshot expiration and automatic tape pruning remain **Unavailable** (status settings only — no background deletion or tape expiration runs automatically).',
+                    'Automated GFS snapshot expiration and automatic tape pruning are not executed automatically; `/api/retention/evaluate` evaluates policies in dry-run mode by default.',
                 ],
                 relatedSections: ['jobs', 'restore', 'tapes'],
             },
@@ -500,22 +500,24 @@ export const MANUAL_SECTIONS: ManualSection[] = [
                 status: 'conditional',
                 whereToFind: 'Left navigation rail -> `Schedules` (`/schedules`) -> `Create Schedule` or edit an existing row',
                 purpose: 'Schedules recurring full or incremental Backup/Archive runs automatically in UTC.',
-                prerequisites: ['At least one configured **SMB (`smb`)** source and initialized LTFS tapes.'],
+                prerequisites: ['At least one configured **SMB (`smb`)**, **local (`local`)**, or **NFS (`nfs`)** source and initialized LTFS tapes.'],
                 permissions: '`Operator` or `Admin`.',
                 options: [
                     { name: 'Cron Expression', defaultVal: '6-field UTC (required)', notes: 'Format: `second minute hour day month day_of_week` (e.g. `0 0 2 * * 0` = Sundays 02:00:00 UTC). Standard 5-field cron expressions are rejected.' },
-                    { name: 'Allowed Sources', defaultVal: 'SMB only', notes: 'Non-SMB sources (`local`, `nfs`, `s3`, `ssh`, `rsync`) are disabled in the schedule form and return HTTP `501` at the API.' },
-                    { name: 'Archive Schedule Notice', defaultVal: 'Explicit checkbox', notes: 'Requires confirming Archive policy (re-confirmation required in Edit Schedule if changing the target SMB source). Source deletion remains disabled.' },
+                    { name: 'Allowed Sources', defaultVal: 'SMB, local, NFS', notes: 'Other source types (`s3`, `ssh`, `rsync`, `b2`) are disabled in the schedule form and return HTTP `501` at the API.' },
+                    { name: 'Bandwidth Limit (MiB/s)', defaultVal: 'Unlimited (blank)', notes: 'Optional cap between `1` and `10000` MiB/s applied to payload encoding and LTFS tape writes.' },
+                    { name: 'Archive Schedule Notice', defaultVal: 'Explicit checkbox', notes: 'Requires confirming Archive policy (re-confirmation required in Edit Schedule if changing the target source). Source deletion remains disabled.' },
                 ],
                 procedure: [
-                    'Click `Create Schedule`, enter a schedule name, choose `Backup` or `Archive`, and select an SMB source.',
+                    'Click `Create Schedule`, enter a schedule name, choose `Backup` or `Archive`, and select an SMB, local, or NFS source.',
                     'Choose Daily, Weekly, or enter a custom 6-field UTC cron expression (verify the UTC preview).',
+                    'Optionally set a bandwidth limit in MiB/s.',
                     'For Archive schedules, check the `Archive Policy & Fail-Closed Retention` acknowledgment and save.',
                 ],
                 expectedResult: 'The schedule appears enabled with its next UTC run timestamp (`Enable/Disable`, `Edit`, and `Delete` controls available per row).',
                 limitations: [
                     'All schedules execute in UTC regardless of browser timezone.',
-                    'Scheduled runs currently support SMB sources only (`HTTP 501` for local or NFS sources).',
+                    'Remote `ssh`, `rsync`, `s3`, and `b2` sources return HTTP `501`.',
                 ],
                 failureRecovery: [
                     'If a scheduled run misses its window or fails due to a busy drive, check `Jobs` -> `History` and verify drives are idle and SMB credentials remain valid under `Settings` -> `Sources`.',
@@ -561,8 +563,8 @@ export const MANUAL_SECTIONS: ManualSection[] = [
                 ],
                 expectedResult: 'Selected files are restored intact to the destination directory (or verified cleanly with a `DR Verification Report` when `Run Simulation` is used).',
                 limitations: [
-                    'Full bare-metal System Restore is **Unavailable** (`HTTP 501`) in this alpha release; use `Disaster Recovery` (`Import External Catalog` / `Rebuild Catalog`) plus selective restore to recover configuration and files.',
-                    'End-to-end verification (both Restore `Run Simulation` and background tape verification `/api/verification/start`) decrypts (`FSLTO02\\0`) and decompresses (`zstd`/`gzip`/`lz4`) staged files before SHA-256 comparison; supply `encryption_password` when verifying encrypted backups.',
+                    'Encrypted bare-metal Recovery Kit export and restore are available via `POST /api/recovery/kit/export` (interactive admin session) and `POST /api/restore/start` with `restoreType: "system"`, `recovery_kit_path`, and `passphrase`.',
+                    'End-to-end verification (both Restore `Run Simulation` and background tape verification `/api/verification/start`) decrypts (`FSLTO02\\0` and optional streaming `FSLTO03\\0`) and decompresses (`zstd`/`gzip`/`lz4`) staged files before SHA-256 comparison; supply `encryption_password` when verifying encrypted backups.',
                 ],
                 failureRecovery: [
                     'If decryption or checksum validation fails during restore, verify the exact software encryption passphrase and confirm all cartridges spanning the backup set are available.',
@@ -598,7 +600,8 @@ export const MANUAL_SECTIONS: ManualSection[] = [
                 expectedResult: 'Imported files, parent tape/job metadata (with offline placeholder records where needed), and backup sets become searchable under `Restore` and `Backup Sets` with foreign-key integrity preserved.',
                 limitations: [
                     'Verify the original public key independently before recovery. A valid signature on one legacy tape cannot prove that the set is complete.',
-                    'Full bare-metal OS/appliance rollback is unavailable from the Disaster Recovery page (`HTTP 501`).',
+                    'Export an encrypted bare-metal Recovery Kit (`POST /api/recovery/kit/export`, interactive admin session required) before major upgrades; restore via `restoreType: "system"` supplying `recovery_kit_path` and `passphrase`.',
+                    'Additional operational controls: Autopilot (`Settings` -> `Automation`), External Media (`Equipment`), Scoped API Keys & TOTP Recovery Codes (`Settings` -> `General` / `Users`), GFS Retention (`/api/retention/{status,evaluate}`), Shamir split-key escrow (`/api/kms/escrow/*`), and read-only Hardware Probe (`/api/diagnostics/hardware-probe` / `fsafe-cli system probe`). Automatic Move source deletion remains disabled by default (`allow_verified_move = false`).',
                 ],
                 relatedSections: ['restore', 'settings'],
             },
@@ -670,7 +673,7 @@ export const MANUAL_SECTIONS: ManualSection[] = [
                 permissions: 'Adding, deleting, or testing saved sources requires `Admin`; reading sanitized lists requires `Viewer+`.',
                 expectedResult: 'Saved `smb`, `local`, and `nfs` sources pass connectivity tests and appear in job creation.',
                 limitations: [
-                    'Although `Settings` -> `Sources` accepts `SSH`, `Rsync`, `S3`, and `B2` source definitions, only `smb`, `local`, and `nfs` sources are accepted when creating backup jobs in this alpha release (and S3/B2 credentials are not written to `rclone.conf` from `Sources`).',
+                    'Saved `smb`, `local`, `nfs`, `ssh`, `rsync`, `s3`, and `b2` source definitions can be configured in `Settings` -> `Sources`. `ssh`/`rsync` require admin-verified host-key pinning, and `s3`/`b2` render ephemeral `0600` `rclone.conf` files removed after each job. Recurring schedules currently support `smb`, `local`, and `nfs` (other source types return HTTP `501` on schedules).',
                 ],
                 relatedSections: ['jobs', 'schedules'],
             },
@@ -731,7 +734,7 @@ export const MANUAL_SECTIONS: ManualSection[] = [
                 ],
                 limitations: [
                     '**Manual Log Cleanup (One-Shot):** Choosing a day window deletes logs older than the selected threshold immediately upon confirmation rather than scheduling recurring log rotation; cancelling resets the menu.',
-                    '**KMS & Hardware Encryption:** Job-level software encryption (`FSLTO02\\0`) works independently of KMS. Enabling HashiCorp Vault displays an `Unverified` status until saved and verified against `/api/kms/status`; LTO hardware encryption remains conditional on host `stenc` installation and LTO-4+ drive support.',
+                    '**KMS & Hardware Encryption:** Job-level software encryption (`FSLTO02\\0` / streaming `FSLTO03\\0`) works independently of KMS. Enabling HashiCorp Vault displays an `Unverified` status until saved and verified against `/api/kms/status`; LTO hardware encryption uses host `stenc` (`Settings` -> `Hardware LTO Encryption Keys`) and requires an LTO-4+ drive.',
                 ],
                 relatedSections: ['tapes', 'recovery', 'cli-api-ops'],
             },
@@ -758,12 +761,13 @@ export const MANUAL_SECTIONS: ManualSection[] = [
                 codeExamples: [
                     {
                         label: 'Verified fsafe-cli commands',
-                        code: 'fsafe-cli --help\nfsafe-cli system health\nfsafe-cli system status\nfsafe-cli system diag run --type full\nfsafe-cli tape list\nfsafe-cli job list\nfsafe-cli kms status\nfsafe-cli audit verify\nfsafe-cli audit history\nfsafe-cli settings show',
+                        code: 'fsafe-cli --help\nfsafe-cli system health\nfsafe-cli system status\nfsafe-cli system diag run --type full\nfsafe-cli tape list\nfsafe-cli tape reclaim-candidates\nfsafe-cli maintenance list\nfsafe-cli config export --output cfg.json\nfsafe-cli verify start TAPE01\nfsafe-cli schedule list\nfsafe-cli autopilot status\nfsafe-cli media list\nfsafe-cli user list\nfsafe-cli job list\nfsafe-cli kms status\nfsafe-cli audit verify\nfsafe-cli audit history\nfsafe-cli settings show',
                     },
                 ],
                 expectedResult: 'The console opens a role-specific overview. Named commands print results and exit. App uptime measures the age of the API process.',
                 limitations: [
-                    'Verify subcommands via `fsafe-cli --help`: unsupported subcommands such as `fsafe-cli job create` or positional `fsafe-cli tape unmount 0` are not implemented.',
+                    'Scoped API key management requires an interactive admin web session and is intentionally not exposed in `fsafe-cli`.',
+                    'Verify subcommands via `fsafe-cli --help`: `fsafe-cli job create`, `tape barcodes`, `tape ltfs-generations`, `tape ltfs-rollback`, `job retry-copy`, `verify ascmhl`, `media search`, `reports`, `hw-keys`, and `move` are supported; positional `fsafe-cli tape unmount 0` is not implemented (use `fsafe-cli tape unload --drive 0`).',
                 ],
                 relatedSections: ['getting-started', 'diagnostics'],
             },

@@ -15,27 +15,33 @@ export default function BackupSetsPage() {
     const [selectedSet, setSelectedSet] = useState<BackupSet | null>(null)
     const [snapshots, setSnapshots] = useState<Snapshot[]>([])
     const [graphData, setGraphData] = useState<GraphData | null>(null)
+    const [detailLoading, setDetailLoading] = useState(false)
+    const [detailError, setDetailError] = useState<string | null>(null)
     const [activeTab, setActiveTab] = useState<'topology' | 'snapshots'>('topology')
     const [inspectedSnapshot, setInspectedSnapshot] = useState<Snapshot | null>(null)
 
     const handleSelectSet = useCallback(async (set: BackupSet) => {
         setSelectedSet(set)
-        setLoading(true)
+        setDetailLoading(true)
+        setDetailError(null)
+        setSnapshots([])
+        setGraphData(null)
 
         const [detailsRes, graphRes] = await Promise.all([
             api.getBackupSetDetails(set.id),
             api.getBackupSetGraph(set.id)
         ])
 
-        if (detailsRes.success && detailsRes.data) {
-            setSnapshots(detailsRes.data.snapshots)
+        if (!detailsRes.success || !detailsRes.data || !graphRes.success || !graphRes.data) {
+            const errMsg = detailsRes.error || graphRes.error || "Failed to load backup set details"
+            setDetailError(errMsg)
+            setDetailLoading(false)
+            return
         }
 
-        if (graphRes.success && graphRes.data) {
-            setGraphData(graphRes.data.graph)
-        }
-
-        setLoading(false)
+        setSnapshots(detailsRes.data.snapshots)
+        setGraphData(graphRes.data.graph)
+        setDetailLoading(false)
     }, [])
 
     const fetchBackupSets = useCallback(async () => {
@@ -183,13 +189,26 @@ export default function BackupSetsPage() {
 
                                 {/* Content Area */}
                                 <div className="flex-1 min-h-[500px] relative overflow-hidden bg-[radial-gradient(#18181b_1px,transparent_1px)] [background-size:20px_20px]">
-                                    {activeTab === 'topology' ? (
-                                        graphData ? (
-                                            <BackupSetTopology data={graphData} />
-                                        ) : (
+                                    {detailError ? (
+                                        <div className="p-6">
+                                            <ErrorState
+                                                title="Failed to Load Backup Set Details"
+                                                message={detailError}
+                                                retry={() => void handleSelectSet(selectedSet)}
+                                            />
+                                        </div>
+                                    ) : activeTab === 'topology' ? (
+                                        detailLoading ? (
                                             <div className="absolute inset-0 flex items-center justify-center text-[#a1a1aa] text-[10px] uppercase font-mono tracking-widest">
                                                 Constructing Graph...
                                             </div>
+                                        ) : graphData ? (
+                                            <BackupSetTopology data={graphData} />
+                                        ) : (
+                                            <EmptyState
+                                                title="Topology Unavailable"
+                                                message="No topology graph data returned for this backup set."
+                                            />
                                         )
                                     ) : (
                                         <div className="p-6 space-y-4 max-h-full overflow-y-auto custom-scrollbar">

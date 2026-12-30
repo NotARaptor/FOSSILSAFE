@@ -1,7 +1,9 @@
 """
 SMTP email notification provider.
 """
+import html
 import smtplib
+import ssl
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from typing import Dict, Any, Tuple, Optional
@@ -39,11 +41,12 @@ class SMTPNotifier(NotificationProvider):
     @staticmethod
     def _open_client(settings: Dict[str, Any]):
         """Open SMTP or SMTP_SSL connection according to port/encryption mode."""
+        ctx = ssl.create_default_context()
         if settings['use_ssl']:
-            return smtplib.SMTP_SSL(settings['server'], settings['port'], timeout=10)
+            return smtplib.SMTP_SSL(settings['server'], settings['port'], timeout=10, context=ctx)
         client = smtplib.SMTP(settings['server'], settings['port'], timeout=10)
         if settings['use_tls']:
-            client.starttls()
+            client.starttls(context=ctx)
         return client
 
     def send(self, event_type: str, data: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
@@ -108,7 +111,7 @@ class SMTPNotifier(NotificationProvider):
     
     def _format_html_email(self, event_type: str, data: Dict[str, Any]) -> str:
         """Format HTML email body."""
-        title = self.format_event_title(event_type, data)
+        title = html.escape(str(self.format_event_title(event_type, data)))
         
         # Determine color based on event type
         if 'failed' in event_type:
@@ -120,7 +123,7 @@ class SMTPNotifier(NotificationProvider):
         else:
             color = '#6b7280'  # gray
         
-        html = f"""
+        html_body = f"""
         <html>
         <head>
             <style>
@@ -141,21 +144,21 @@ class SMTPNotifier(NotificationProvider):
                 <div class="content">
         """
         
-        # Add details
+        # Add details (escaped to prevent HTML injection)
         if 'job_name' in data:
-            html += f'<div class="detail"><span class="label">Job:</span> {data["job_name"]}</div>'
+            html_body += f'<div class="detail"><span class="label">Job:</span> {html.escape(str(data["job_name"]))}</div>'
         if 'status' in data:
-            html += f'<div class="detail"><span class="label">Status:</span> {data["status"]}</div>'
+            html_body += f'<div class="detail"><span class="label">Status:</span> {html.escape(str(data["status"]))}</div>'
         if 'error' in data:
-            html += f'<div class="detail"><span class="label">Error:</span> {data["error"]}</div>'
+            html_body += f'<div class="detail"><span class="label">Error:</span> {html.escape(str(data["error"]))}</div>'
         if 'duration' in data:
-            html += f'<div class="detail"><span class="label">Duration:</span> {data["duration"]}</div>'
+            html_body += f'<div class="detail"><span class="label">Duration:</span> {html.escape(str(data["duration"]))}</div>'
         if 'tape_barcode' in data:
-            html += f'<div class="detail"><span class="label">Tape:</span> {data["tape_barcode"]}</div>'
+            html_body += f'<div class="detail"><span class="label">Tape:</span> {html.escape(str(data["tape_barcode"]))}</div>'
         if 'timestamp' in data:
-            html += f'<div class="detail"><span class="label">Time:</span> {data["timestamp"]}</div>'
+            html_body += f'<div class="detail"><span class="label">Time:</span> {html.escape(str(data["timestamp"]))}</div>'
         
-        html += """
+        html_body += """
                     <div class="footer">
                         This is an automated notification from FossilSafe LTO Backup System.
                     </div>
@@ -165,4 +168,4 @@ class SMTPNotifier(NotificationProvider):
         </html>
         """
         
-        return html
+        return html_body

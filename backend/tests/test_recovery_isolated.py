@@ -93,14 +93,14 @@ def test_recovery_routes_filter_cleaning_media_and_enforce_contracts(tmp_path):
         assert res_dump_ok.status_code == 200
         assert res_dump_ok.get_json()["data"]["job_id"] == 901
 
-    # Unsupported system restore returns 501 not_implemented
+    # System restore without recovery kit parameters returns 400 invalid_request
     res_sys = client.post(
         "/api/restore",
         json={"restoreType": "system", "destination": "/var/lib/fossilsafe/restore", "confirm": True},
         headers=headers,
     )
-    assert res_sys.status_code == 501
-    assert res_sys.get_json()["error"]["code"] == "not_implemented"
+    assert res_sys.status_code == 400
+    assert res_sys.get_json()["error"]["code"] == "invalid_request"
 
 
 def test_simulated_catalog_rebuild_import_and_checksummed_restore(tmp_path, monkeypatch):
@@ -258,6 +258,14 @@ def test_backup_set_graph_preserves_verified_trust_and_external_file_import(tmp_
             }
         ],
     }
-    res_ext = client.post("/api/catalog/import-file", json={"catalog": ext_payload}, headers=headers)
+    res_untrusted = client.post("/api/catalog/import-file", json={"catalog": ext_payload}, headers=headers)
+    assert res_untrusted.status_code == 400
+    assert res_untrusted.get_json()["error"]["code"] == "untrusted_catalog"
+
+    res_ext = client.post(
+        "/api/catalog/import-file",
+        json={"catalog": ext_payload, "allow_untrusted": True},
+        headers=headers,
+    )
     assert res_ext.status_code == 200
     assert res_ext.get_json()["data"]["catalog_info"]["total_files"] == 1

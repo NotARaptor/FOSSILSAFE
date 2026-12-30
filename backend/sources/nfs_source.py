@@ -186,13 +186,20 @@ def mount_nfs(server: str, export_path: str, mount_point: Optional[str] = None,
                 continue
             if not allowed_opt_re.match(part):
                 return False, f"Invalid NFS mount option: {part}"
-            if part not in ('nosuid', 'nodev') and part not in opt_parts:
+            if part not in ('nosuid', 'nodev', 'noexec', 'suid', 'dev', 'exec') and part not in opt_parts:
                 opt_parts.append(part)
-        opt_parts.extend(['nosuid', 'nodev'])
-        cmd = ['sudo', 'mount', '-t', 'nfs', '-o', ','.join(opt_parts), nfs_source, mount_point]
+        opt_parts.extend(['nosuid', 'nodev', 'noexec'])
+        opts_str = ','.join(opt_parts)
     else:
-        # Default options: read-only, soft mount, timeout, nosuid, nodev
-        cmd = ['sudo', 'mount', '-t', 'nfs', '-o', 'ro,soft,timeo=10,nosuid,nodev', nfs_source, mount_point]
+        # Default options: read-only, soft mount, timeout, nosuid, nodev, noexec
+        opts_str = 'ro,soft,timeo=10,nosuid,nodev,noexec'
+
+    from backend.utils.privileged import priv_cmd
+    cmd = priv_cmd(
+        'mount-nfs',
+        [nfs_source, mount_point, opts_str],
+        ['sudo', 'mount', '-t', 'nfs', '-o', opts_str, nfs_source, mount_point],
+    )
     
     success, output = _run_with_retry(cmd, timeout=30, max_retries=3, base_delay=2.0)
     
@@ -219,13 +226,14 @@ def unmount_nfs(mount_point: str) -> Tuple[bool, str]:
     if not os.path.exists(str(target)):
         return True, "Mount point does not exist (already unmounted)"
 
-    success, output = _run_command(['sudo', 'umount', str(target)], timeout=30)
+    from backend.utils.privileged import priv_cmd
+    success, output = _run_command(priv_cmd('umount', [str(target)], ['sudo', 'umount', str(target)]), timeout=30)
 
     if success:
         return True, "NFS share unmounted successfully"
     else:
         # Try force unmount
-        success, output = _run_command(['sudo', 'umount', '-f', str(target)], timeout=30)
+        success, output = _run_command(priv_cmd('umount-force', [str(target)], ['sudo', 'umount', '-f', str(target)]), timeout=30)
         if success:
             return True, "NFS share force unmounted successfully"
         else:

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { api, Tape } from '../lib/api';
 import { useDemoMode } from '../lib/demoModeData';
 import { useSocket } from '../contexts/socketStore';
@@ -8,6 +8,7 @@ import { formatStorageBytes, formatLocalTimestamp } from '../lib/format';
 import { isCleaningTape, isPlaceholderTape } from '../lib/media';
 import { AppIcon } from '../components/ui/AppIcon';
 import { Modal } from '../components/ui/Modal';
+import { MediaSearchPanel } from '../components/restore/MediaSearchPanel';
 
 const MOCK_FILES = [
     { name: 'database_backup_2023.sql', size: '450.0 GB', date: 'Oct 15, 2023', tapeId: 'LTO-8-0042', icon: 'database', selected: true, isEncrypted: true },
@@ -86,6 +87,7 @@ export default function RestorePage() {
     // Filters
     const [selectedTape, setSelectedTape] = useState<string>('all');
     const [selectedExtension, setSelectedExtension] = useState<string>('all');
+    const [showMediaSearch, setShowMediaSearch] = useState<boolean>(false);
     const [recentWindow, setRecentWindow] = useState<'all' | '30d' | '7d'>('all');
     const [filterReferenceMs, setFilterReferenceMs] = useState<number>(() => Date.now());
     const [restoreFeedback, setRestoreFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -264,6 +266,15 @@ export default function RestorePage() {
         });
     };
 
+    const visibleFiles = useMemo(() => {
+        const cutoffMs = recentWindow === 'all'
+            ? 0
+            : filterReferenceMs - (recentWindow === '7d' ? 7 : 30) * 86400000;
+        return cutoffMs > 0
+            ? files.filter(f => !f.rawTimestamp || f.rawTimestamp >= cutoffMs)
+            : files;
+    }, [files, recentWindow, filterReferenceMs]);
+
     const handleToggleAll = (checked: boolean) => {
         if (wizardStep === 'confirm') {
             setWizardStep('selection');
@@ -271,15 +282,17 @@ export default function RestorePage() {
         }
         if (checked) {
             setSelectedFiles(prev => {
-                const newItems = files.filter(f => !prev.some(p => p.id === f.id));
+                const existingIds = new Set(prev.map(p => p.id));
+                const newItems = visibleFiles.filter(f => !existingIds.has(f.id));
                 return [...prev, ...newItems];
             });
         } else {
-            setSelectedFiles(prev => prev.filter(p => !files.some(f => f.id === p.id)));
+            const visibleIds = new Set(visibleFiles.map(f => f.id));
+            setSelectedFiles(prev => prev.filter(p => !visibleIds.has(p.id)));
         }
     };
 
-    const allSelected = files.length > 0 && files.every(f => selectedFiles.some(sf => sf.id === f.id));
+    const allSelected = visibleFiles.length > 0 && visibleFiles.every(f => selectedFiles.some(sf => sf.id === f.id));
 
     return (
         <div className="flex h-full overflow-hidden bg-[#09090b] relative -m-4 md:-m-6">
@@ -300,6 +313,13 @@ export default function RestorePage() {
                             />
                         </div>
                         <div className="flex flex-wrap gap-2">
+                            <button
+                                type="button"
+                                onClick={() => setShowMediaSearch((v) => !v)}
+                                className="rounded border border-sky-500/40 bg-sky-950/30 px-3 py-1.5 text-[11px] font-medium text-sky-300 hover:bg-sky-900/40"
+                            >
+                                {showMediaSearch ? 'Hide Offline Media Previews' : 'Offline Media Previews'}
+                            </button>
                             <select
                                 value={selectedTape}
                                 onChange={(e) => setSelectedTape(e.target.value)}
@@ -326,6 +346,11 @@ export default function RestorePage() {
                                 <option value="7d">Recent: 7D</option>
                             </select>
                         </div>
+                        {showMediaSearch && (
+                            <div className="pt-2">
+                                <MediaSearchPanel />
+                            </div>
+                        )}
                     </div>
 
                     <div className="grid grid-cols-[40px_1fr_100px_140px_120px] gap-2 px-4 py-2 border-b border-[#27272a] bg-[#18181b] text-[9px] font-bold uppercase tracking-widest text-[#a1a1aa] select-none sticky top-0 z-10">
@@ -344,14 +369,7 @@ export default function RestorePage() {
                                 <div className="size-8 rounded-full border-2 border-primary/20 border-t-primary animate-spin"></div>
                                 <span className="text-[10px] font-bold uppercase tracking-widest">Searching...</span>
                             </div>
-                        ) : (() => {
-                            const cutoffMs = recentWindow === 'all'
-                                ? 0
-                                : filterReferenceMs - (recentWindow === '7d' ? 7 : 30) * 86400000;
-                            const visibleFiles = cutoffMs > 0
-                                ? files.filter(f => !f.rawTimestamp || f.rawTimestamp >= cutoffMs)
-                                : files;
-                            return visibleFiles.length === 0 ? (
+                        ) : visibleFiles.length === 0 ? (
                             <div className="flex flex-col items-center justify-center h-full text-[#a1a1aa]">
                                 <AppIcon name="search_off" className="text-4xl mb-2 opacity-20" />
                                 <span className="text-[10px] font-bold uppercase tracking-widest">No objects found</span>
@@ -407,8 +425,7 @@ export default function RestorePage() {
                                     })}
                                 </tbody>
                             </table>
-                            );
-                        })()}
+                        )}
                     </div>
                     {!loading && totalFiles > 0 && (
                         <div className="px-4 py-2.5 border-t border-[#27272a] bg-[#121214] flex items-center justify-between text-[10px] font-mono text-[#a1a1aa]">

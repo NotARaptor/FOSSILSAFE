@@ -140,18 +140,24 @@ class TapeSpanningManager:
         Provide the next tape for a spanning operation.
         Called by UI when user selects next tape.
         """
-        session = self.get_session(job_id)
-        if not session:
+        from backend.utils.validation import validate_data_tape_eligibility
+        ok, reason = validate_data_tape_eligibility([barcode], getattr(self, 'db', None), 'backup')
+        if not ok:
+            self._log(f"Rejected next tape {barcode} for job {job_id}: {reason}", 'error')
             return False
-        
-        if session.state != SpanningState.WAITING_FOR_TAPE:
-            self._log(f"Job {job_id} not waiting for tape", 'warning')
-            return False
-        
-        session.state = SpanningState.TAPE_CHANGE_IN_PROGRESS
-        
-        try:
+
+        with self._lock:
+            session = self._sessions.get(job_id)
+            if not session:
+                return False
+            if session.state != SpanningState.WAITING_FOR_TAPE:
+                self._log(f"Job {job_id} not waiting for tape", 'warning')
+                return False
+            session.state = SpanningState.TAPE_CHANGE_IN_PROGRESS
+            event = self._tape_change_events.setdefault(job_id, threading.Event())
             drive = self._session_drives.get(job_id, 0)
+
+        try:
             # Unload current tape
             self.tape_controller.unload_tape(drive=drive)
             
@@ -159,17 +165,14 @@ class TapeSpanningManager:
             self.tape_controller.load_tape(barcode, drive=drive)
             
             # Add to sequence
-            session.tape_sequence.add_tape(barcode)
-            session.current_tape_bytes = 0
-            session.state = SpanningState.RUNNING
-            
-            tape_num = len(session.tape_sequence.tapes)
-            self._log(f"Job {job_id}: Tape changed to {barcode} (tape {tape_num})")
-            
-            # Signal the waiting tar process
             with self._lock:
-                event = self._tape_change_events.setdefault(job_id, threading.Event())
-            event.set()
+                session.tape_sequence.add_tape(barcode)
+                session.current_tape_bytes = 0
+                session.state = SpanningState.RUNNING
+                tape_num = len(session.tape_sequence.tapes)
+                event.set()
+            
+            self._log(f"Job {job_id}: Tape changed to {barcode} (tape {tape_num})")
             
             # Emit success
             self._emit('tape_change_complete', {
@@ -181,37 +184,36 @@ class TapeSpanningManager:
             return True
             
         except Exception as e:
-            session.state = SpanningState.FAILED
-            session.error = str(e)
+            with self._lock:
+                session.state = SpanningState.FAILED
+                session.error = str(e)
+                event.set()
             self._log(f"Tape change failed: {e}", 'error')
             return False
     
     def wait_for_tape(self, job_id: int, timeout: int = 3600) -> bool:
         """
         Wait for tape to be available (called from backup process).
-        
-        Args:
-            job_id: Job ID
-            timeout: Max seconds to wait (default 1 hour)
-            
-        Returns:
-            True if tape available, False if timeout/cancelled
         """
         session = self.get_session(job_id)
         if not session:
             return False
         
         with self._lock:
+            if session.state == SpanningState.RUNNING:
+                return True
             event = self._tape_change_events.setdefault(job_id, threading.Event())
-        event.clear()
         
-        # Wait for tape change
+        # Wait for tape change without clearing a pre-set signal before waiting
         result = event.wait(timeout=timeout)
+        with self._lock:
+            event.clear()
         
         if not result:
             self._log(f"Job {job_id}: Timed out waiting for tape change", 'warning')
-            session.state = SpanningState.FAILED
-            session.error = "Tape change timeout"
+            with self._lock:
+                session.state = SpanningState.FAILED
+                session.error = "Tape change timeout"
             return False
         
         return session.state == SpanningState.RUNNING
@@ -343,7 +345,7 @@ class TapeSpanningManager:
 # FossilSafe tape change script for job {job_id}
 # This signals the backend to request a tape change
 
-curl -X POST {curl_cfg_flag}"{base_url}/api/spanning/{job_id}/request-change" \\
+curl --connect-timeout 5 --max-time 15 -X POST {curl_cfg_flag}"{base_url}/api/spanning/{job_id}/request-change" \\
     -H "Content-Type: application/json" \\
     -d '{{"reason": "Tape full"}}' || true
 
@@ -351,7 +353,7 @@ curl -X POST {curl_cfg_flag}"{base_url}/api/spanning/{job_id}/request-change" \\
 MAX_WAIT=3600
 WAITED=0
 while [ $WAITED -lt $MAX_WAIT ]; do
-    STATUS=$(curl -s {curl_cfg_flag}"{base_url}/api/spanning/{job_id}/status" | grep -o '"state":"[^"]*"' | cut -d'"' -f4)
+    STATUS=$(curl --connect-timeout 5 --max-time 15 -s {curl_cfg_flag}"{base_url}/api/spanning/{job_id}/status" | grep -oE '"state"[[:space:]]*:[[:space:]]*"[^"]*"' | sed -E 's/.*"([^"]+)"$/\\1/')
     if [ "$STATUS" = "running" ]; then
         exit 0  # Continue with new tape
     elif [ "$STATUS" = "failed" ]; then

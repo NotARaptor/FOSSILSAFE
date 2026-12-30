@@ -25,7 +25,7 @@ import { ContextPanel } from "@/components/ContextPanel"
 import { useSocket } from "@/contexts/socketStore"
 import { useToast } from "@/contexts/toastStore"
 import { AppIcon } from "@/components/ui/AppIcon"
-import { Modal } from "@/components/ui/Modal"
+import EraseTapeModal from "@/components/tapes/EraseTapeModal"
 import { StagingHealthWidget } from "@/components/StagingHealthWidget"
 import { formatJobTypeLabel, formatLocalTimestamp, formatStorageBytes, getDisplayTimeZone, isActiveJobStatus } from "@/lib/format"
 import { isCleaningTape, isPlaceholderTape } from "@/lib/media"
@@ -134,24 +134,62 @@ export default function DashboardPage() {
         isOpen: boolean;
         barcode: string;
         drive: number;
-        mode: 'quick' | 'format' | 'secure';
         isBulk: boolean;
         barcodes: string[];
+        wormLocked: boolean;
     }>({
-        isOpen: false, barcode: '', drive: 0, mode: 'quick', isBulk: false, barcodes: []
+        isOpen: false, barcode: '', drive: 0, isBulk: false, barcodes: [], wormLocked: false
     });
-
-    const [submittingErase, setSubmittingErase] = useState(false);
 
     const [draggingTape, setDraggingTape] = useState<Tape | null>(null);
 
-    const handleDragStart = (tape: Tape) => {
+    const isDriveBusyStatus = (status: string | undefined) => {
+        const s = String(status || '').toLowerCase();
+        return s === 'busy' || s === 'writing' || s === 'reading';
+    };
+
+    const isTapeDragBlocked = (tape: Tape | undefined) => {
+        if (!tape) return true;
+        if (activeJob) return true;
+        if (tape.status === 'in_use') return true;
+        return drives.some(d => d.current_tape === tape.barcode && isDriveBusyStatus(d.status));
+    };
+
+    const handleDragStart = (tape: Tape, e?: React.DragEvent) => {
+        if (isTapeDragBlocked(tape)) {
+            e?.preventDefault();
+            return;
+        }
         setDraggingTape(tape);
     };
 
     const handleTapeMove = async (barcode: string, destType: 'slot' | 'drive', destValue: number) => {
+        if (activeJob) {
+            showToast('Cannot move tapes while a job is active', 'warning');
+            return;
+        }
+
         const sourceTape = tapes.find(t => t.barcode === barcode);
         if (!sourceTape) return;
+
+        if (sourceTape.status === 'in_use') {
+            showToast(`Tape ${barcode} is currently in use and cannot be moved`, 'warning');
+            return;
+        }
+
+        if (destType === 'drive') {
+            const targetDrive = drives[destValue];
+            if (targetDrive && (targetDrive.current_tape || isDriveBusyStatus(targetDrive.status))) {
+                showToast(`Drive ${targetDrive.id} is busy or already contains media`, 'warning');
+                return;
+            }
+        } else {
+            const occupiedSlot = tapes.find(t => t.location_type !== 'drive' && t.slot_number === destValue);
+            if (occupiedSlot) {
+                showToast(`Slot ${String(destValue).padStart(3, '0')} is already occupied`, 'warning');
+                return;
+            }
+        }
 
         const sourceLoc = sourceTape.location_type === 'drive'
             ? `Drive ${sourceTape.drive_id}`
@@ -344,8 +382,23 @@ export default function DashboardPage() {
     useEffect(() => {
         if (!socket) return;
 
+        let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+        let lastRefreshAt = 0;
+        const THROTTLE_MS = 1500;
+
         const handleUpdate = () => {
-            void fetchDashboardData(true);
+            const now = Date.now();
+            const elapsed = now - lastRefreshAt;
+            if (elapsed >= THROTTLE_MS) {
+                lastRefreshAt = now;
+                void fetchDashboardData(true);
+            } else if (!pendingTimer) {
+                pendingTimer = setTimeout(() => {
+                    pendingTimer = null;
+                    lastRefreshAt = Date.now();
+                    void fetchDashboardData(true);
+                }, THROTTLE_MS - elapsed);
+            }
         };
 
         socket.on('state_update', handleUpdate);
@@ -353,6 +406,10 @@ export default function DashboardPage() {
         socket.on('job_progress', handleUpdate);
 
         return () => {
+            if (pendingTimer) {
+                clearTimeout(pendingTimer);
+                pendingTimer = null;
+            }
             socket.off('state_update', handleUpdate);
             socket.off('job_update', handleUpdate);
             socket.off('job_progress', handleUpdate);
@@ -583,11 +640,11 @@ export default function DashboardPage() {
                                             disabled={!tape}
                                             aria-label={tape ? `Slot ${String(slotNum).padStart(2, '0')}: ${tape.barcode}${tape.alias ? ` (${tape.alias})` : ''} (${status})` : `Slot ${String(slotNum).padStart(2, '0')}: Empty`}
                                             onClick={(e) => tape && handleTapeClick(tape, e)}
-                                            draggable={!!tape}
-                                            onDragStart={() => tape && handleDragStart(tape)}
+                                            draggable={!!tape && !isTapeDragBlocked(tape)}
+                                            onDragStart={(e) => tape && handleDragStart(tape, e)}
                                             onDragOver={(e) => {
                                                 e.preventDefault();
-                                                if (draggingTape && !tape) {
+                                                if (draggingTape && !tape && !activeJob) {
                                                     e.currentTarget.classList.add('border-primary');
                                                     e.currentTarget.classList.add('bg-primary/5');
                                                 }
@@ -600,8 +657,11 @@ export default function DashboardPage() {
                                                 e.preventDefault();
                                                 e.currentTarget.classList.remove('border-primary');
                                                 e.currentTarget.classList.remove('bg-primary/5');
-                                                if (draggingTape && !tape) {
+                                                if (draggingTape && !tape && !activeJob) {
                                                     handleTapeMove(draggingTape.barcode, 'slot', slotNum);
+                                                    setDraggingTape(null);
+                                                } else if (activeJob && draggingTape) {
+                                                    showToast('Cannot move tapes while a job is active', 'warning');
                                                     setDraggingTape(null);
                                                 }
                                             }}
@@ -658,7 +718,7 @@ export default function DashboardPage() {
                                     key={i}
                                     onDragOver={(e) => {
                                         e.preventDefault();
-                                        if (draggingTape && !drive.current_tape) {
+                                        if (draggingTape && !drive.current_tape && !isDriveBusyStatus(drive.status) && !activeJob) {
                                             e.currentTarget.classList.add('border-primary/50');
                                             e.currentTarget.classList.add('bg-primary/5');
                                         }
@@ -671,8 +731,11 @@ export default function DashboardPage() {
                                         e.preventDefault();
                                         e.currentTarget.classList.remove('border-primary/50');
                                         e.currentTarget.classList.remove('bg-primary/5');
-                                        if (draggingTape && !drive.current_tape) {
+                                        if (draggingTape && !drive.current_tape && !isDriveBusyStatus(drive.status) && !activeJob) {
                                             handleTapeMove(draggingTape.barcode, 'drive', i);
+                                            setDraggingTape(null);
+                                        } else if (draggingTape) {
+                                            showToast(activeJob ? 'Cannot move tapes while a job is active' : `Drive ${drive.id} is busy or occupied`, 'warning');
                                             setDraggingTape(null);
                                         }
                                     }}
@@ -773,7 +836,7 @@ export default function DashboardPage() {
                                                     }
                                                 });
                                             }}
-                                            disabled={drive.status === 'busy' || !drive.current_tape}
+                                            disabled={isDriveBusyStatus(drive.status) || !drive.current_tape}
                                             className="flex-1 py-1.5 bg-[#27272a] hover:bg-[#3f3f46] text-[#d4d4d8] hover:text-white rounded text-[9px] font-bold uppercase tracking-wider flex items-center justify-center gap-1 disabled:opacity-30 disabled:cursor-not-allowed"
                                             title="Unload Tape to Slot"
                                         >
@@ -784,16 +847,17 @@ export default function DashboardPage() {
                                             type="button"
                                             onClick={(e) => {
                                                 e.stopPropagation();
+                                                const driveTape = tapes.find(t => t.barcode === drive.current_tape);
                                                 setEraseModal({
                                                     isOpen: true,
                                                     barcode: drive.current_tape || '',
                                                     drive: i,
-                                                    mode: 'quick',
                                                     isBulk: false,
-                                                    barcodes: []
+                                                    barcodes: [],
+                                                    wormLocked: Boolean(driveTape?.worm_lock)
                                                 });
                                             }}
-                                            disabled={drive.status === 'busy' || !drive.current_tape}
+                                            disabled={isDriveBusyStatus(drive.status) || !drive.current_tape}
                                             className="flex-1 py-1.5 bg-destructive/15 hover:bg-destructive border border-destructive/30 text-destructive-text hover:text-white rounded text-[9px] font-bold uppercase tracking-wider flex items-center justify-center gap-1 disabled:opacity-30 disabled:cursor-not-allowed"
                                             title="Erase/Format Tape"
                                         >
@@ -995,9 +1059,9 @@ export default function DashboardPage() {
                                         isOpen: true,
                                         barcode: '',
                                         drive: 0,
-                                        mode: 'quick',
                                         isBulk: true,
-                                        barcodes: [...selectedBarcodes]
+                                        barcodes: [...selectedBarcodes],
+                                        wormLocked: false
                                     });
                                 }}
                                 className="px-4 py-1.5 bg-destructive/10 hover:bg-destructive text-destructive hover:text-white border border-destructive/30 rounded-full text-[10px] font-bold uppercase tracking-widest transition-all flex items-center gap-1.5"
@@ -1017,117 +1081,21 @@ export default function DashboardPage() {
                 </div>
             )}
 
-            {/* Erase Mode Selection Modal */}
-            <Modal
+            <EraseTapeModal
                 isOpen={eraseModal.isOpen}
                 onClose={() => setEraseModal(prev => ({ ...prev, isOpen: false }))}
-                ariaLabel={eraseModal.isBulk ? `Erase ${eraseModal.barcodes.length} Tapes` : `Erase ${eraseModal.barcode}`}
-                className="bg-black/70"
-                panelClassName="bg-[#121214] border border-[#27272a] rounded-lg w-full max-w-md shadow-2xl"
-            >
-                        <div className="p-4 border-b border-[#27272a]">
-                            <h3 className="text-white text-sm font-bold uppercase tracking-widest flex items-center gap-2">
-                                <AppIcon name="warning" className="text-destructive-text text-lg" />
-                                {eraseModal.isBulk ? `Erase ${eraseModal.barcodes.length} Tapes` : `Erase ${eraseModal.barcode}`}
-                            </h3>
-                        </div>
-                        <div className="p-4 space-y-3">
-                            <p className="text-[11px] text-[#a1a1aa] uppercase tracking-wider font-bold mb-2">Select Erase Mode</p>
-                            {([
-                                { value: 'quick' as const, label: 'Quick Erase', time: '~5 seconds', desc: 'Writes EOD marker at start of tape. Data not physically removed.', icon: 'bolt' },
-                                { value: 'format' as const, label: 'Reformat (LTFS)', time: '~30 seconds', desc: 'Reinitializes LTFS filesystem. Tape ready for immediate use.', icon: 'format_paint' },
-                                { value: 'secure' as const, label: 'Secure Erase', time: '4-10 hours', desc: 'Full physical overwrite. Forensically unrecoverable.', icon: 'shield_lock' },
-                            ]).map(opt => (
-                                <button
-                                    type="button"
-                                    key={opt.value}
-                                    onClick={() => setEraseModal(prev => ({ ...prev, mode: opt.value }))}
-                                    className={`w-full text-left p-3 rounded-md border transition-all ${eraseModal.mode === opt.value
-                                        ? 'border-primary bg-primary/10 text-white'
-                                        : 'border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:border-[#3f3f46]'
-                                        }`}
-                                >
-                                    <div className="flex items-center justify-between">
-                                        <div className="flex items-center gap-2">
-                                            <AppIcon name={opt.icon} className={`text-base ${eraseModal.mode === opt.value ? 'text-primary' : 'text-[#52525b]'}`} />
-                                            <span className="text-xs font-bold uppercase tracking-wider">{opt.label}</span>
-                                        </div>
-                                        <span className={`text-[10px] font-mono ${eraseModal.mode === opt.value ? 'text-primary' : 'text-[#52525b]'}`}>{opt.time}</span>
-                                    </div>
-                                    <p className="text-[10px] text-[#a1a1aa] mt-1 ml-7">{opt.desc}</p>
-                                </button>
-                            ))}
-                        </div>
-                        <div className="p-4 border-t border-[#27272a]">
-                            <p className="text-[10px] text-destructive font-mono mb-2">
-                                {eraseModal.isBulk
-                                    ? `Type BULK_WIPE to confirm erasing ${eraseModal.barcodes.length} tapes.`
-                                    : `Type the barcode "${eraseModal.barcode}" to confirm.`
-                                }
-                            </p>
-                            <form onSubmit={async (e) => {
-                                e.preventDefault();
-                                if (submittingErase) return;
-                                const input = (e.currentTarget.elements.namedItem('confirm') as HTMLInputElement).value;
-                                const expected = eraseModal.isBulk ? 'BULK_WIPE' : eraseModal.barcode;
-                                if (input !== expected) return;
-
-                                setSubmittingErase(true);
-                                try {
-                                    if (eraseModal.isBulk) {
-                                        const res = await api.post('/api/library/bulk-wipe', {
-                                            barcodes: eraseModal.barcodes,
-                                            confirmation: 'BULK_WIPE',
-                                            erase_mode: eraseModal.mode
-                                        });
-                                        if (res.success) {
-                                            setSelectedBarcodes([]);
-                                            setEraseModal(prev => ({ ...prev, isOpen: false }));
-                                            showToast('Bulk erase started.', 'success');
-                                        } else {
-                                            showToast(res.error || 'Bulk erase failed', 'error');
-                                        }
-                                    } else {
-                                        const res = await api.wipeTape(eraseModal.barcode, eraseModal.drive, eraseModal.mode);
-                                        if (res.success) {
-                                            setEraseModal(prev => ({ ...prev, isOpen: false }));
-                                            showToast(`Erase started for tape ${eraseModal.barcode}.`, 'success');
-                                        } else {
-                                            showToast(res.error || 'Erase failed', 'error');
-                                        }
-                                    }
-                                } catch (err: unknown) {
-                                    showToast('Erase failed: ' + getErrorMessage(err, 'Unknown error'), 'error');
-                                } finally {
-                                    setSubmittingErase(false);
-                                }
-                            }}>
-                                <div className="flex gap-2">
-                                    <input
-                                        name="confirm"
-                                        type="text"
-                                        placeholder={eraseModal.isBulk ? 'Type BULK_WIPE...' : 'Type barcode...'}
-                                        autoFocus
-                                        className="flex-1 bg-[#18181b] border border-[#27272a] rounded px-3 py-2 text-white text-xs font-mono placeholder:text-[#3f3f46] focus:outline-none focus:border-primary"
-                                    />
-                                    <button
-                                        type="submit"
-                                        disabled={submittingErase}
-                                        className="px-4 py-2 bg-destructive hover:bg-destructive/80 text-white rounded text-[10px] font-bold uppercase tracking-wider transition-colors disabled:opacity-50"
-                                    >
-                                        {submittingErase ? 'Working...' : 'Confirm'}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => setEraseModal(prev => ({ ...prev, isOpen: false }))}
-                                        className="px-3 py-2 text-[#a1a1aa] hover:text-white text-[10px] font-bold uppercase tracking-wider"
-                                    >
-                                        Cancel
-                                    </button>
-                                </div>
-                            </form>
-                        </div>
-            </Modal>
+                barcode={eraseModal.barcode}
+                barcodes={eraseModal.barcodes}
+                isBulk={eraseModal.isBulk}
+                drive={eraseModal.drive}
+                wormLocked={eraseModal.wormLocked}
+                onSuccess={() => {
+                    if (eraseModal.isBulk) {
+                        setSelectedBarcodes([]);
+                    }
+                    void fetchDashboardData(true);
+                }}
+            />
         </div>
     );
 }

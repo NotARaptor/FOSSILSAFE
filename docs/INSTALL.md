@@ -31,7 +31,7 @@ The bootstrap selects the first published, non-draft release returned by GitHub,
 )
 ```
 
-- **Version pinning:** Set `FOSSILSAFE_VERSION=1.0.1` (a leading `v` is stripped automatically).
+- **Version pinning:** Set `FOSSILSAFE_VERSION=1.1.0` (a leading `v` is stripped automatically).
 - **Custom repository fork:** Set `FOSSILSAFE_REPO=owner/repo` (default `NotARaptor/FOSSILSAFE`).
 - **Passing installer flags:** Pass `install.sh` flags directly as arguments to the downloaded script (preserving interactive TTY input unless `--non-interactive` is passed), for example:
   ```bash
@@ -46,7 +46,7 @@ The bootstrap selects the first published, non-draft release returned by GitHub,
 - **Dry-run verification (`FOSSILSAFE_DRY_RUN=1`):** Downloads the release tarball and `.sha256` file, validates checksum formatting and SHA-256 digest, checks archive paths for traversal, extracts into `/tmp/fossilsafe-get.*`, verifies `RELEASE_MANIFEST.json` and executable `install.sh`, and exits `0` without root privileges or installing anything:
   ```bash
   # From a source checkout with this version published on GitHub
-  FOSSILSAFE_DRY_RUN=1 FOSSILSAFE_VERSION=1.0.1 bash scripts/get-fossilsafe.sh
+  FOSSILSAFE_DRY_RUN=1 FOSSILSAFE_VERSION=1.1.0 bash scripts/get-fossilsafe.sh
   ```
 
 > **Note:** `get-fossilsafe.sh` cleans up its temporary `/tmp/fossilsafe-get.*` extraction directory automatically on exit via its `EXIT` trap after `./install.sh` finishes.
@@ -63,7 +63,7 @@ The example pins a published alpha. To install another version, check the [relea
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "${tmp_dir}"' EXIT
   cd "${tmp_dir}"
-  VERSION="1.0.1"
+  VERSION="1.1.0"
   curl -fLO "https://github.com/NotARaptor/FOSSILSAFE/releases/download/v${VERSION}/fossilsafe-${VERSION}.tar.gz"
   curl -fLO "https://github.com/NotARaptor/FOSSILSAFE/releases/download/v${VERSION}/fossilsafe-${VERSION}.tar.gz.sha256"
   sha256sum -c "fossilsafe-${VERSION}.tar.gz.sha256"
@@ -125,7 +125,8 @@ Unless `FOSSILSAFE_SKIP_APT=1` is set, `scripts/install.sh` installs:
 - **Conditional `mtx`:** Installed automatically when a SCSI medium changer is detected or `changer_path` is set in `config.json` (on Debian/Ubuntu the binary is installed at `/usr/sbin/mtx`, which may not be in non-root `PATH`).
 - **Headless mode:** Omits `nginx`, `openssl`, `certbot`, and `python3-certbot-nginx`.
 - **Source checkouts without `frontend/dist/`:** Additionally install `nodejs` and `npm`.
-- **Separate host utilities:** `gnupg` / `stenc` / `rclone` / `nfs-common` (if used) are **not** in `install.sh`'s `SYSTEM_PACKAGES` list and must be present on the host if required.
+- **Installed by `install.sh`:** `ffmpeg` (includes `ffprobe`, used as an external CLI for optional offline media indexing) and `stenc` (used as an external CLI for LTO hardware encryption) are included in `SYSTEM_PACKAGES`.
+- **Separate host utilities:** `gnupg` / `rclone` / `nfs-common` / `mediainfo` (optional fallback if used) are **not** in `install.sh`'s `SYSTEM_PACKAGES` list and must be present on the host if required.
 
 ### LTFS Tooling (`mkltfs`, `ltfs`, `ltfsck`)
 

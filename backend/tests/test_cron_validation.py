@@ -19,9 +19,12 @@ class CronValidationTests(unittest.TestCase):
     def test_invalid_cron_field_count(self):
         if _import_error:
             self.skipTest(f"Scheduler import failed: {_import_error}")
-        valid, error = BackupScheduler.validate_cron_expression("0 2 * * *")
-        self.assertFalse(valid)
-        self.assertIn("6 fields", error)
+        valid5, error5 = BackupScheduler.validate_cron_expression("0 2 * * *")
+        self.assertTrue(valid5)
+        self.assertIsNone(error5)
+        valid3, error3 = BackupScheduler.validate_cron_expression("0 2 *")
+        self.assertFalse(valid3)
+        self.assertIn("5 or 6 fields", error3)
 
     def test_invalid_cron_values(self):
         if _import_error:

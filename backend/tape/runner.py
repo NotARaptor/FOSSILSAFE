@@ -1,9 +1,12 @@
+import logging
 import subprocess
 import time
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -22,18 +25,23 @@ class CommandHistory:
     def __init__(self, limit: int = 50):
         self.limit = limit
         self.entries: List[Dict[str, object]] = []
+        self._lock = threading.Lock()
 
     def add(self, entry: Dict[str, object]) -> None:
-        self.entries.insert(0, entry)
-        if len(self.entries) > self.limit:
-            self.entries = self.entries[:self.limit]
+        with self._lock:
+            self.entries.insert(0, entry)
+            if len(self.entries) > self.limit:
+                self.entries = self.entries[:self.limit]
 
     def to_list(self) -> List[Dict[str, object]]:
-        return list(self.entries)
+        with self._lock:
+            return list(self.entries)
 
     def to_list_redacted(self) -> List[Dict[str, object]]:
         redacted_entries = []
-        for entry in self.entries:
+        with self._lock:
+            snapshot = list(self.entries)
+        for entry in snapshot:
             sanitized = dict(entry)
             command = sanitized.get("command")
             if isinstance(command, list):
@@ -146,6 +154,7 @@ class TapeCommandRunner:
         self.history = history or CommandHistory(limit=50)
         self.log_callback = log_callback
         self._backoff_state: Dict[str, Dict[str, float]] = {}
+        self._backoff_lock = threading.Lock()
         self.retry_policy = {
             "mtx_status": 3,
             "mtx_inquiry": 3,
@@ -178,7 +187,8 @@ class TapeCommandRunner:
         return "unknown", (stderr or stdout or "").strip() or "Command failed"
 
     def _apply_backoff(self, key: str) -> None:
-        state = self._backoff_state.get(key)
+        with self._backoff_lock:
+            state = dict(self._backoff_state.get(key) or {})
         if not state:
             return
         delay = state.get("delay", 0)
@@ -189,13 +199,14 @@ class TapeCommandRunner:
             time.sleep(remaining)
 
     def _record_backoff(self, key: str, success: bool) -> None:
-        if success:
-            self._backoff_state.pop(key, None)
-            return
-        state = self._backoff_state.get(key, {"delay": 0, "last": 0})
-        delay = state["delay"] or 1
-        delay = min(delay * 2, 30)
-        self._backoff_state[key] = {"delay": delay, "last": time.time()}
+        with self._backoff_lock:
+            if success:
+                self._backoff_state.pop(key, None)
+                return
+            state = self._backoff_state.get(key, {"delay": 0, "last": 0})
+            delay = state["delay"] or 1
+            delay = min(delay * 2, 30)
+            self._backoff_state[key] = {"delay": delay, "last": time.time()}
 
     def _emit_log(self, entry: Dict[str, object]) -> None:
         if not self.log_callback:
@@ -283,7 +294,7 @@ class TapeCommandRunner:
                     lock.acquire()
                     # self._log(f"Thread {thread_id} acquired lock for {name or command[0]}")
                 else:
-                    self._log(f"Warning: lock object for {name or command[0]} does not have acquire() method", 'warning')
+                    logger.warning("Lock object for %s does not have acquire() method", name or command[0])
 
             try:
                 result = subprocess.run(
@@ -298,8 +309,10 @@ class TapeCommandRunner:
                 returncode = result.returncode
             except subprocess.TimeoutExpired as exc:
                 timed_out = True
-                stdout = (exc.stdout or "")
-                stderr = (exc.stderr or "")
+                raw_out = exc.stdout or ""
+                raw_err = exc.stderr or ""
+                stdout = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, (bytes, bytearray)) else str(raw_out)
+                stderr = raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, (bytes, bytearray)) else str(raw_err)
                 returncode = 124
             finally:
                 if lock:

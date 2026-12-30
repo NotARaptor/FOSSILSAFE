@@ -51,7 +51,7 @@ def test_verify_single_tape_success(service, mock_db, mock_tape_controller, tmp_
     assert report['files_missing'] == 0
     assert report['files_failed'] == 0
     assert report['bytes_checked'] == 1024
-    mock_tape_controller.load_tape.assert_called_once_with('TAPE001')
+    mock_tape_controller.load_tape.assert_called_once_with('TAPE001', 0)
     mock_tape_controller.mount_ltfs.assert_called_once()
     mock_tape_controller.unmount_ltfs.assert_called_once()
     mock_tape_controller.unload_tape.assert_called_once()

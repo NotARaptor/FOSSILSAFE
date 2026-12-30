@@ -64,11 +64,26 @@ class DiagnosticService:
 
     def run_health_check(self) -> Dict:
         """Run a quick system health check."""
-        results = {'timestamp': now_utc_iso(), 'checks': []}
+        from backend.worker.daemon import get_worker_mode
+        results = {
+            'timestamp': now_utc_iso(),
+            'checks': [],
+            'worker_mode': get_worker_mode(),
+            'state_backend': (os.environ.get('FOSSILSAFE_STATE_BACKEND') or 'sqlite').strip().lower(),
+        }
         
         # Library
+        from backend.drive_reservations import drive_reservations
         if self.library_manager:
             for lib_id, controller in self.library_manager.controllers.items():
+                res = drive_reservations.get_reservation(0, library_id=lib_id)
+                if res:
+                    results['checks'].append({
+                        'name': f'Tape Library ({lib_id})',
+                        'status': 'pass',
+                        'message': f"Busy ({res.get('owner_type')} #{res.get('owner_id')}); skipped active probe"
+                    })
+                    continue
                 try:
                     online = controller.is_online()
                     results['checks'].append({
@@ -79,15 +94,24 @@ class DiagnosticService:
                 except Exception as e:
                     results['checks'].append({'name': f'Tape Library ({lib_id})', 'status': 'fail', 'message': str(e)})
         else:
-            try:
-                online = self.tape_controller.is_online()
+            lib_id = getattr(self.tape_controller, 'library_id', None) or 'default'
+            res = drive_reservations.get_reservation(0, library_id=lib_id)
+            if res:
                 results['checks'].append({
-                    'name': 'Tape Library', 
-                    'status': 'pass' if online else 'fail', 
-                    'message': 'Online' if online else 'Offline'
+                    'name': 'Tape Library',
+                    'status': 'pass',
+                    'message': f"Busy ({res.get('owner_type')} #{res.get('owner_id')}); skipped active probe"
                 })
-            except Exception as e:
-                results['checks'].append({'name': 'Tape Library', 'status': 'fail', 'message': str(e)})
+            else:
+                try:
+                    online = self.tape_controller.is_online()
+                    results['checks'].append({
+                        'name': 'Tape Library',
+                        'status': 'pass' if online else 'fail',
+                        'message': 'Online' if online else 'Offline'
+                    })
+                except Exception as e:
+                    results['checks'].append({'name': 'Tape Library', 'status': 'fail', 'message': str(e)})
         
         # CPU/Load
         try:
@@ -179,9 +203,10 @@ class DiagnosticService:
             results['overall'] = 'warning'
 
         if save_to_db:
-            # Create report files
+            # Create report files under data_dir (never PrivateTmp /tmp)
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            reports_dir = os.path.join(tempfile.gettempdir(), 'fossilsafe_reports')
+            from backend.config_store import get_data_dir
+            reports_dir = os.path.join(get_data_dir(), 'diagnostics')
             os.makedirs(reports_dir, exist_ok=True)
             
             json_path = os.path.join(reports_dir, f'selftest_{timestamp}.json')
@@ -251,6 +276,7 @@ class DiagnosticService:
                 'status': 'fail',
                 'message': str(e)
             })
+            result['overall'] = 'fail'
             return result
 
         # Test decompression
@@ -271,13 +297,16 @@ class DiagnosticService:
                     'status': 'fail',
                     'message': 'Data corruption detected'
                 })
+                result['overall'] = 'fail'
         except Exception as e:
             result['checks'].append({
                 'name': 'Decompression Verify',
                 'status': 'fail',
                 'message': str(e)
             })
+            result['overall'] = 'fail'
 
+        result.setdefault('overall', 'pass')
         return result
 
     def run_backup_selftest(self) -> Dict[str, object]:

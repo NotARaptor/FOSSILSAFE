@@ -434,7 +434,7 @@ def test_packaging_systemd_unit_and_installer_scripts():
     assert "-/var/log/fossilsafe" in content
     assert "-/mnt/fossilsafe" in content
     assert "-/mnt/ltfs" in content
-    assert "-/etc/fossilsafe" in content
+    assert "-/etc/fossilsafe" not in content
 
     tokens = set(re.findall(r"\{\{[A-Z0-9_]+\}\}", content))
     install_sh = (repo_root / "scripts" / "install.sh").read_text()

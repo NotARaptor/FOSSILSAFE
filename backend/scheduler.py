@@ -47,28 +47,23 @@ class BackupScheduler:
     @staticmethod
     def validate_cron_expression(expression: str) -> tuple:
         """
-        Validate a cron expression.
-        Expects 6 fields: second minute hour day month day_of_week
+        Validate a 5- or 6-field cron expression.
         Returns (valid, error_message).
         """
-        parts = expression.strip().split()
-        if len(parts) != 6:
-            return False, f"Cron expression must have 6 fields, got {len(parts)}"
-        
-        field_names = ['second', 'minute', 'hour', 'day', 'month', 'day_of_week']
-        field_ranges = [
-            (0, 59),  # second
-            (0, 59),  # minute
-            (0, 23),  # hour
-            (1, 31),  # day
-            (1, 12),  # month
-            (0, 6),   # day_of_week (0=Sunday)
-        ]
-        
-        for i, (part, name, (min_val, max_val)) in enumerate(zip(parts, field_names, field_ranges)):
-            if part == '*':
+        parts = str(expression or '').strip().split()
+        if len(parts) not in (5, 6):
+            return False, f"Cron expression must have 5 or 6 fields, got {len(parts)}"
+
+        if len(parts) == 5:
+            field_names = ['minute', 'hour', 'day', 'month', 'day_of_week']
+            field_ranges = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 6)]
+        else:
+            field_names = ['second', 'minute', 'hour', 'day', 'month', 'day_of_week']
+            field_ranges = [(0, 59), (0, 59), (0, 23), (1, 31), (1, 12), (0, 6)]
+
+        for part, name, (min_val, max_val) in zip(parts, field_names, field_ranges):
+            if part == '*' or part.startswith('*/'):
                 continue
-            # Handle ranges like "1-5" or lists like "1,3,5"
             for segment in part.replace('-', ',').split(','):
                 if not segment:
                     continue
@@ -77,26 +72,15 @@ class BackupScheduler:
                     if val < min_val or val > max_val:
                         return False, f"Invalid {name}: {val} (must be {min_val}-{max_val})"
                 except ValueError:
-                    # Could be a valid expression like "MON" for day_of_week, skip for now
                     pass
-        
-        # Final validation with APScheduler
+
         try:
-            CronTrigger.from_crontab(' '.join(parts[1:]))  # APScheduler uses 5-field format (no seconds)
+            trigger = BackupScheduler._build_cron_trigger(expression)
+            if not trigger:
+                return False, "Unsupported cron expression"
         except Exception as e:
-            # Try the full 6-field version
-            try:
-                CronTrigger(
-                    second=parts[0],
-                    minute=parts[1],
-                    hour=parts[2],
-                    day=parts[3],
-                    month=parts[4],
-                    day_of_week=parts[5]
-                )
-            except Exception as e2:
-                return False, f"Invalid cron expression: {e2}"
-        
+            return False, f"Invalid cron expression: {e}"
+
         return True, None
 
     def start(self):
@@ -318,6 +302,7 @@ class BackupScheduler:
                     encryption=schedule.get('encryption', 'none'),
                     backup_mode=schedule.get('backup_mode', 'full'),
                     archival_policy=effective_policy,
+                    bandwidth_limit_mibps=schedule.get('bandwidth_limit_mibps'),
                 )
                 self.db.update_schedule_last_run(schedule_id)
             
@@ -325,10 +310,11 @@ class BackupScheduler:
             job = self.db.get_job(job_id)
             success, issues = self.backup_engine.preflight_check(job)
             if not success:
+                reason = ', '.join(issues)
                 logger.error(f"Preflight check failed for schedule {schedule_id}: {issues}")
-                self.db.log_entry('error', 'schedule', 
-                    f"Scheduled backup {schedule_id} failed preflight: {', '.join(issues)}")
-                self.db.update_job_status(job_id, 'failed')
+                self.db.log_entry('error', 'schedule',
+                    f"Scheduled backup {schedule_id} failed preflight: {reason}")
+                self.db.update_job_status(job_id, 'failed', message=f"Preflight failed: {reason}", error=reason)
                 return
             
             logger.info(f"Starting scheduled job {job_id} for schedule {schedule_id}")
@@ -343,8 +329,11 @@ class BackupScheduler:
             
         except Exception as e:
             logger.exception(f"Failed to execute scheduled backup {schedule_id}")
-            self.db.log_entry('error', 'schedule', 
+            self.db.log_entry('error', 'schedule',
                 f"Scheduled backup {schedule_id} failed: {e}")
+        finally:
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
     
     def get_next_run(self, schedule_id: int) -> Optional[datetime]:
         """Get the next scheduled run time for a schedule"""
@@ -419,7 +408,7 @@ class BackupScheduler:
             return False
 
     def _schedule_system_tasks(self):
-        """Schedule periodic system tasks like catalog sync."""
+        """Schedule periodic system tasks like catalog sync, one-shot job dispatch, and retention pruning."""
         interval_hours = int(self.db.get_setting('catalog_sync_interval_hours', 24)) if hasattr(self.db, 'get_setting') else 24
         if interval_hours > 0:
             logger.info(f"Scheduling periodic catalog sync every {interval_hours} hours")
@@ -430,6 +419,92 @@ class BackupScheduler:
                 id='system_catalog_sync',
                 replace_existing=True
             )
+        self.scheduler.add_job(
+            self._execute_due_scheduled_jobs,
+            'interval',
+            seconds=60,
+            id='system_oneshot_dispatch',
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self._execute_retention_pruning,
+            'interval',
+            hours=24,
+            id='system_retention_pruning',
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self._execute_gfs_retention_check,
+            'interval',
+            hours=24,
+            id='system_gfs_retention',
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self._execute_age_based_auto_verify,
+            'interval',
+            hours=24,
+            id='system_age_auto_verify',
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self._execute_weekly_digest,
+            'interval',
+            days=7,
+            id='system_weekly_digest',
+            replace_existing=True,
+        )
+
+    def _execute_due_scheduled_jobs(self):
+        """Poll and start one-shot jobs whose scheduled_time has arrived."""
+        try:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            pending_jobs = self.db.get_all_jobs(limit=200) if hasattr(self.db, 'get_all_jobs') else []
+            for job in pending_jobs:
+                sched_time = job.get('scheduled_time')
+                if not sched_time or job.get('status') not in ('pending', 'queued', 'scheduled'):
+                    continue
+                try:
+                    raw_ts = str(sched_time).strip()
+                    if raw_ts.endswith('Z'):
+                        raw_ts = raw_ts[:-1] + '+00:00'
+                    due_dt = datetime.fromisoformat(raw_ts)
+                    if due_dt.tzinfo is None:
+                        due_dt = due_dt.replace(tzinfo=timezone.utc)
+                    if due_dt.astimezone(timezone.utc) > datetime.now(timezone.utc):
+                        continue
+                except (ValueError, TypeError):
+                    continue
+                jid = job.get('id')
+                if jid is None:
+                    continue
+                self.db.update_job_info(jid, {'scheduled_time': None})
+                self.db.update_job_status(jid, 'queued', message=f"Dispatched scheduled job (due {now_iso})")
+                import threading
+                threading.Thread(
+                    target=self.backup_engine.start_backup_job,
+                    args=(jid,),
+                    daemon=True,
+                ).start()
+        except Exception as e:
+            logger.exception(f"One-shot scheduled job dispatch error: {e}")
+        finally:
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
+
+    def _execute_retention_pruning(self):
+        """Prune expired operational logs, alerts, diagnostic bundles, and temporary LTFS dumps."""
+        try:
+            retention_days = int(self.db.get_setting('log_retention_days', 30)) if hasattr(self.db, 'get_setting') else 30
+            if hasattr(self.db, 'prune_operational_data'):
+                pruned = self.db.prune_operational_data(retention_days=retention_days)
+                if pruned:
+                    logger.info(f"Retention pruning removed {pruned} expired record(s)")
+        except Exception as e:
+            logger.warning(f"Retention pruning error: {e}")
+        finally:
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
 
     def _execute_catalog_sync(self):
         """Execute periodic catalog sync to cloud."""
@@ -459,3 +534,91 @@ class BackupScheduler:
         except Exception as e:
             logger.exception("Failed in periodic catalog sync")
             self.db.log_entry('error', 'system', f"Periodic catalog sync error: {e}")
+        finally:
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
+
+    def _execute_gfs_retention_check(self):
+        """Non-destructively evaluate GFS retention when rolling_backup_enabled is true."""
+        try:
+            if not self.db.get_bool_setting('rolling_backup_enabled', False):
+                return
+            from backend.rolling_backup import RollingBackupEngine
+            res = RollingBackupEngine(self.db).evaluate_retention(apply=True)
+            if res.get('transitioned_to_reclaimable'):
+                logger.info(
+                    "GFS retention marked %d tape(s) reclaimable: %s",
+                    len(res['transitioned_to_reclaimable']),
+                    ", ".join(res['transitioned_to_reclaimable']),
+                )
+        except Exception as exc:
+            logger.warning("GFS retention check error: %s", exc)
+        finally:
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
+
+    def _select_tapes_due_for_verification(self, max_age_days: int) -> List[str]:
+        """Return barcodes whose last_verified_at is missing or older than max_age_days."""
+        from datetime import timedelta
+        if max_age_days <= 0:
+            return []
+        cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+        due: List[str] = []
+        for tape in self.db.get_tape_inventory() or []:
+            if tape.get('is_cleaning_tape'):
+                continue
+            status = (tape.get('status') or '').lower()
+            if status not in ('available', 'online', 'full'):
+                continue
+            if tape.get('reserved_by_job'):
+                continue
+            last_ver = tape.get('last_verified_at')
+            if not last_ver:
+                due.append(tape['barcode'])
+                continue
+            try:
+                raw = str(last_ver).replace('Z', '+00:00')
+                dt = datetime.fromisoformat(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt.astimezone(timezone.utc) <= cutoff:
+                    due.append(tape['barcode'])
+            except (TypeError, ValueError):
+                due.append(tape['barcode'])
+        return due
+
+    def _execute_age_based_auto_verify(self):
+        """Trigger periodic verification for tapes older than verify_max_age_days."""
+        try:
+            max_age = int(self.db.get_setting('verify_max_age_days', 0) or 0)
+            if max_age <= 0 or not self.verification_service:
+                return
+            due = self._select_tapes_due_for_verification(max_age)
+            if not due:
+                return
+            job_id = self.db.create_job(
+                name=f"Auto-Verify ({len(due)} tape(s))",
+                job_type='verification',
+                tapes=due,
+                verify=True,
+            )
+            self.verification_service.start_verification_job(due, job_id)
+        except Exception as exc:
+            logger.warning("Age-based auto-verify error: %s", exc)
+        finally:
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()
+
+    def _execute_weekly_digest(self):
+        """Send weekly summary digest notification when weekly_digest_enabled is true."""
+        try:
+            if not self.db.get_bool_setting('weekly_digest_enabled', False):
+                return
+            from backend.notifications.manager import build_weekly_digest, notification_manager
+            digest = build_weekly_digest(self.db)
+            notification_manager.send_notification('weekly_digest', digest)
+        except Exception as exc:
+            logger.warning("Weekly digest error: %s", exc)
+        finally:
+            if hasattr(self.db, 'release_connection'):
+                self.db.release_connection()

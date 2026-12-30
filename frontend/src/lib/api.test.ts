@@ -15,6 +15,7 @@ function mockJsonResponse(body: unknown, ok = true) {
 describe('ApiClient', () => {
     beforeEach(() => {
         vi.clearAllMocks()
+        api.clearCsrfToken()
         const localStorageMock = (() => {
             let store: Record<string, string> = {}
             return {
@@ -79,6 +80,68 @@ describe('ApiClient', () => {
                 method: 'POST',
                 body: JSON.stringify({ confirmation: 'TAPE01', drive: 0, erase_mode: 'quick' })
             }))
+        })
+    })
+
+    describe('getTapes deduplication and new R2/R3 endpoints', () => {
+        it('deduplicates concurrent in-flight getTapes requests', async () => {
+            let resolveFetch!: (res: Response) => void
+            vi.mocked(fetch).mockImplementationOnce(
+                () => new Promise<Response>((resolve) => { resolveFetch = resolve })
+            )
+
+            const p1 = api.getTapes()
+            const p2 = api.getTapes()
+            expect(fetch).toHaveBeenCalledTimes(1)
+
+            resolveFetch(mockJsonResponse({
+                success: true,
+                tapes: [{ barcode: 'A001L6', status: 'available', location_type: 'slot', slot: 2 }]
+            }) as unknown as Response)
+
+            const [r1, r2] = await Promise.all([p1, p2])
+            expect(r1.success).toBe(true)
+            expect(r2.data?.tapes[0].slot_number).toBe(2)
+
+            vi.mocked(fetch).mockResolvedValueOnce(
+                mockJsonResponse({ success: true, tapes: [] }) as unknown as Response
+            )
+            await api.getTapes()
+            expect(fetch).toHaveBeenCalledTimes(2)
+        })
+
+        it('calls maintenance, config import, reclaim, force-unload, and paginated restore endpoints', async () => {
+            vi.mocked(fetch)
+                .mockResolvedValueOnce(mockJsonResponse({ success: true, windows: [] }) as unknown as Response)
+                .mockResolvedValueOnce(mockJsonResponse({ csrf_token: 'csrf-4' }) as unknown as Response)
+                .mockResolvedValueOnce(mockJsonResponse({ success: true, window_id: 9 }) as unknown as Response)
+                .mockResolvedValueOnce(mockJsonResponse({ success: true, imported: ['settings'] }) as unknown as Response)
+                .mockResolvedValueOnce(mockJsonResponse({ success: true, candidates: [{ barcode: 'T1', utilization_percent: 12 }] }) as unknown as Response)
+                .mockResolvedValueOnce(mockJsonResponse({ success: true, job_id: 44 }) as unknown as Response)
+                .mockResolvedValueOnce(mockJsonResponse({ success: true, job_id: 55 }) as unknown as Response)
+                .mockResolvedValueOnce(mockJsonResponse({ success: true, jobs: [], total: 10, limit: 25, offset: 25 }) as unknown as Response)
+
+            const winList = await api.getMaintenanceWindows()
+            expect(winList.success).toBe(true)
+
+            const addWin = await api.addMaintenanceWindow({ name: 'Nightly', start_time: '01:00', end_time: '03:00', recurring: true, days: [0] })
+            expect(addWin.data?.window_id).toBe(9)
+
+            const imp = await api.importConfig({ version: '1.0', settings: {} })
+            expect(imp.data?.imported).toEqual(['settings'])
+
+            const cand = await api.getReclaimCandidates(40, 20)
+            expect(cand.data?.candidates[0].barcode).toBe('T1')
+
+            const reclaim = await api.startReclaimJob(['T1'], 'T2')
+            expect(reclaim.data?.job_id).toBe(44)
+
+            const force = await api.forceUnloadTape(0, 3)
+            expect(force.data?.job_id).toBe(55)
+
+            const rst = await api.getRestoreJobs(25, 25)
+            expect(rst.data?.total).toBe(10)
+            expect(fetch).toHaveBeenLastCalledWith('/api/restore/jobs?limit=25&offset=25', expect.any(Object))
         })
     })
 })

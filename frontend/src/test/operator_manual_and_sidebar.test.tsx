@@ -141,7 +141,7 @@ describe('Sidebar overflow fix, Operator Manual, and Archive copy closure', () =
             </MemoryRouter>
         );
         fireEvent.change(screen.getByLabelText(/Schedule Name/i), { target: { value: 'Archive Sched' } });
-        fireEvent.change(await screen.findByLabelText(/Source \(SMB Supported\)/i), { target: { value: '1' } });
+        fireEvent.change(await screen.findByLabelText(/^Source$/i), { target: { value: '1' } });
         fireEvent.change(screen.getByLabelText(/Job Type/i), { target: { value: 'archive' } });
         expect(screen.getByText(/Archive Policy & Fail-Closed Retention/i)).toBeInTheDocument();
         expect(screen.getByRole('button', { name: /^Create Schedule$/i })).toBeDisabled();

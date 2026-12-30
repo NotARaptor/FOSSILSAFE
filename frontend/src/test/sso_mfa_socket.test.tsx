@@ -140,7 +140,7 @@ describe('SSO/MFA AuthContext and cookie-only SocketProvider', () => {
     expect(ioMock).not.toHaveBeenCalled()
 
     // Invalid code stays on 2FA screen and shows error without clearing session
-    const input = screen.getByLabelText('Authenticator Code')
+    const input = screen.getByLabelText('Authenticator or Recovery Code')
     fireEvent.change(input, { target: { value: '999999' } })
     fireEvent.click(screen.getByRole('button', { name: 'Verify 2FA' }))
     await screen.findByText('Invalid 2FA code')
