@@ -47,6 +47,11 @@ export interface Job {
     error?: string
     error_message?: string
     status_message?: string
+    progress_state?: string
+    metadata?: Record<string, unknown> | string
+    is_restore_record?: boolean
+    restore_id?: number
+    destination?: string
 }
 
 export interface Tape {
@@ -140,6 +145,7 @@ export interface Drive {
     current_tape?: string
     head_hours?: number
     cleaning_needed?: boolean
+    active_operation?: string
 }
 
 export interface VerificationReport {
@@ -681,6 +687,8 @@ export class ApiClient {
             jobs: Job[]
             total?: number
             counts?: { active: number; history: number; all: number }
+            active_restores?: number
+            restore_total?: number
             limit?: number
             offset?: number
         }>(`/api/jobs?${params.toString()}`)
@@ -1133,6 +1141,7 @@ export class ApiClient {
                 current_tape?: string;
                 head_hours?: number;
                 cleaning_needed?: boolean;
+                active_operation?: string;
             }>
         }>('/api/drive/health')
     }

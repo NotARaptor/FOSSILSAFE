@@ -15,42 +15,77 @@ export function VerifiedMovePanel() {
     const [entries, setEntries] = useState<MoveEntry[]>([])
     const [paused, setPaused] = useState(false)
     const [enabled, setEnabled] = useState(false)
+    const [busy, setBusy] = useState(false)
     const [msg, setMsg] = useState<string | null>(null)
+    const [error, setError] = useState<string | null>(null)
 
     const load = async () => {
-        const res = await api.listMoveQuarantine()
-        if (res.success && res.data) {
-            setEntries((res.data.entries || []) as unknown as MoveEntry[])
-            setPaused(Boolean(res.data.purge_paused))
-            setEnabled(Boolean(res.data.allow_verified_move))
+        try {
+            const res = await api.listMoveQuarantine()
+            if (res.success && res.data) {
+                setEntries((res.data.entries || []) as unknown as MoveEntry[])
+                setPaused(Boolean(res.data.purge_paused))
+                setEnabled(Boolean(res.data.allow_verified_move))
+                setError(null)
+            } else {
+                setError(res.error || 'Failed to load Verified Move quarantine queue')
+            }
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to load quarantine queue')
         }
     }
 
     useEffect(() => {
         let active = true
         api.listMoveQuarantine().then((res) => {
-            if (!active || !res.success || !res.data) return
+            if (!active) return
+            if (!res.success || !res.data) {
+                setError(res.error || 'Failed to load Verified Move quarantine queue')
+                return
+            }
             setEntries((res.data.entries || []) as unknown as MoveEntry[])
             setPaused(Boolean(res.data.purge_paused))
             setEnabled(Boolean(res.data.allow_verified_move))
-        }).catch(() => {})
+        }).catch((err) => {
+            if (active) setError(err instanceof Error ? err.message : 'Failed to load quarantine queue')
+        })
         return () => {
             active = false
         }
     }, [])
 
     const togglePause = async () => {
-        const res = paused ? await api.resumeMovePurge() : await api.pauseMovePurge()
-        if (res.success) {
-            setMsg(paused ? 'Verified Move purging resumed.' : 'Verified Move purging paused.')
-            await load()
+        if (busy) return
+        setBusy(true)
+        setError(null)
+        try {
+            const res = paused ? await api.resumeMovePurge() : await api.pauseMovePurge()
+            if (res.success) {
+                setMsg(paused ? 'Verified Move purging resumed.' : 'Verified Move purging paused.')
+                await load()
+            } else {
+                setError(res.error || 'Failed to toggle purge state')
+            }
+        } finally {
+            setBusy(false)
         }
     }
 
     const rollback = async (id: number) => {
-        const res = await api.rollbackMoveEntry(id)
-        setMsg(res.success ? `Rolled back entry #${id}.` : res.error || 'Rollback failed')
-        await load()
+        if (busy) return
+        setBusy(true)
+        setError(null)
+        try {
+            const res = await api.rollbackMoveEntry(id)
+            if (res.success) {
+                setMsg(`Rolled back entry #${id}.`)
+            } else {
+                setError(res.error || 'Rollback failed')
+            }
+            await load()
+        } finally {
+            setBusy(false)
+        }
     }
 
     return (
@@ -63,7 +98,7 @@ export function VerifiedMovePanel() {
                         {enabled ? 'Opt-In Enabled' : 'Disabled (Safe Default)'}
                     </span>
                 </div>
-                <button type="button" onClick={togglePause} className="flex items-center gap-1.5 rounded border border-zinc-700 px-3 py-1 text-xs text-zinc-200 hover:bg-zinc-800">
+                <button type="button" disabled={busy} onClick={togglePause} className="flex items-center gap-1.5 rounded border border-zinc-700 px-3 py-1 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50">
                     {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
                     {paused ? 'Resume Purging' : 'Pause Purging'}
                 </button>
@@ -72,6 +107,7 @@ export function VerifiedMovePanel() {
                 Automatic source deletion stays disabled by default and is strictly refused on SMB, CIFS, NFS, SSH, rsync, S3, and B2 sources.
             </p>
             {msg && <div className="rounded border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200">{msg}</div>}
+            {error && <div className="rounded border border-red-800 bg-red-950/40 px-3 py-1.5 text-xs text-red-300">{error}</div>}
             <div className="overflow-x-auto rounded border border-zinc-800">
                 <table className="w-full text-left text-xs">
                     <thead className="bg-zinc-800/70 text-zinc-300">
@@ -97,7 +133,7 @@ export function VerifiedMovePanel() {
                                     <td className="px-3 py-1.5">{e.grace_remaining_seconds != null ? `${Math.ceil(e.grace_remaining_seconds / 3600)}h` : '—'}</td>
                                     <td className="px-3 py-1.5">
                                         {e.state === 'QUARANTINED_GRACE_WAIT' && (
-                                            <button type="button" onClick={() => rollback(e.id)} className="flex items-center gap-1 rounded bg-zinc-800 px-2 py-1 hover:bg-zinc-700">
+                                            <button type="button" disabled={busy} onClick={() => rollback(e.id)} className="flex items-center gap-1 rounded bg-zinc-800 px-2 py-1 hover:bg-zinc-700 disabled:opacity-50">
                                                 <RotateCcw className="h-3 w-3" /> Rollback
                                             </button>
                                         )}

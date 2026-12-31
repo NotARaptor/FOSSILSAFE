@@ -300,6 +300,7 @@ class VerificationService:
             library_manager=self.library_manager,
             detail=barcode,
             existing_reservation_owner=owner_id,
+            status_callback=lambda phase, msg, jid=job_id: self._set_verify_phase(jid, phase, msg),
         )
         try:
             self._log_job(job_id, "info", f"Loading tape {barcode} for verification")
@@ -368,6 +369,13 @@ class VerificationService:
 
                             report['files_checked'] += 1
                             report['bytes_checked'] += size
+                            if report['files_checked'] % 25 == 0 or report['files_checked'] == 1:
+                                self._set_verify_phase(
+                                    job_id,
+                                    'verifying',
+                                    f"Verifying {barcode}: {report['files_checked']} file(s) checked",
+                                    log=False,
+                                )
 
                             if expected is None:
                                 report['files_unverified'] += 1
@@ -454,6 +462,17 @@ class VerificationService:
                 self.db.add_job_log(job_id, level, message)
             except Exception as exc:
                 logger.debug(f"Failed to persist verification job log for job {job_id}: {exc}")
+
+    def _set_verify_phase(self, job_id: int, phase: str, message: str, log: bool = True) -> None:
+        """Persist verification phase/status_message and emit live Socket.IO progress."""
+        try:
+            if hasattr(self.db, 'update_job_info'):
+                self.db.update_job_info(job_id, progress_state=phase, status_message=message)
+        except Exception:
+            pass
+        if log:
+            self._log_job(job_id, "info", message)
+        self._emit_progress(job_id, message, None)
 
     def _emit_progress(self, job_id, message, percent):
         if self.socketio:

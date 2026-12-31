@@ -31,6 +31,29 @@ export function StagingHealthWidget({ job }: StagingHealthWidgetProps) {
         return `${mb.toFixed(1)} MB/s`;
     };
 
+    const hasTelemetry =
+        typeof job.buffer_health === 'number' ||
+        (typeof job.feeder_rate_bps === 'number' && job.feeder_rate_bps > 0) ||
+        (typeof job.ingest_rate_bps === 'number' && job.ingest_rate_bps > 0);
+
+    if (!hasTelemetry) {
+        return (
+            <div className="bg-[#121214] border border-[#27272a] rounded-md p-4 flex flex-col justify-between group h-full">
+                <div className="flex justify-between items-start mb-2">
+                    <span className="text-muted-foreground text-[10px] uppercase font-bold tracking-widest text-[#a1a1aa]">Pipeline Engine</span>
+                    <AppIcon name="database" className="text-[#52525b] text-xl" />
+                </div>
+                <div className="flex flex-col gap-1">
+                    <span className="text-sm font-bold text-zinc-300">Direct I/O</span>
+                    <span className="text-[10px] text-[#a1a1aa] font-mono uppercase tracking-wider">Streaming buffer inactive</span>
+                </div>
+                <div className="mt-3 w-full bg-[#1c1c1e] rounded-full h-1 overflow-hidden">
+                    <div className="bg-primary/50 h-full rounded-full animate-pulse" style={{ width: `100%` }}></div>
+                </div>
+            </div>
+        );
+    }
+
     const health = job.buffer_health || 0;
     const isUnderrun = health < 0.1 && job.status === 'running';
     const isOptimal = health > 0.4;

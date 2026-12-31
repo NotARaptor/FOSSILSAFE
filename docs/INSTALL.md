@@ -31,7 +31,7 @@ The bootstrap selects the first published, non-draft release returned by GitHub,
 )
 ```
 
-- **Version pinning:** Set `FOSSILSAFE_VERSION=1.1.0` (a leading `v` is stripped automatically).
+- **Version pinning:** Set `FOSSILSAFE_VERSION=1.1.1` (a leading `v` is stripped automatically).
 - **Custom repository fork:** Set `FOSSILSAFE_REPO=owner/repo` (default `NotARaptor/FOSSILSAFE`).
 - **Passing installer flags:** Pass `install.sh` flags directly as arguments to the downloaded script (preserving interactive TTY input unless `--non-interactive` is passed), for example:
   ```bash
@@ -46,7 +46,7 @@ The bootstrap selects the first published, non-draft release returned by GitHub,
 - **Dry-run verification (`FOSSILSAFE_DRY_RUN=1`):** Downloads the release tarball and `.sha256` file, validates checksum formatting and SHA-256 digest, checks archive paths for traversal, extracts into `/tmp/fossilsafe-get.*`, verifies `RELEASE_MANIFEST.json` and executable `install.sh`, and exits `0` without root privileges or installing anything:
   ```bash
   # From a source checkout with this version published on GitHub
-  FOSSILSAFE_DRY_RUN=1 FOSSILSAFE_VERSION=1.1.0 bash scripts/get-fossilsafe.sh
+  FOSSILSAFE_DRY_RUN=1 FOSSILSAFE_VERSION=1.1.1 bash scripts/get-fossilsafe.sh
   ```
 
 > **Note:** `get-fossilsafe.sh` cleans up its temporary `/tmp/fossilsafe-get.*` extraction directory automatically on exit via its `EXIT` trap after `./install.sh` finishes.
@@ -63,7 +63,7 @@ The example pins a published alpha. To install another version, check the [relea
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "${tmp_dir}"' EXIT
   cd "${tmp_dir}"
-  VERSION="1.1.0"
+  VERSION="1.1.1"
   curl -fLO "https://github.com/NotARaptor/FOSSILSAFE/releases/download/v${VERSION}/fossilsafe-${VERSION}.tar.gz"
   curl -fLO "https://github.com/NotARaptor/FOSSILSAFE/releases/download/v${VERSION}/fossilsafe-${VERSION}.tar.gz.sha256"
   sha256sum -c "fossilsafe-${VERSION}.tar.gz.sha256"

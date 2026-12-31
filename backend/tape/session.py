@@ -1,7 +1,7 @@
 """Managed context manager for acquiring, loading, mounting, and safely releasing tape drives."""
 
 import logging
-from typing import Optional
+from typing import Callable, Optional
 
 from backend.drive_reservations import drive_reservations
 
@@ -30,6 +30,7 @@ class TapeSession:
         load: bool = True,
         reserve: bool = True,
         existing_reservation_owner: Optional[object] = None,
+        status_callback: Optional[Callable[[str, str], None]] = None,
     ):
         self.base_controller = tape_controller
         self.library_manager = library_manager
@@ -43,6 +44,7 @@ class TapeSession:
         self.load = load
         self.reserve = reserve
         self.existing_reservation_owner = existing_reservation_owner
+        self.status_callback = status_callback
 
         self.controller = tape_controller
         self.library_id = getattr(tape_controller, "library_id", None) or "default"
@@ -52,7 +54,17 @@ class TapeSession:
         self.unmount_error: Optional[Exception] = None
         self.unload_error: Optional[Exception] = None
 
+    def _emit_phase(self, phase: str, message: str) -> None:
+        cb = self.status_callback
+        if cb is None:
+            return
+        try:
+            cb(phase, message)
+        except Exception as exc:
+            logger.debug("TapeSession status_callback failed (%s): %s", phase, exc)
+
     def mount_volume(self) -> str:
+        self._emit_phase("mounting", f"Mounting LTFS volume on {self.barcode} (drive {self.drive})...")
         try:
             mount_point = self.controller.mount_ltfs(self.barcode, self.drive)
         except TypeError:
@@ -89,6 +101,7 @@ class TapeSession:
 
         try:
             if self.load:
+                self._emit_phase("loading", f"Loading tape {self.barcode} into drive {self.drive}...")
                 try:
                     load_res = self.controller.load_tape(self.barcode, self.drive)
                 except TypeError:
@@ -107,6 +120,7 @@ class TapeSession:
     def _cleanup(self) -> None:
         unmount_ok = True
         if self.mount_point:
+            self._emit_phase("flushing_ltfs", f"Flushing LTFS index and unmounting {self.barcode}...")
             try:
                 res = self.controller.unmount_ltfs(self.mount_point, self.drive)
                 if res is False:
@@ -137,6 +151,7 @@ class TapeSession:
                 logger.warning("Skipping unload for %s: unmount failed (%s)", self.barcode, self.unmount_error)
 
         if self.loaded and unmount_ok:
+            self._emit_phase("unloading", f"Ejecting and unloading {self.barcode} from drive {self.drive}...")
             try:
                 should_eject = self.eject
                 if should_eject is None and hasattr(self.controller, "should_eject_after_job"):

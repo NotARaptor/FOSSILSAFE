@@ -428,6 +428,38 @@ class AdvancedRestoreEngine:
         logger.info(f"Tape {tape_barcode} confirmed ready for restore {restore_job_id}")
         return True
     
+    def _update_restore_phase(self, restore_job_id: int, phase: str, message: str) -> None:
+        """Persist restore phase/status_message in metadata and emit Socket.IO progress."""
+        try:
+            existing = self.db.get_restore_job(restore_job_id) or {} if hasattr(self.db, 'get_restore_job') else {}
+            meta = existing.get('metadata') or {}
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            meta['phase'] = phase
+            meta['status_message'] = message
+            if hasattr(self.db, 'update_restore_job'):
+                self.db.update_restore_job(restore_job_id, metadata=meta)
+        except Exception as exc:
+            logger.debug(f"Failed to persist restore phase for {restore_job_id}: {exc}")
+        try:
+            if getattr(self, 'socketio', None):
+                from backend.utils.socketio_auth import emit_authorized_socketio_event
+                emit_authorized_socketio_event(self.socketio, 'job_update', {
+                    'kind': 'restore',
+                    'restore_id': restore_job_id,
+                    'job_id': restore_job_id,
+                    'phase': phase,
+                    'status_message': message,
+                    'message': message,
+                })
+        except Exception:
+            pass
+
     def _restore_files_from_tape(self, restore_job_id: int,
                                  tape_barcode: str,
                                  files: List[Dict],
@@ -451,6 +483,7 @@ class AdvancedRestoreEngine:
             load=False,
             mount=False,
             existing_reservation_owner=restore_job_id,
+            status_callback=lambda phase, msg, rid=restore_job_id: self._update_restore_phase(rid, phase, msg),
         )
         with session:
             try:
@@ -490,8 +523,12 @@ class AdvancedRestoreEngine:
             job_compression_cache: Dict[int, str] = {}
 
             for file_record in files:
-                latest_job = self.db.get_restore_job(restore_job_id)
-                if latest_job and latest_job.get('status') == 'cancelled':
+                if hasattr(self.db, 'get_restore_job_status'):
+                    cur_status = self.db.get_restore_job_status(restore_job_id)
+                else:
+                    latest_job = self.db.get_restore_job(restore_job_id)
+                    cur_status = latest_job.get('status') if latest_job else None
+                if cur_status == 'cancelled':
                     logger.info(f"Restore {restore_job_id} cancelled")
                     break
 

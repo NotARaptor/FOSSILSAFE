@@ -6,19 +6,92 @@ export const ACTIVE_JOB_STATUSES = new Set([
     'running',
     'pending',
     'queued',
+    'waiting_for_tape',
     'waiting_for_drive',
     'queued_waiting_media',
     'pausing',
     'paused',
+    'resuming',
+    'blocked',
+    'initializing',
+    'verifying',
+    'cancelling',
+    'cancel_requested',
 ]);
 
 export const HISTORY_JOB_STATUSES = new Set([
     'completed',
+    'completed_with_warnings',
+    'completed_with_errors',
     'failed',
+    'aborted',
     'error',
     'warning',
     'cancelled',
 ]);
+
+const PAUSABLE_JOB_TYPES = new Set(['backup', 'archive']);
+
+export function isPausableJobType(jobType: unknown): boolean {
+    return PAUSABLE_JOB_TYPES.has(String(jobType || '').trim().toLowerCase());
+}
+
+export function isByteProgressJobType(jobType: unknown): boolean {
+    const t = String(jobType || '').trim().toLowerCase();
+    return t === 'backup' || t === 'archive' || t === 'restore' || t === 'tape_restore' || t === 'duplicate';
+}
+
+export function getJobDisplayProgress(job: {
+    status?: unknown;
+    progress?: number;
+    status_message?: string;
+    progress_state?: string;
+    job_type?: string;
+    type?: string;
+}): { percent: number; label: string; isFinalizing: boolean; isIndeterminate: boolean } {
+    const status = normalizeJobStatus(job.status);
+    const active = isActiveJobStatus(status);
+    const raw = Math.max(0, Math.min(100, Math.round(Number(job.progress ?? 0))));
+    const jobType = normalizeJobType(job);
+    const isByteJob = isByteProgressJobType(jobType);
+    const phase = String(job.progress_state || '').trim().toLowerCase();
+    const msg = String(job.status_message || '').trim();
+
+    if (!active) {
+        return {
+            percent: status === 'completed' || status === 'completed_with_warnings' || status === 'warning' ? 100 : raw,
+            label: `${raw}%`,
+            isFinalizing: false,
+            isIndeterminate: false,
+        };
+    }
+
+    const finalizingPhase = ['verifying', 'writing_catalog', 'flushing_ltfs', 'unloading', 'finalizing', 'finalizing_catalog', 'post_hook'].includes(phase);
+    if (raw >= 100 || finalizingPhase) {
+        return {
+            percent: 99,
+            label: msg ? '99%' : 'Finalizing…',
+            isFinalizing: true,
+            isIndeterminate: true,
+        };
+    }
+
+    if (!isByteJob && raw === 0) {
+        return {
+            percent: 0,
+            label: msg ? 'Working…' : 'Running…',
+            isFinalizing: false,
+            isIndeterminate: true,
+        };
+    }
+
+    return {
+        percent: raw,
+        label: `${raw}%`,
+        isFinalizing: false,
+        isIndeterminate: false,
+    };
+}
 
 export function normalizeJobStatus(status: unknown): string {
     return String(status || 'unknown').trim().toLowerCase();
@@ -46,6 +119,7 @@ const JOB_TYPE_LABELS: Record<string, string> = {
     verify: 'Verification',
     verification: 'Verification',
     duplicate: 'Duplicate',
+    reclaim: 'Reclaim',
     tape_wipe: 'Tape Erase',
     tape_format: 'Tape Format',
     tape_move: 'Tape Move',
@@ -64,6 +138,82 @@ export function formatJobTypeLabel(jobOrType: { job_type?: string; type?: string
         ? (jobOrType.trim().toLowerCase() || 'unknown')
         : normalizeJobType(jobOrType);
     return JOB_TYPE_LABELS[raw] || raw.replace(/_/g, ' ');
+}
+
+export function getJobTypeIcon(jobOrType: { job_type?: string; type?: string } | string | null | undefined): string {
+    const raw = typeof jobOrType === 'string'
+        ? (jobOrType.trim().toLowerCase() || 'unknown')
+        : normalizeJobType(jobOrType);
+    if (raw === 'backup' || raw === 'archive') return 'cloud_upload';
+    if (raw === 'verify' || raw === 'verification') return 'verified';
+    if (raw === 'restore' || raw === 'tape_restore') return 'settings_backup_restore';
+    if (raw === 'tape_wipe' || raw === 'tape_format') return 'format_underlined';
+    if (raw === 'diagnostics_run' || raw === 'health_check') return 'troubleshoot';
+    if (raw === 'reclaim') return 'cleaning_services';
+    if (raw === 'library_force_unload' || raw === 'library_unload') return 'eject';
+    if (raw === 'tape_move' || raw === 'tape_export' || raw === 'tape_import' || raw === 'library_load') return 'swap_horiz';
+    return 'manufacturing';
+}
+
+export function normalizeRestoreJobRecord(rj: {
+    id: number;
+    status: string;
+    destination?: string;
+    tapes?: string[] | string;
+    files_total?: number;
+    total_files?: number;
+    files_restored?: number;
+    started_at?: string;
+    completed_at?: string;
+    created_at?: string;
+    error?: string;
+    error_message?: string;
+    metadata?: Record<string, unknown> | string;
+}) {
+    let meta: Record<string, unknown> = {};
+    if (typeof rj.metadata === 'string') {
+        try {
+            const parsed = JSON.parse(rj.metadata);
+            if (parsed && typeof parsed === 'object') meta = parsed as Record<string, unknown>;
+        } catch {
+            meta = {};
+        }
+    } else if (rj.metadata && typeof rj.metadata === 'object') {
+        meta = rj.metadata;
+    }
+    const plan = (meta.plan && typeof meta.plan === 'object' ? meta.plan : {}) as Record<string, unknown>;
+    const totalFiles = Number(rj.files_total ?? rj.total_files ?? plan.total_files ?? 0);
+    const restoredFiles = Number(rj.files_restored ?? 0);
+    const normStatus = normalizeJobStatus(rj.status);
+    const progress = totalFiles > 0
+        ? Math.min(100, Math.round((restoredFiles / totalFiles) * 100))
+        : (normStatus === 'completed' || normStatus === 'completed_with_warnings' ? 100 : 0);
+    const rawTapes = Array.isArray(rj.tapes)
+        ? rj.tapes
+        : Array.isArray(plan.tapes_needed)
+          ? (plan.tapes_needed as string[])
+          : (typeof rj.tapes === 'string' && rj.tapes ? [rj.tapes] : []);
+    return {
+        id: rj.id,
+        restore_id: rj.id,
+        is_restore_record: true,
+        name: `Restore to ${rj.destination || 'destination'}`,
+        job_type: 'restore',
+        type: 'restore' as const,
+        status: (normStatus || 'pending') as 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'queued' | 'waiting_for_drive' | 'queued_waiting_media' | 'warning' | 'error' | 'paused' | 'aborted',
+        progress,
+        created_at: rj.created_at || rj.started_at || new Date().toISOString(),
+        started_at: rj.started_at,
+        completed_at: rj.completed_at,
+        tapes: rawTapes,
+        files_written: restoredFiles,
+        destination: rj.destination,
+        error: rj.error || rj.error_message,
+        error_message: rj.error_message || rj.error,
+        progress_state: typeof meta.phase === 'string' ? meta.phase : undefined,
+        status_message: typeof meta.status_message === 'string' ? meta.status_message : undefined,
+        metadata: meta,
+    };
 }
 
 export function formatStorageBytes(bytes: number | null | undefined): string {

@@ -16,6 +16,7 @@ export default function DiagnosticsTab() {
     const { showToast } = useToast()
     const [diagnosticsHealth, setDiagnosticsHealth] = useState<DiagnosticsHealthSnapshot | null>(null)
     const [diagLoading, setDiagLoading] = useState(false)
+    const [diagRunning, setDiagRunning] = useState(false)
     const [bundleLoading, setBundleLoading] = useState(false)
     const [bundleResult, setBundleResult] = useState<{ message: string; bundle_path: string } | null>(null)
 
@@ -38,15 +39,20 @@ export default function DiagnosticsTab() {
     }, [fetchDiagnosticsHealth])
 
     const handleRunDiagnostics = async () => {
+        if (diagRunning) return
+        setDiagRunning(true)
         try {
             const res = await api.runDiagnostics()
             if (res.success) {
                 showToast(`Diagnostics job #${res.data?.job_id} started. Track progress in Jobs.`, 'success')
+                await fetchDiagnosticsHealth()
             } else {
                 showToast(`Failed to start diagnostics: ${res.error || 'Unknown error'}`, 'error')
             }
         } catch (e) {
             showToast(`Failed to run diagnostics: ${e instanceof Error ? e.message : String(e)}`, 'error')
+        } finally {
+            setDiagRunning(false)
         }
     }
 
@@ -105,11 +111,12 @@ export default function DiagnosticsTab() {
                         </p>
                         <button
                             type="button"
+                            disabled={diagRunning}
                             onClick={handleRunDiagnostics}
-                            className="w-full py-4 bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center justify-center gap-3 transition-all group"
+                            className="w-full py-4 bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] text-white font-bold rounded text-[10px] uppercase tracking-[0.2em] flex items-center justify-center gap-3 transition-all group disabled:opacity-50"
                         >
                             <AppIcon name="precision_manufacturing" className="text-primary text-lg group-hover:scale-110 transition-transform" />
-                            Initialize Deep Hardware Probe
+                            {diagRunning ? 'Starting Probe…' : 'Initialize Deep Hardware Probe'}
                         </button>
                     </div>
 

@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { X, History, AlertTriangle, Wrench } from 'lucide-react'
 import { api } from '../../lib/api'
+import { Modal } from '../ui/Modal'
 
 interface LtfsRollbackModalProps {
     open: boolean
@@ -21,16 +22,24 @@ export function LtfsRollbackModal({ open, barcode, drive = 0, onClose }: LtfsRol
     const [generations, setGenerations] = useState<Generation[]>([])
     const [selectedGen, setSelectedGen] = useState<number | null>(null)
     const [confirmPhrase, setConfirmPhrase] = useState('')
-    const [busy, setBusy] = useState(false)
+    const [busyAction, setBusyAction] = useState<'inspect' | 'rollback' | 'repair' | null>(null)
     const [message, setMessage] = useState<string | null>(null)
     const [error, setError] = useState<string | null>(null)
 
-    if (!open) return null
+    useEffect(() => {
+        setGenerations([])
+        setSelectedGen(null)
+        setConfirmPhrase('')
+        setMessage(null)
+        setError(null)
+        setBusyAction(null)
+    }, [open, barcode, drive])
 
+    const busy = busyAction !== null
     const requiredRollbackPhrase = selectedGen !== null ? `ROLLBACK ${barcode.toUpperCase()} GEN ${selectedGen}` : ''
 
     const handleInspect = async () => {
-        setBusy(true)
+        setBusyAction('inspect')
         setError(null)
         setMessage(null)
         try {
@@ -45,13 +54,13 @@ export function LtfsRollbackModal({ open, barcode, drive = 0, onClose }: LtfsRol
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Inspection failed')
         } finally {
-            setBusy(false)
+            setBusyAction(null)
         }
     }
 
     const handleRollback = async () => {
         if (selectedGen === null) return
-        setBusy(true)
+        setBusyAction('rollback')
         setError(null)
         setMessage(null)
         try {
@@ -65,12 +74,12 @@ export function LtfsRollbackModal({ open, barcode, drive = 0, onClose }: LtfsRol
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Rollback failed')
         } finally {
-            setBusy(false)
+            setBusyAction(null)
         }
     }
 
     const handleRepair = async () => {
-        setBusy(true)
+        setBusyAction('repair')
         setError(null)
         setMessage(null)
         try {
@@ -84,13 +93,17 @@ export function LtfsRollbackModal({ open, barcode, drive = 0, onClose }: LtfsRol
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Repair failed')
         } finally {
-            setBusy(false)
+            setBusyAction(null)
         }
     }
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true" aria-label="LTFS Index Inspection and Rollback">
-            <div className="w-full max-w-2xl rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-100 shadow-2xl">
+        <Modal
+            isOpen={open}
+            onClose={onClose}
+            ariaLabel="LTFS Index Inspection and Rollback"
+            panelClassName="w-full max-w-2xl rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-100 shadow-2xl"
+        >
                 <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
                     <div className="flex items-center gap-2">
                         <History className="h-5 w-5 text-amber-400" />
@@ -111,7 +124,7 @@ export function LtfsRollbackModal({ open, barcode, drive = 0, onClose }: LtfsRol
 
                     <div className="flex items-center gap-2">
                         <button type="button" disabled={busy} onClick={handleInspect} className="rounded bg-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-zinc-700 disabled:opacity-50">
-                            Inspect Index Generations (Read-Only)
+                            {busyAction === 'inspect' ? 'Inspecting…' : 'Inspect Index Generations (Read-Only)'}
                         </button>
                     </div>
 
@@ -168,7 +181,7 @@ export function LtfsRollbackModal({ open, barcode, drive = 0, onClose }: LtfsRol
                         className="flex items-center gap-1.5 rounded border border-amber-700 px-3 py-1.5 text-xs text-amber-200 hover:bg-amber-950/50 disabled:opacity-40"
                     >
                         <Wrench className="h-3.5 w-3.5" />
-                        Consistency Repair
+                        {busyAction === 'repair' ? 'Repairing…' : 'Consistency Repair'}
                     </button>
                     <div className="flex gap-2">
                         <button type="button" onClick={onClose} className="rounded border border-zinc-700 px-4 py-1.5 text-sm text-zinc-300 hover:bg-zinc-800">Close</button>
@@ -178,11 +191,10 @@ export function LtfsRollbackModal({ open, barcode, drive = 0, onClose }: LtfsRol
                             onClick={handleRollback}
                             className="rounded bg-red-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-40"
                         >
-                            Roll Back Index
+                            {busyAction === 'rollback' ? 'Rolling back…' : 'Roll Back Index'}
                         </button>
                     </div>
                 </div>
-            </div>
-        </div>
+        </Modal>
     )
 }

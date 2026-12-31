@@ -227,6 +227,10 @@ export default function AppLayout() {
 
     // Check system stats
     useEffect(() => {
+        let cancelled = false;
+        let statsInFlight = false;
+        let healthInFlight = false;
+
         const fetchStats = async () => {
             if (isDemoMode) {
                 setStats([
@@ -240,19 +244,22 @@ export default function AppLayout() {
                 ]);
                 return;
             }
+            if (statsInFlight || cancelled) return;
+            statsInFlight = true;
 
             try {
                 const results = await Promise.allSettled([
                     api.getSystemInfo(),
                     api.getTapes(),
-                    api.getJobs(),
+                    api.getJobs(1, 0, 'active'),
                     api.getDriveHealth()
                 ]);
+                if (cancelled) return;
 
                 const [sysSettled, tapeSettled, jobSettled, driveSettled] = results;
                 const sysRes: ApiResponse<SystemInfo> = sysSettled.status === 'fulfilled' ? sysSettled.value : { success: false };
                 const tapeRes: ApiResponse<{ tapes: Tape[] }> = tapeSettled.status === 'fulfilled' ? tapeSettled.value : { success: false };
-                const jobRes: ApiResponse<{ jobs: Job[]; counts?: { active: number; history: number; all: number } }> = jobSettled.status === 'fulfilled' ? jobSettled.value : { success: false };
+                const jobRes: ApiResponse<{ jobs: Job[]; counts?: { active: number; history: number; all: number }; active_restores?: number }> = jobSettled.status === 'fulfilled' ? jobSettled.value : { success: false };
                 const driveRes: ApiResponse<{ drives: Drive[] }> = driveSettled.status === 'fulfilled' ? driveSettled.value : { success: false };
 
                 const getUptime = () => {
@@ -290,7 +297,7 @@ export default function AppLayout() {
                 const isCleaningNeeded = driveRes.success && driveRes.data?.drives?.some((d) => d.cleaning_needed);
 
                 const activeJobsCount = jobRes.success && jobRes.data?.counts
-                    ? jobRes.data.counts.active
+                    ? (jobRes.data.counts.active || 0) + (jobRes.data.active_restores || 0)
                     : (jobRes.success && Array.isArray(jobRes.data?.jobs)
                         ? jobRes.data.jobs.filter((j) => isActiveJobStatus(j.status)).length
                         : "---");
@@ -313,6 +320,8 @@ export default function AppLayout() {
                 setStats(newStats);
             } catch (err) {
                 console.error("Failed to fetch ticker stats", err);
+            } finally {
+                statsInFlight = false;
             }
         };
 
@@ -321,8 +330,11 @@ export default function AppLayout() {
                 setSystemStatus('online');
                 return;
             }
+            if (healthInFlight || cancelled) return;
+            healthInFlight = true;
             try {
                 const res = await api.getHealth();
+                if (cancelled) return;
                 if (res.success && res.data) {
                     const status = res.data.status;
                     if (status === 'healthy') {
@@ -336,17 +348,22 @@ export default function AppLayout() {
                     setSystemStatus('offline');
                 }
             } catch {
-                setSystemStatus('offline');
+                if (!cancelled) setSystemStatus('offline');
+            } finally {
+                healthInFlight = false;
             }
         };
 
-        checkHealth();
-        fetchStats();
+        void checkHealth();
+        void fetchStats();
         const interval = setInterval(() => {
-            checkHealth();
-            fetchStats();
+            void checkHealth();
+            void fetchStats();
         }, 15000);
-        return () => clearInterval(interval);
+        return () => {
+            cancelled = true;
+            clearInterval(interval);
+        };
     }, [isDemoMode]);
 
     const handleLogout = async () => {

@@ -107,13 +107,13 @@ export function ContextPanel({
     useEffect(() => {
         if (!isOpen || !tape) return;
         const handleEsc = (e: KeyboardEvent) => {
-            if (e.key === 'Escape' && !eraseOpen) {
+            if (e.key === 'Escape' && !eraseOpen && !forceUnloadOpen) {
                 onClose();
             }
         };
         document.addEventListener('keydown', handleEsc);
         return () => document.removeEventListener('keydown', handleEsc);
-    }, [isOpen, tape, eraseOpen, onClose]);
+    }, [isOpen, tape, eraseOpen, forceUnloadOpen, onClose]);
 
     // Fetch manifest when tape changes
     useEffect(() => {
@@ -154,7 +154,7 @@ export function ContextPanel({
                     })));
                 } else {
                     setManifest([]);
-                    setManifestError(null);
+                    setManifestError(res.error || 'Failed to load tape manifest');
                 }
             } catch (err) {
                 setManifest([]);
@@ -447,15 +447,35 @@ export function ContextPanel({
 
                 {activeTab === 'manifest' ? (
                     <>
-                        <div className="flex items-center justify-between mb-3 px-1">
+                        <div className="flex items-center justify-between mb-3 px-1 gap-2">
                             <h3 className="text-[10px] font-bold text-white uppercase tracking-[0.15em]">Object Manifest</h3>
-                            <button
-                                onClick={handleExportManifest}
-                                disabled={manifest.length === 0}
-                                className="text-[9px] font-bold text-primary uppercase tracking-wider hover:underline disabled:opacity-30 disabled:no-underline"
-                            >
-                                Export .CSV
-                            </button>
+                            <div className="flex items-center gap-3">
+                                <button
+                                    type="button"
+                                    onClick={async () => {
+                                        const res = await api.downloadTapeManifestPdf(tape.barcode);
+                                        if (!res.success) showToast(res.error || 'PDF download failed', 'error');
+                                    }}
+                                    disabled={isCleaningTape(tape)}
+                                    className="text-[9px] font-bold text-primary uppercase tracking-wider hover:underline disabled:opacity-30 disabled:no-underline"
+                                >
+                                    PDF
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={async () => {
+                                        const res = await api.downloadTapeManifestCsv(tape.barcode);
+                                        if (!res.success) {
+                                            if (manifest.length > 0) handleExportManifest();
+                                            else showToast(res.error || 'CSV download failed', 'error');
+                                        }
+                                    }}
+                                    disabled={isCleaningTape(tape)}
+                                    className="text-[9px] font-bold text-primary uppercase tracking-wider hover:underline disabled:opacity-30 disabled:no-underline"
+                                >
+                                    Export .CSV
+                                </button>
+                            </div>
                         </div>
                         <div className="rounded overflow-hidden border border-[#27272a] bg-[#09090b]">
                             <div className="bg-[#18181b] px-3 py-2 border-b border-[#27272a] flex justify-between items-center">

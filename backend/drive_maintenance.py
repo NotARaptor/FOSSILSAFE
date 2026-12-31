@@ -231,10 +231,23 @@ class DriveMaintenanceManager:
         return True, "Drive ready"
     
     def get_cleaning_tape_usage(self) -> List[Dict]:
-        """Get usage statistics for cleaning tapes from the database."""
+        """Get usage statistics for cleaning tapes without issuing deep SCSI sweeps."""
         try:
-            tapes = self.tape_controller.scan_barcodes()
-            cleaning_tapes = [dict(t) for t in tapes if t.get('type') == 'cleaning']
+            if self.db is not None and hasattr(self.db, 'get_tape_inventory'):
+                inventory = self.db.get_tape_inventory() or []
+                cleaning_tapes = [
+                    dict(t) for t in inventory
+                    if t.get('is_cleaning_tape')
+                    or str(t.get('type') or '').lower() == 'cleaning'
+                    or str(t.get('barcode') or '').upper().startswith('CLN')
+                ]
+            else:
+                tapes = self.tape_controller.scan_library(mode='fast') if hasattr(self.tape_controller, 'scan_library') else []
+                cleaning_tapes = [
+                    dict(t) for t in (tapes or [])
+                    if str(t.get('type') or '').lower() == 'cleaning'
+                    or str(t.get('barcode') or '').upper().startswith('CLN')
+                ]
             max_uses = (
                 self.db.get_cleaning_tape_max_uses()
                 if self.db is not None and hasattr(self.db, 'get_cleaning_tape_max_uses')

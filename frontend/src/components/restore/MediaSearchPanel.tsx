@@ -20,12 +20,25 @@ export function MediaSearchPanel() {
     const [mediaType, setMediaType] = useState('')
     const [assets, setAssets] = useState<MediaAsset[]>([])
     const [searched, setSearched] = useState(false)
+    const [busy, setBusy] = useState(false)
+    const [error, setError] = useState<string | null>(null)
 
     const handleSearch = async () => {
-        const res = await api.searchMediaAssets({ q, codec, media_type: mediaType, limit: 50 })
-        if (res.success && res.data) {
-            setAssets((res.data.assets || []) as unknown as MediaAsset[])
-            setSearched(true)
+        if (busy) return
+        setBusy(true)
+        setError(null)
+        try {
+            const res = await api.searchMediaAssets({ q, codec, media_type: mediaType, limit: 50 })
+            if (res.success && res.data) {
+                setAssets((res.data.assets || []) as unknown as MediaAsset[])
+                setSearched(true)
+            } else {
+                setError(res.error || 'Media search failed')
+            }
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Media search failed')
+        } finally {
+            setBusy(false)
         }
     }
 
@@ -44,10 +57,11 @@ export function MediaSearchPanel() {
                     <option value="image">Image</option>
                     <option value="audio">Audio</option>
                 </select>
-                <button type="button" onClick={handleSearch} className="flex items-center gap-1 rounded bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500">
-                    <Search className="h-3.5 w-3.5" /> Search
+                <button type="button" disabled={busy} onClick={handleSearch} className="flex items-center gap-1 rounded bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50">
+                    <Search className="h-3.5 w-3.5" /> {busy ? 'Searching…' : 'Search'}
                 </button>
             </div>
+            {error && <div className="rounded border border-red-800 bg-red-950/40 px-3 py-1.5 text-xs text-red-300">{error}</div>}
             {searched && assets.length === 0 && (
                 <p className="text-xs text-zinc-500">No indexed media assets matched your filters.</p>
             )}

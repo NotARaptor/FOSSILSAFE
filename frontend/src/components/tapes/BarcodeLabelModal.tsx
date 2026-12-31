@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { X, Printer, AlertCircle } from 'lucide-react'
 import { api } from '../../lib/api'
+import { Modal } from '../ui/Modal'
 
 interface BarcodeLabelModalProps {
     open: boolean
@@ -9,8 +10,9 @@ interface BarcodeLabelModalProps {
 }
 
 export function BarcodeLabelModal({ open, onClose, defaultBarcodes = [] }: BarcodeLabelModalProps) {
+    const defaultJoined = defaultBarcodes.join(', ')
     const [mode, setMode] = useState<'list' | 'range'>(defaultBarcodes.length > 0 ? 'list' : 'range')
-    const [barcodeList, setBarcodeList] = useState(defaultBarcodes.join(', '))
+    const [barcodeList, setBarcodeList] = useState(defaultJoined)
     const [prefix, setPrefix] = useState('FS')
     const [start, setStart] = useState(1)
     const [count, setCount] = useState(30)
@@ -20,7 +22,12 @@ export function BarcodeLabelModal({ open, onClose, defaultBarcodes = [] }: Barco
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState<string | null>(null)
 
-    if (!open) return null
+    useEffect(() => {
+        if (!open) return
+        setBarcodeList(defaultJoined)
+        setMode(defaultJoined ? 'list' : 'range')
+        setError(null)
+    }, [open, defaultJoined])
 
     const handleGenerate = async () => {
         setBusy(true)
@@ -55,8 +62,12 @@ export function BarcodeLabelModal({ open, onClose, defaultBarcodes = [] }: Barco
     }
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true" aria-label="Generate Code-39 Barcode Labels">
-            <div className="w-full max-w-lg rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-100 shadow-2xl">
+        <Modal
+            isOpen={open}
+            onClose={onClose}
+            ariaLabel="Generate Code-39 Barcode Labels"
+            panelClassName="w-full max-w-lg rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-100 shadow-2xl"
+        >
                 <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
                     <div className="flex items-center gap-2">
                         <Printer className="h-5 w-5 text-emerald-400" />
@@ -154,7 +165,6 @@ export function BarcodeLabelModal({ open, onClose, defaultBarcodes = [] }: Barco
                         {busy ? 'Generating…' : 'Download PDF'}
                     </button>
                 </div>
-            </div>
-        </div>
+        </Modal>
     )
 }

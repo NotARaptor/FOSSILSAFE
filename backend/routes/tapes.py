@@ -44,12 +44,24 @@ def get_tapes():
         return error_response("Tape service unavailable", code="service_unavailable", status_code=503)
 
     try:
+        from backend.drive_reservations import drive_reservations
         controller = cast(Any, _get_controller())
         active_jobs = db.get_active_jobs() if db else []
-        hardware_locked = any(j.get('job_type') in ('tape_wipe', 'tape_format') for j in active_jobs)
+        active_restores = db.get_active_restore_jobs() if (db and hasattr(db, 'get_active_restore_jobs')) else []
+        lib_id = getattr(controller, 'library_id', None) or 'default'
+        _hw_types = (
+            'backup', 'archive', 'restore', 'verification', 'verify',
+            'tape_wipe', 'tape_format', 'tape_move', 'tape_import',
+            'tape_export', 'reclaim', 'drive_clean', 'health_check',
+        )
+        hardware_locked = (
+            drive_reservations.is_any_reserved(library_id=lib_id)
+            or bool(active_restores)
+            or any(j.get('job_type') in _hw_types for j in active_jobs)
+        )
 
         # Always serve from DB cache immediately so the worker is never blocked.
-        # Fire a background thread to refresh from hardware (max 8s) for next request.
+        # Fire a background thread to refresh from hardware (max 30s) when idle.
         inventory = db.get_tape_inventory()
 
         if controller and not hardware_locked:
@@ -60,7 +72,7 @@ def get_tapes():
                     if now - _last_inventory_refresh < 30:
                         return
                     _last_inventory_refresh = now
-                
+
                 try:
                     fresh = controller.scan_library('fast')
                     if fresh:
@@ -72,13 +84,6 @@ def get_tapes():
             t.start()
 
         aliases = db.get_tape_aliases()
-        db_tapes = {tape["barcode"]: tape for tape in inventory if tape.get("barcode")}
-
-        has_mail_slots = False
-        for tape in inventory:
-            if tape.get('location_type') == 'mailslot':
-                has_mail_slots = True
-        aliases = db.get_tape_aliases()
         has_mail_slots = False
         for tape in inventory:
             if tape.get('location_type') == 'mailslot':
@@ -87,11 +92,11 @@ def get_tapes():
             tape['alias'] = aliases.get(barcode) or tape.get('alias')
 
         if has_mail_slots:
-            from backend.config_store import update_config
-            update_config({"tape": {"mail_slot_detected": True}})
+            from backend.config_store import load_config, update_config
+            if not (load_config().get('tape') or {}).get('mail_slot_detected'):
+                update_config({"tape": {"mail_slot_detected": True}})
 
-        active_jobs = db.get_active_jobs()
-        # tape_service.apply_active_tape_job_state now handles:
+        # tape_service.apply_active_tape_job_state handles:
         # 1. Overlaying active jobs (status updates)
         # 2. Injecting missing empty drives
         # 3. Synthesizing 'location' strings (Drive 0, Slot 5, etc.)
@@ -1122,8 +1127,22 @@ def get_reconciliation_status():
         return error_response("Services unavailable", status_code=503)
         
     try:
-        db_tapes = {t['barcode']: t for t in db.get_tape_inventory()}
-        scan = tape_controller.scan_barcodes()
+        from backend.drive_reservations import drive_reservations
+        db_list = db.get_tape_inventory()
+        db_tapes = {t['barcode']: t for t in db_list}
+        lib_id = getattr(tape_controller, 'library_id', None) or 'default'
+        active_restores = db.get_active_restore_jobs() if hasattr(db, 'get_active_restore_jobs') else []
+        bus_busy = (
+            drive_reservations.is_any_reserved(library_id=lib_id)
+            or bool(active_restores)
+            or (hasattr(tape_controller, 'is_busy') and tape_controller.is_busy())
+        )
+        if bus_busy:
+            scan = db_list
+            skipped_live_scan = True
+        else:
+            scan = tape_controller.scan_library(mode='fast') if hasattr(tape_controller, 'scan_library') else []
+            skipped_live_scan = False
         library_tapes = {t['barcode']: t for t in scan if t.get('barcode')}
         unknown_drives = [
             {
@@ -1146,6 +1165,7 @@ def get_reconciliation_status():
             'matched': cast(Any, []),
             'unknown_drives': unknown_drives,
             'drive_release_blocks': release_blocks,
+            'skipped_live_scan': skipped_live_scan,
         }
         
         all_barcodes = set(db_tapes.keys()) | set(library_tapes.keys())

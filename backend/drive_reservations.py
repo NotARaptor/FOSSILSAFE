@@ -77,5 +77,23 @@ class DriveReservationManager:
             existing = self._reservations.get(key)
             return dict(existing) if existing is not None else None
 
+    def is_any_reserved(self, library_id: Optional[str] = None) -> bool:
+        """Return True if any drive (optionally within `library_id`) is currently reserved."""
+        lib = str(library_id or "default") if library_id is not None else None
+        with self._lock:
+            if lib is None:
+                return bool(self._reservations)
+            return any(k[0] == lib for k in self._reservations)
+
+    def list_reservations(self, library_id: Optional[str] = None) -> Dict[int, Dict[str, object]]:
+        """Return a mapping of `drive_index -> reservation dict` (filtered by `library_id` when given)."""
+        lib = str(library_id or "default") if library_id is not None else None
+        with self._lock:
+            result: Dict[int, Dict[str, object]] = {}
+            for (k_lib, k_drive), info in self._reservations.items():
+                if lib is None or k_lib == lib:
+                    result[k_drive] = {**dict(info), "library_id": k_lib, "drive": k_drive}
+            return result
+
 
 drive_reservations = DriveReservationManager()

@@ -757,7 +757,7 @@
       "name": "AGPL-3.0-or-later"
     },
     "title": "FossilSafe Appliance API",
-    "version": "1.1.0"
+    "version": "1.1.1"
   },
   "openapi": "3.0.3",
   "paths": {
@@ -7221,7 +7221,7 @@
     },
     "/api/drive/health": {
       "get": {
-        "description": "Get drive health status including cleaning requirements.",
+        "description": "Get drive health status including cleaning requirements without disrupting active jobs.",
         "operationId": "get_system_get_drive_health",
         "parameters": [
           {
@@ -7316,7 +7316,7 @@
             "SessionCookie": []
           }
         ],
-        "summary": "Get drive health status including cleaning requirements",
+        "summary": "Get drive health status including cleaning requirements without disrupting active jobs",
         "tags": [
           "Drive-Only Operations"
         ],
@@ -19852,7 +19852,7 @@
                   "setup_complete": true,
                   "status": "online",
                   "success": true,
-                  "version": "1.1.0"
+                  "version": "1.1.1"
                 },
                 "schema": {
                   "additionalProperties": true,
@@ -20102,7 +20102,7 @@
                     0.18
                   ],
                   "uptime": 86412,
-                  "version": "1.1.0"
+                  "version": "1.1.1"
                 },
                 "schema": {
                   "additionalProperties": true,

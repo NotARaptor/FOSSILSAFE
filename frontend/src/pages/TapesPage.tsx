@@ -15,6 +15,15 @@ import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import PromptModal from "@/components/ui/PromptModal"
 import { AppIcon } from "@/components/ui/AppIcon"
 import { useToast } from "@/contexts/toastStore"
+import { useAuth } from "@/contexts/authStore"
+
+function useSafeAuthUser() {
+    try {
+        return useAuth()?.user ?? null
+    } catch {
+        return null
+    }
+}
 import {
     CassetteTape,
     Search,
@@ -84,6 +93,8 @@ export default function TapesPage() {
     const [searchParams, setSearchParams] = useSearchParams();
     const { isDemoMode } = useDemoMode();
     const { showToast } = useToast();
+    const authUser = useSafeAuthUser();
+    const isAdmin = authUser?.role === 'admin';
     const [tapes, setTapes] = useState<TapesPageItem[]>(isDemoMode ? MOCK_TAPES : []);
     const [selectedBarcode, setSelectedBarcode] = useState<string | null>(() => {
         const param = searchParams.get('barcode');
@@ -254,19 +265,19 @@ export default function TapesPage() {
                     showToast('Barcode mismatch', 'error');
                     return;
                 }
-                setLoading(true);
+                setScanning(true);
                 try {
                     const res = await api.formatTape(selectedBarcode);
                     if (res.success) {
                         showToast('Initialization started', 'success');
-                        await handleScanLibrary();
+                        await handleRefreshInventory();
                     } else {
                         showToast(res.error || 'Initialization failed', 'error');
                     }
                 } catch (err) {
                     showToast(getErrorMessage(err, 'Error initializing'), 'error');
                 } finally {
-                    setLoading(false);
+                    setScanning(false);
                 }
             }
         });
@@ -280,19 +291,19 @@ export default function TapesPage() {
             message: `Are you sure you want to unload ${selectedBarcode || 'the current tape'} from Drive ${targetDrive}?`,
             variant: 'warning',
             onConfirm: async () => {
-                setLoading(true);
+                setScanning(true);
                 try {
                     const res = await api.unloadTape(targetDrive);
                     if (res.success) {
                         showToast('Tape unloaded successfully', 'success');
-                        await handleScanLibrary();
+                        await handleRefreshInventory();
                     } else {
                         showToast(res.error || 'Unload failed', 'error');
                     }
                 } catch (err) {
                     showToast(getErrorMessage(err, 'Failed to unload tape'), 'error');
                 } finally {
-                    setLoading(false);
+                    setScanning(false);
                 }
             }
         });
@@ -305,38 +316,38 @@ export default function TapesPage() {
             message: 'This will trigger a cleaning cycle on Drive 0. Ensure a cleaning tape is available in the library. Continue?',
             variant: 'info',
             onConfirm: async () => {
-                setLoading(true);
+                setScanning(true);
                 try {
                     const res = await api.cleanDrive(0);
                     if (res.success) {
                         showToast('Drive cleaning started successfully', 'success');
-                        await handleScanLibrary();
+                        await handleRefreshInventory();
                     } else {
                         showToast(res.error || 'Cleaning failed', 'error');
                     }
                 } catch (err) {
                     showToast(getErrorMessage(err, 'Failed to start cleaning'), 'error');
                 } finally {
-                    setLoading(false);
+                    setScanning(false);
                 }
             }
         });
     };
 
     const handleImportTape = async () => {
-        setLoading(true);
+        setScanning(true);
         try {
             const res = await api.importTape();
             if (res.success) {
                 showToast(res.data?.message || 'Started tape import from mail slot.', 'success');
-                await handleScanLibrary();
+                await handleRefreshInventory();
             } else {
                 showToast(res.error || 'Failed to import tape', 'error');
             }
         } catch (err) {
             showToast(getErrorMessage(err, 'Failed to connect to backend'), 'error');
         } finally {
-            setLoading(false);
+            setScanning(false);
         }
     };
 
@@ -347,19 +358,19 @@ export default function TapesPage() {
             message: `Are you sure you want to export tape ${barcode} to the mail slot? Note: This requires an empty mail slot and Mail Slot functionality must be enabled.`,
             variant: 'info',
             onConfirm: async () => {
-                setLoading(true);
+                setScanning(true);
                 try {
                     const res = await api.exportTape(barcode);
                     if (res.success) {
                         showToast(res.data?.message || 'Started tape export to mail slot.', 'success');
-                        await handleScanLibrary();
+                        await handleRefreshInventory();
                     } else {
                         showToast(res.error || 'Failed to export tape', 'error');
                     }
                 } catch (err) {
                     showToast(getErrorMessage(err, 'Failed to connect to backend'), 'error');
                 } finally {
-                    setLoading(false);
+                    setScanning(false);
                 }
             }
         });
@@ -537,6 +548,7 @@ export default function TapesPage() {
                             Labels
                         </button>
 
+                        {isAdmin && (
                         <button
                             type="button"
                             disabled={!selectedBarcode || isDemoMode}
@@ -547,6 +559,7 @@ export default function TapesPage() {
                             <AppIcon name="history" className="text-[16px]" />
                             LTFS Index
                         </button>
+                        )}
 
                         <button
                             onClick={handleImportTape}
@@ -825,6 +838,25 @@ export default function TapesPage() {
                 onInitialize={(barcode) => {
                     if (barcode === selectedBarcode) handleInitializeTape();
                 }}
+                onLock={(barcode) => {
+                    setConfirmModal({
+                        isOpen: true,
+                        title: 'Apply Permanent WORM Lock',
+                        message: `Permanently WORM-lock cartridge ${barcode}? This action cannot be undone.`,
+                        variant: 'danger',
+                        onConfirm: async () => {
+                            const expiry = new Date();
+                            expiry.setFullYear(expiry.getFullYear() + 10);
+                            const res = await api.lockTape(barcode, expiry.toISOString());
+                            if (res.success) {
+                                showToast(`WORM lock applied to ${barcode}`, 'success');
+                                await handleRefreshInventory();
+                            } else {
+                                showToast(res.error || 'Failed to apply WORM lock', 'error');
+                            }
+                        }
+                    });
+                }}
             />
 
             <ConfirmationModal
@@ -863,6 +895,7 @@ export default function TapesPage() {
             <LtfsRollbackModal
                 open={!!ltfsModalBarcode}
                 barcode={ltfsModalBarcode || ''}
+                drive={selectedTape?.location_type === 'drive' ? Number(selectedTape.drive_id ?? 0) || 0 : 0}
                 onClose={() => setLtfsModalBarcode(null)}
             />
         </div>

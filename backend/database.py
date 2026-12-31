@@ -400,9 +400,12 @@ class Database:
     """SQLite database manager for LTO backup system"""
     
     ACTIVE_JOB_STATUSES = (
-        'running', 'pending', 'waiting_for_tape', 'waiting_for_drive',
-        'queued', 'queued_waiting_media', 'paused', 'resuming',
-        'blocked', 'cancel_requested',
+        'pending', 'running', 'queued', 'paused', 'pausing', 'resuming',
+        'waiting_for_tape', 'waiting_for_drive', 'queued_waiting_media',
+        'blocked', 'cancelling', 'cancel_requested', 'initializing', 'verifying',
+    )
+    ACTIVE_RESTORE_STATUSES = (
+        'pending', 'running', 'waiting_for_tape', 'cancelling', 'cancel_requested',
     )
 
     def __init__(self, db_path: str = 'lto_backup.db', pool_size: int = 48, pool_timeout: int = 5):
@@ -683,6 +686,7 @@ class Database:
             )
         ''')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)')
 
         # Job logs table
         cursor.execute('''
@@ -1316,6 +1320,8 @@ class Database:
             cursor.execute("ALTER TABLE restore_jobs ADD COLUMN library_id TEXT DEFAULT 'default'")
         except sqlite3.Error:
             pass
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_restore_jobs_status ON restore_jobs(status)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_restore_jobs_created_at ON restore_jobs(created_at DESC)')
         
         # Settings table
         cursor.execute('''
@@ -1978,11 +1984,16 @@ class Database:
             return job
         return None
     
-    ACTIVE_JOB_STATUSES = (
-        'pending', 'running', 'queued', 'paused',
-        'waiting_for_drive', 'queued_waiting_media',
-        'cancelling', 'initializing', 'verifying',
-    )
+    def _jobs_list_columns(self, cursor) -> str:
+        """Return comma-separated jobs columns excluding bulky diagnostic_results JSON."""
+        cached = getattr(self, '_cached_jobs_list_cols', None)
+        if cached:
+            return cached
+        cursor.execute("PRAGMA table_info(jobs)")
+        cols = [row[1] for row in cursor.fetchall() if row[1] and row[1] != 'diagnostic_results']
+        col_sql = ', '.join(cols) if cols else '*'
+        self._cached_jobs_list_cols = col_sql
+        return col_sql
 
     def get_all_jobs(self, limit: int = 100, offset: int = 0, status_group: Optional[str] = None) -> List[Dict]:
         """Get jobs with optional offset pagination and status group filter ('active', 'history', 'all')."""
@@ -2001,8 +2012,9 @@ class Database:
         else:
             params = (limit, max(0, int(offset)))
 
+        cols_sql = self._jobs_list_columns(cursor)
         cursor.execute(f'''
-            SELECT * FROM jobs
+            SELECT {cols_sql} FROM jobs
             {where_clause}
             ORDER BY created_at DESC, id DESC
             LIMIT ? OFFSET ?
@@ -3239,6 +3251,62 @@ class Database:
                 restore['metadata'] = {}
             jobs.append(restore)
         return jobs
+
+    def get_active_restore_jobs(self) -> List[Dict]:
+        """Return non-terminal restore jobs from restore_jobs."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        placeholders = ', '.join('?' for _ in self.ACTIVE_RESTORE_STATUSES)
+        cursor.execute(
+            f'''
+            SELECT id, destination, status, error, metadata, files_restored,
+                   started_at, completed_at, created_at, library_id
+            FROM restore_jobs
+            WHERE LOWER(status) IN ({placeholders})
+            ORDER BY created_at DESC, id DESC
+            ''',
+            self.ACTIVE_RESTORE_STATUSES,
+        )
+        rows = cursor.fetchall()
+        restores: List[Dict] = []
+        for row in rows:
+            rec = dict(row)
+            if rec.get('metadata'):
+                try:
+                    rec['metadata'] = json.loads(rec['metadata'])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    rec['metadata'] = {}
+            else:
+                rec['metadata'] = {}
+            restores.append(rec)
+        return restores
+
+    def get_restore_job_counts(self) -> Dict[str, int]:
+        """Return total and active restore job counts."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        placeholders = ', '.join('?' for _ in self.ACTIVE_RESTORE_STATUSES)
+        cursor.execute(
+            f'''
+            SELECT
+                COUNT(*) AS total_all,
+                COALESCE(SUM(CASE WHEN LOWER(status) IN ({placeholders}) THEN 1 ELSE 0 END), 0) AS total_active
+            FROM restore_jobs
+            ''',
+            self.ACTIVE_RESTORE_STATUSES,
+        )
+        row = cursor.fetchone()
+        total_all = int(row['total_all']) if row else 0
+        total_active = int(row['total_active']) if row else 0
+        return {'active': total_active, 'all': total_all}
+
+    def get_restore_job_status(self, restore_id: int) -> Optional[str]:
+        """Lightweight status lookup for per-file cancellation checks."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute('SELECT status FROM restore_jobs WHERE id = ?', (restore_id,))
+        row = cursor.fetchone()
+        return str(row['status']) if row else None
 
     def count_restore_jobs(self) -> int:
         """Return total number of restore jobs."""

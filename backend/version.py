@@ -2,8 +2,8 @@
 import json
 from pathlib import Path
 
-__version__ = "1.1.0"
-__release_date__ = "2026-12-30"
+__version__ = "1.1.1"
+__release_date__ = "2026-12-31"
 
 
 def appliance_version():

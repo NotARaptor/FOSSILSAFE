@@ -53,23 +53,31 @@ export default function SelfTestPage() {
     });
 
     const baselineReportIdRef = useRef<number>(0);
+    const runningRef = useRef(false);
+    const reportsInFlightRef = useRef(false);
+    useEffect(() => {
+        runningRef.current = running;
+    }, [running]);
 
     const fetchReports = useCallback(async () => {
+        if (reportsInFlightRef.current) return;
+        reportsInFlightRef.current = true;
         try {
             const res = await api.getDiagnosticsReports(10);
             if (res.success && res.data) {
                 setReports(res.data.reports);
                 const topId = res.data.reports[0]?.id ?? 0;
-                if (running && topId > baselineReportIdRef.current) {
+                if (runningRef.current && topId > baselineReportIdRef.current) {
                     setRunning(false);
                 }
             }
         } catch (err) {
             console.error("Failed to fetch diagnostic reports", err);
         } finally {
+            reportsInFlightRef.current = false;
             setLoading(false);
         }
-    }, [running]);
+    }, []);
 
     const fetchHealth = useCallback(async () => {
         try {

@@ -128,12 +128,17 @@ export default function EquipmentPage() {
             return;
         }
 
+        let cancelled = false;
+        let inFlight = false;
         let isInitial = true;
         const fetchData = async () => {
+            if (inFlight || cancelled) return;
+            inFlight = true;
             if (isInitial) {
                 setLoading(true);
                 isInitial = false;
             }
+            try {
             const recPromise = typeof api.getLibraryReconciliation === 'function'
                 ? api.getLibraryReconciliation().catch(() => ({ success: false as const, data: undefined }))
                 : Promise.resolve({ success: false as const, data: undefined });
@@ -143,6 +148,7 @@ export default function EquipmentPage() {
                 api.getPredictiveDriveHealth(),
                 recPromise,
             ]);
+            if (cancelled) return;
             if (recRes.success && recRes.data?.reconciliation?.drive_release_blocks) {
                 setReleaseBlocks(recRes.data.reconciliation.drive_release_blocks);
             } else {
@@ -209,11 +215,19 @@ export default function EquipmentPage() {
                 }]);
             }
             setLoading(false);
+            } finally {
+                inFlight = false;
+            }
         };
 
-        fetchData();
-        const interval = setInterval(fetchData, 30000);
-        return () => clearInterval(interval);
+        void fetchData();
+        const interval = setInterval(() => {
+            void fetchData();
+        }, 30000);
+        return () => {
+            cancelled = true;
+            clearInterval(interval);
+        };
     }, [isDemoMode]);
 
     const handleRescan = async () => {
@@ -320,13 +334,13 @@ export default function EquipmentPage() {
 
     const handleInspectHealth = async (barcode: string) => {
         if (!barcode || barcode === 'None') return;
-        setLoading(true);
         const res = await api.getTapeDetails(barcode);
         if (res.success && res.data) {
             setSelectedTape(res.data.tape);
             setPanelOpen(true);
+        } else {
+            showToast(res.error || 'Failed to load tape details', 'error');
         }
-        setLoading(false);
     };
 
     const handleOpenFullReconcile = async () => {

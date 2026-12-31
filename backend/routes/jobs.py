@@ -29,11 +29,23 @@ def get_jobs():
         counts = job_service.get_job_counts() if hasattr(job_service, 'get_job_counts') else None
         if not isinstance(counts, dict):
             counts = {'active': 0, 'history': 0, 'all': len(jobs)}
+        active_restores = 0
+        restore_total = 0
+        db = resolve_runtime_dep('db')
+        if db and hasattr(db, 'get_restore_job_counts'):
+            try:
+                rc = db.get_restore_job_counts()
+                active_restores = int(rc.get('active', 0))
+                restore_total = int(rc.get('all', 0))
+            except Exception:
+                pass
         total = counts.get(status_group, counts.get('all', len(jobs))) if status_group else counts.get('all', len(jobs))
         return success_response(data={
             'jobs': jobs,
             'total': total,
             'counts': counts,
+            'active_restores': active_restores,
+            'restore_total': restore_total,
             'limit': limit,
             'offset': offset,
         })

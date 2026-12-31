@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { api, Tape } from '../lib/api';
 import { useDemoMode } from '../lib/demoModeData';
 import { useSocket } from '../contexts/socketStore';
@@ -108,6 +108,7 @@ export default function RestorePage() {
     const [tapeLoadRequest, setTapeLoadRequest] = useState<{ barcode: string; drive: string; restoreId?: number } | null>(null);
 
     const [verificationResult, setVerificationResult] = useState<VerificationSummary | null>(null);
+    const searchSeqRef = useRef(0);
 
     useEffect(() => {
         const fetchData = async () => {
@@ -169,6 +170,7 @@ export default function RestorePage() {
     const [selectedFiles, setSelectedFiles] = useState<RestoreCatalogRow[]>([]);
 
     const fetchFiles = useCallback(async (query: string, tape: string, ext: string, offset: number) => {
+        const seq = ++searchSeqRef.current;
         setFilterReferenceMs(Date.now());
         if (isDemoMode) {
             let filtered = MOCK_FILES.filter(f => f.name.toLowerCase().includes(query.toLowerCase()));
@@ -191,6 +193,7 @@ export default function RestorePage() {
 
         try {
             const res = await api.searchFiles(searchParams);
+            if (seq !== searchSeqRef.current) return;
             if (res.success && res.data) {
                 const fetchedFiles = res.data.files as ApiSearchFileItem[];
                 setTotalFiles(res.data.total ?? res.data.count ?? fetchedFiles.length);
@@ -228,9 +231,11 @@ export default function RestorePage() {
                 }));
             }
         } catch (err) {
+            if (seq !== searchSeqRef.current) return;
             console.error("Search failed:", err);
+            setRestoreFeedback({ type: 'error', message: err instanceof Error ? err.message : 'File search failed' });
         }
-        setLoading(false);
+        if (seq === searchSeqRef.current) setLoading(false);
     }, [isDemoMode, pageSize]);
 
     useEffect(() => {
@@ -787,7 +792,12 @@ export default function RestorePage() {
                                 type="button"
                                 onClick={async () => {
                                     if (tapeLoadRequest?.restoreId && tapeLoadRequest.barcode) {
-                                        await api.confirmTape(tapeLoadRequest.restoreId, tapeLoadRequest.barcode);
+                                        const res = await api.confirmTape(tapeLoadRequest.restoreId, tapeLoadRequest.barcode);
+                                        if (!res.success) {
+                                            setRestoreFeedback({ type: 'error', message: res.error || 'Failed to confirm tape loaded' });
+                                            return;
+                                        }
+                                        setRestoreFeedback({ type: 'success', message: `Confirmed ${tapeLoadRequest.barcode} ready for restore` });
                                     }
                                     setShowModal(false);
                                 }}

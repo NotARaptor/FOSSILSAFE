@@ -13,6 +13,7 @@ from typing import Iterator
 
 import pytest
 
+from backend.version import __version__
 from scripts.check_docs import (
     check_frontend_manual_and_security_hygiene,
     check_links_and_release_allowlist,
@@ -214,16 +215,17 @@ fi
 exit 0
 """,
     )
+    release_dir = f"fossilsafe-{__version__}"
     write_exec(
         "tar",
-        """#!/usr/bin/env bash
-touch "${MOCK_LOG_DIR}/tar.called"
-if [ "${MOCK_FAIL:-none}" = "tar" ]; then
+        f"""#!/usr/bin/env bash
+touch "${{MOCK_LOG_DIR}}/tar.called"
+if [ "${{MOCK_FAIL:-none}}" = "tar" ]; then
   exit 2
 fi
-mkdir -p fossilsafe-1.1.0
-printf '#!/usr/bin/env bash\\nexit 0\\n' > fossilsafe-1.1.0/install.sh
-chmod +x fossilsafe-1.1.0/install.sh
+mkdir -p {release_dir}
+printf '#!/usr/bin/env bash\\nexit 0\\n' > {release_dir}/install.sh
+chmod +x {release_dir}/install.sh
 exit 0
 """,
     )
@@ -239,9 +241,9 @@ exit 0
     )
 
     stale_cwd = tmp_path / "stale_cwd"
-    stale_release = stale_cwd / "fossilsafe-1.1.0"
+    stale_release = stale_cwd / release_dir
     stale_release.mkdir(parents=True)
-    for decoy_name in ("get-fossilsafe.sh", "fossilsafe-1.1.0/install.sh"):
+    for decoy_name in ("get-fossilsafe.sh", f"{release_dir}/install.sh"):
         decoy = stale_cwd / decoy_name
         decoy.write_text("#!/usr/bin/env bash\ntouch \"${MOCK_LOG_DIR}/decoy.executed\"\nexit 99\n", encoding="utf-8")
         decoy.chmod(0o755)

@@ -184,16 +184,28 @@ def get_system_stats():
                 total_capacity = sum(t.get('capacity_bytes', 0) for t in data_tapes)
                 used_capacity = sum(t.get('used_bytes', 0) for t in data_tapes)
                 
-                # Check for active hardware-locking jobs (wipe/format)
+                # Check for active hardware-locking jobs or drive reservations
+                from backend.drive_reservations import drive_reservations
                 active_jobs = db.get_active_jobs()
-                hardware_locked = any(j.get('job_type') in ('tape_wipe', 'tape_format', 'tape_move', 'tape_import', 'tape_export') for j in active_jobs)
+                active_restores = db.get_active_restore_jobs() if hasattr(db, 'get_active_restore_jobs') else []
+                _hw_types = (
+                    'backup', 'archive', 'restore', 'verification', 'verify',
+                    'tape_wipe', 'tape_format', 'tape_move', 'tape_import',
+                    'tape_export', 'reclaim', 'drive_clean', 'health_check',
+                )
+                lib_id = getattr(tape_controller, 'library_id', None) or 'default'
+                hardware_locked = (
+                    drive_reservations.is_any_reserved(library_id=lib_id)
+                    or bool(active_restores)
+                    or any(j.get('job_type') in _hw_types for j in active_jobs)
+                )
             
             # Get Library Info for precise slot count and drive-only flag
             if hasattr(tape_controller, 'get_library_info'):
                 if db and hardware_locked:
-                    if log_info:
-                        log_info("Skipping get_library_info - bus is locked by active erase/format operation", "system")
-                    lib_info = getattr(tape_controller, '_library_info_cache', None)
+                    cached_info = getattr(tape_controller, '_library_info_cache', None)
+                    if cached_info is not None:
+                        lib_info = cached_info
                 else:
                     lib_info = tape_controller.get_library_info()
                 if isinstance(lib_info, dict):
@@ -387,40 +399,99 @@ def api_get_dashboard_stats():
 @system_bp.route('/api/drive/health')
 @require_role('viewer')
 def get_drive_health():
-    """Get drive health status including cleaning requirements."""
+    """Get drive health status including cleaning requirements without disrupting active jobs."""
     db = resolve_runtime_dep('db')
     tape_controller = resolve_runtime_dep('tape_controller')
     make_error = resolve_main_attr('_make_error_response')
     log_info = resolve_main_attr('log_info')
     try:
+        from backend.drive_reservations import drive_reservations
         drive_id = request.args.get('drive')
+        lib_id = getattr(tape_controller, 'library_id', None) or 'default'
 
         active_jobs = db.get_active_jobs() if db else []
-        hardware_locked = any(j.get('job_type') in ('tape_wipe', 'tape_format') for j in active_jobs)
-        if hardware_locked:
-            if drive_id is not None:
-                return jsonify({'success': True, 'health': {'status': 'busy', 'message': 'Operation in progress'}})
+        active_restores = db.get_active_restore_jobs() if (db and hasattr(db, 'get_active_restore_jobs')) else []
+        exclusive_hw_types = ('tape_wipe', 'tape_format')
+        hw_job_types = (
+            'backup', 'archive', 'restore', 'verification', 'verify',
+            'tape_wipe', 'tape_format', 'tape_move', 'tape_import',
+            'tape_export', 'reclaim', 'drive_clean', 'health_check',
+        )
+        reservations = drive_reservations.list_reservations(library_id=lib_id)
+        controller_busy = bool(
+            tape_controller
+            and hasattr(tape_controller, 'is_busy')
+            and tape_controller.is_busy() is True
+        )
+        bus_busy = (
+            bool(reservations)
+            or bool(active_restores)
+            or controller_busy
+            or any(
+                (j.get('job_type') in exclusive_hw_types)
+                or (
+                    j.get('job_type') in hw_job_types
+                    and str(j.get('status') or '').lower() in ('running', 'initializing', 'verifying', 'cancelling', 'cancel_requested')
+                )
+                for j in active_jobs
+            )
+        )
+        if bus_busy:
             drive_count = len(getattr(tape_controller, 'drive_devices', [0])) if tape_controller else 1
-            busy_drives = [{
-                'id': i,
-                'type': 'LTO',
-                'status': 'busy',
-                'current_tape': None,
-                'cleaning_needed': False,
-                'health': {'status': 'busy', 'message': 'Operation in progress'},
-            } for i in range(drive_count)]
+            if drive_id is not None:
+                idx = int(drive_id)
+                res = reservations.get(idx)
+                return jsonify({
+                    'success': True,
+                    'health': {
+                        'status': 'busy',
+                        'message': 'Operation in progress',
+                        'active_operation': res.get('owner_type') if res else None,
+                    },
+                })
+            busy_drives = []
+            for i in range(drive_count):
+                res = reservations.get(i)
+                op_label = str(res.get('owner_type') or '') if res else ''
+                current_tape = str(res.get('detail') or '') if res and res.get('detail') else None
+                if not op_label and active_restores:
+                    op_label = 'restore'
+                elif not op_label:
+                    for j in active_jobs:
+                        if j.get('job_type') in hw_job_types and str(j.get('status') or '').lower() in ('running', 'initializing', 'verifying'):
+                            op_label = str(j.get('job_type') or 'busy')
+                            tapes_list = j.get('tapes') or []
+                            if not current_tape and tapes_list:
+                                current_tape = str(tapes_list[0])
+                            break
+                busy_drives.append({
+                    'id': i,
+                    'type': 'LTO',
+                    'status': 'busy',
+                    'active_operation': op_label or 'busy',
+                    'current_tape': current_tape,
+                    'cleaning_needed': False,
+                    'health': {'status': 'busy', 'message': 'Operation in progress'},
+                })
             return jsonify({'success': True, 'data': {'drives': busy_drives}, 'drives': busy_drives})
 
         from backend.drive_maintenance import DriveMaintenanceManager
-        settings = db.get_settings()
-        maintenance_config = settings.get('maintenance', {})
+        settings = db.get_settings() if db else {}
+        maintenance_config = settings.get('maintenance', {}) if isinstance(settings, dict) else {}
 
-        manager = DriveMaintenanceManager(
-            tape_controller,
-            config=maintenance_config,
-            log_callback=lambda msg, lvl: log_info(msg, lvl),
-            db=db,
-        )
+        # Reuse manager across requests so DriveMaintenanceManager._health_cache avoids hammering mt status.
+        manager = getattr(current_app, '_drive_maintenance_manager', None)
+        if manager is None or getattr(manager, 'tape_controller', None) is not tape_controller or getattr(manager, 'db', None) is not db:
+            manager = DriveMaintenanceManager(
+                tape_controller,
+                config=maintenance_config,
+                log_callback=lambda msg, lvl: log_info(msg, lvl),
+                db=db,
+            )
+            try:
+                setattr(current_app, '_drive_maintenance_manager', manager)
+            except Exception:
+                pass
 
         if drive_id is not None:
             drive_idx = int(drive_id)

@@ -1551,11 +1551,20 @@ def update_system_state():
             stats['total_slots'] = len(cast(list, system_state['tape_inventory']))
 
         stats['active_jobs'] = len([j for j in cast(list, system_state['current_jobs']) if j.get('status') == 'running'])
-        stats['available_tapes'] = len([t for t in cast(list, system_state['tape_inventory']) 
+        if hasattr(db, 'get_active_restore_jobs'):
+            try:
+                active_restores = db.get_active_restore_jobs()
+                stats['active_restores'] = len(active_restores)
+                stats['active_jobs'] += len([r for r in active_restores if str(r.get('status') or '').lower() == 'running'])
+            except Exception:
+                pass
+        stats['available_tapes'] = len([t for t in cast(list, system_state['tape_inventory'])
                                         if t.get('status') == 'available' and not t.get('barcode', '').startswith('CLN')])
-        stats['total_archived'] = db.get_total_archived_size()
-        
-        stats['total_archived'] = db.get_total_archived_size()
+        now_ts = time.time()
+        last_arch_at = getattr(update_system_state, '_last_archived_at', 0.0)
+        if (now_ts - last_arch_at) >= 60.0 or 'total_archived' not in stats:
+            stats['total_archived'] = db.get_total_archived_size()
+            setattr(update_system_state, '_last_archived_at', now_ts)
     except Exception as e:
         log_error(f"Error updating system state: {e}", 'system')
 

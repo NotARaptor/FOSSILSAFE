@@ -476,7 +476,7 @@ class TapeLibraryController:
             return
         try:
             self._last_mtx_check = None
-            inventory = self.scan_barcodes()
+            inventory = self.scan_library(mode="fast")
             self._last_inventory = inventory
             self._last_inventory_at = time.time()
             self._log_event("info", "Library inventory refreshed", {"reason": reason, "count": len(inventory)})
@@ -732,13 +732,22 @@ class TapeLibraryController:
         if self._library_info_cache is not None and (now - self._last_library_info_at) < ttl:
             return self._library_info_cache
             
-        # Check for active hardware-locking jobs to avoid blocking UI
+        # Check for active hardware-locking jobs or drive reservations to avoid blocking UI
+        try:
+            from backend.drive_reservations import drive_reservations
+            lib_id = getattr(self, 'library_id', None) or 'default'
+            if (self.is_busy() or drive_reservations.is_any_reserved(library_id=lib_id)) and self._library_info_cache is not None:
+                return self._library_info_cache
+        except Exception:
+            pass
         if self.db:
             try:
                 active = self.db.get_active_jobs()
-                drive_busy = any(j.get('status') == 'running' for j in active)
+                drive_busy = any(str(j.get('status') or '').lower() == 'running' for j in active)
+                if not drive_busy and hasattr(self.db, 'get_active_restore_jobs'):
+                    drive_busy = bool(self.db.get_active_restore_jobs())
                 if drive_busy and self._library_info_cache is not None:
-                    # Return stale cache instead of blocking for 10s during backup
+                    # Return stale cache instead of blocking for 10s during backup/restore
                     return self._library_info_cache
             except Exception:
                 pass
@@ -800,7 +809,8 @@ class TapeLibraryController:
             
             # Add encryption status
             info['encryption'] = self.get_encryption_status(0)
-            
+            self._library_info_cache = info
+            self._last_library_info_at = now
             return info
         
         # Library mode

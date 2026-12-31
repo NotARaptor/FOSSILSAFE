@@ -2615,6 +2615,7 @@ class BackupEngine:
                         detail=tape_barcode,
                         mount=False,
                         existing_reservation_owner=job_id,
+                        status_callback=lambda phase, msg, jid=job_id: self._set_job_phase(jid, phase, msg),
                     )
 
                     try:
@@ -2844,7 +2845,7 @@ class BackupEngine:
                                 # Sequential end-of-tape verification BEFORE catalog write and unmount
                                 verify_failed = []
                                 if verify and mount_point and tape_written_files and not self.cancel_flags[job_id].is_set():
-                                    self._emit_job_update(job_id, 'running', f'Verifying {len(tape_written_files)} file(s) on {tape_barcode}...')
+                                    self._set_job_phase(job_id, 'verifying', f'Verifying {len(tape_written_files)} file(s) on {tape_barcode}...')
                                     verify_failed = self._verify_tape_contents(
                                         job_id=job_id,
                                         tape_barcode=tape_barcode,
@@ -2879,6 +2880,7 @@ class BackupEngine:
                                     tape_written_files = []
                                 if mount_point and tape_written_files:
                                     try:
+                                        self._set_job_phase(job_id, 'writing_catalog', f'Writing signed catalog and recovery metadata to {tape_barcode}...')
                                         tape_manifest = {
                                             "run_id": run_id,
                                             "previous_volumes": volumes,
@@ -3330,6 +3332,8 @@ class BackupEngine:
                 })
             if idx % 500 == 0 or idx == total:
                 self.db.add_job_log(job_id, "info", f"Verifying {tape_barcode}: {idx}/{total}")
+            if idx % 25 == 0 or idx == total:
+                self._set_job_phase(job_id, 'verifying', f"Verifying {tape_barcode}: {idx}/{total}", log=False)
         return failures
 
     def _backup_single_file(self, job_id: int, file_info: dict, smb_path: str,
@@ -3884,6 +3888,32 @@ class BackupEngine:
     # Internal Helpers
     # =========================================================================
     
+    def _set_job_phase(self, job_id: int, phase: str, message: str, log: bool = True) -> None:
+        """Persist human-readable job phase/status_message, log milestones, and notify live UI."""
+        try:
+            if hasattr(self.db, 'update_job_info'):
+                self.db.update_job_info(job_id, progress_state=phase, status_message=message)
+        except Exception as exc:
+            logger.debug(f"Failed to persist job phase for job {job_id}: {exc}")
+        if log:
+            try:
+                self.db.add_job_log(job_id, "info", message)
+            except Exception as exc:
+                logger.debug(f"Failed to log job phase for job {job_id}: {exc}")
+        self._emit_job_update(job_id, 'running', message)
+        try:
+            from backend.utils.socketio_auth import emit_authorized_socketio_event
+            emit_authorized_socketio_event(self.socketio, 'job_progress', {
+                'job_id': job_id,
+                'phase': phase,
+                'status_message': message,
+                'message': message,
+                'progress': self.get_job_progress(job_id),
+                'timestamp': datetime.now(timezone.utc).isoformat(),
+            })
+        except Exception:
+            pass
+
     def _emit_job_update(self, job_id: int, status: str, message: str = ''):
         """Emit job status update via websocket"""
         try:

@@ -1,5 +1,5 @@
 import { Job } from "@/lib/api";
-import { formatJobTypeLabel, isActiveJobStatus } from "@/lib/format";
+import { formatJobTypeLabel, getJobDisplayProgress, isActiveJobStatus } from "@/lib/format";
 import { AppIcon } from "@/components/ui/AppIcon";
 
 
@@ -52,6 +52,7 @@ export function ThroughputWidget({ job }: ThroughputWidgetProps) {
     };
 
     const [speedVal, speedUnit] = formatSpeed(job.bytes_per_second);
+    const display = getJobDisplayProgress(job);
 
     return (
         <div className="bg-[#121214] border border-[#27272a] rounded-md p-4 flex flex-col justify-between group hover:border-primary/30 transition-colors relative overflow-hidden h-full">
@@ -64,14 +65,22 @@ export function ThroughputWidget({ job }: ThroughputWidgetProps) {
             </div>
 
             <div className="flex flex-col gap-1 z-10 w-full">
-                <div className="flex justify-between items-baseline mb-1">
+                <div className="flex justify-between items-baseline mb-1 gap-2">
                     <span className="text-sm font-bold text-white truncate max-w-[140px]" title={job.name}>{job.name}</span>
-                    <span className="text-[10px] text-primary font-mono uppercase tracking-wider">{jobTypeLabel} {job.progress}%</span>
+                    <span className="text-[10px] text-primary font-mono uppercase tracking-wider shrink-0">{jobTypeLabel} {display.label}</span>
                 </div>
 
-                <div className="w-full bg-gray-800 rounded-full h-1 overflow-hidden mb-3">
-                    <div className="bg-primary h-full rounded-full transition-all duration-500" style={{ width: `${job.progress}%` }}></div>
+                <div className="w-full bg-gray-800 rounded-full h-1 overflow-hidden mb-1.5">
+                    <div
+                        className={`bg-primary h-full rounded-full transition-all duration-500 ${display.isIndeterminate ? 'animate-pulse' : ''}`}
+                        style={{ width: `${display.isIndeterminate && display.percent === 0 ? 100 : display.percent}%` }}
+                    ></div>
                 </div>
+                {(job.status_message || display.isFinalizing) && (
+                    <div className="text-[9px] text-[#a1a1aa] font-mono truncate mb-1.5" title={job.status_message || 'Finalizing…'}>
+                        {job.status_message || 'Finalizing…'}
+                    </div>
+                )}
 
                 <div className="flex justify-between items-end border-t border-[#27272a]/50 pt-2">
                     <div className="flex flex-col">
@@ -83,7 +92,7 @@ export function ThroughputWidget({ job }: ThroughputWidgetProps) {
                     </div>
                     <div className="flex flex-col items-end">
                         <span className="text-[9px] text-[#a1a1aa] uppercase font-bold tracking-wider">ETA</span>
-                        <span className="text-sm font-mono text-primary font-bold">{formatEta(job.eta_seconds)}</span>
+                        <span className="text-sm font-mono text-primary font-bold">{display.isFinalizing ? 'Finalizing…' : formatEta(job.eta_seconds)}</span>
                     </div>
                 </div>
             </div>

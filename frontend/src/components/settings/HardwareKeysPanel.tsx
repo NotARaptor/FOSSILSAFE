@@ -16,6 +16,7 @@ export function HardwareKeysPanel() {
     const [keys, setKeys] = useState<HardwareKeyMeta[]>([])
     const [label, setLabel] = useState('')
     const [drive, setDrive] = useState(0)
+    const [busy, setBusy] = useState(false)
     const [status, setStatus] = useState<string | null>(null)
     const [error, setError] = useState<string | null>(null)
 
@@ -24,6 +25,8 @@ export function HardwareKeysPanel() {
             const res = await api.listHardwareKeys()
             if (res.success && res.data) {
                 setKeys(res.data.keys || [])
+            } else {
+                setError(res.error || 'Failed to load hardware keys')
             }
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to load hardware keys')
@@ -33,7 +36,11 @@ export function HardwareKeysPanel() {
     useEffect(() => {
         let active = true
         api.listHardwareKeys().then((res) => {
-            if (!active || !res.success || !res.data) return
+            if (!active) return
+            if (!res.success || !res.data) {
+                setError(res.error || 'Failed to load hardware keys')
+                return
+            }
             setKeys(res.data.keys || [])
         }).catch((err) => {
             if (active) setError(err instanceof Error ? err.message : 'Failed to load hardware keys')
@@ -44,49 +51,73 @@ export function HardwareKeysPanel() {
     }, [])
 
     const handleGenerate = async () => {
+        if (busy) return
+        setBusy(true)
         setError(null)
         setStatus(null)
-        const res = await api.generateHardwareKey(label.trim() || 'LTO Hardware Key')
-        if (res.success) {
-            setLabel('')
-            setStatus('Generated new 256-bit LTO hardware encryption key.')
-            await refresh()
-        } else {
-            setError(res.error || 'Failed to generate hardware key')
+        try {
+            const res = await api.generateHardwareKey(label.trim() || 'LTO Hardware Key')
+            if (res.success) {
+                setLabel('')
+                setStatus('Generated new 256-bit LTO hardware encryption key.')
+                await refresh()
+            } else {
+                setError(res.error || 'Failed to generate hardware key')
+            }
+        } finally {
+            setBusy(false)
         }
     }
 
     const handleRotate = async (keyId: string) => {
+        if (busy) return
+        setBusy(true)
         setError(null)
         setStatus(null)
-        const res = await api.rotateHardwareKey(keyId)
-        if (res.success) {
-            setStatus(`Rotated key ${keyId}. Previous key retained for recovery.`)
-            await refresh()
-        } else {
-            setError(res.error || 'Rotation failed')
+        try {
+            const res = await api.rotateHardwareKey(keyId)
+            if (res.success) {
+                setStatus(`Rotated key ${keyId}. Previous key retained for recovery.`)
+                await refresh()
+            } else {
+                setError(res.error || 'Rotation failed')
+            }
+        } finally {
+            setBusy(false)
         }
     }
 
     const handleUnlock = async (keyId: string) => {
+        if (busy) return
+        setBusy(true)
         setError(null)
         setStatus(null)
-        const res = await api.unlockDriveHardwareKey(keyId, drive)
-        if (res.success) {
-            setStatus(`Loaded key ${keyId} onto drive ${drive}.`)
-        } else {
-            setError(res.error || 'Unlock failed')
+        try {
+            const res = await api.unlockDriveHardwareKey(keyId, drive)
+            if (res.success) {
+                setStatus(`Loaded key ${keyId} onto drive ${drive}.`)
+            } else {
+                setError(res.error || 'Unlock failed')
+            }
+        } finally {
+            setBusy(false)
         }
     }
 
     const handleClearDrive = async () => {
+        if (busy) return
+        setBusy(true)
         setError(null)
         setStatus(null)
-        const res = await api.clearDriveHardwareKey(drive)
-        if (res.success) {
-            setStatus(`Cleared hardware encryption state on drive ${drive}.`)
-        } else {
-            setError(res.error || 'Failed to clear drive encryption key')
+        try {
+            const res = await api.clearDriveHardwareKey(drive)
+            if (res.success) {
+                setStatus(`Cleared hardware encryption state on drive ${drive}.`)
+            } else {
+                setError(res.error || 'Failed to clear drive encryption key')
+            }
+        } finally {
+            setBusy(false)
         }
     }
 
@@ -100,7 +131,7 @@ export function HardwareKeysPanel() {
                 <div className="flex items-center gap-2">
                     <label className="text-xs text-zinc-400">Drive</label>
                     <input type="number" min={0} value={drive} onChange={(e) => setDrive(Number(e.target.value))} className="w-16 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs" />
-                    <button type="button" onClick={handleClearDrive} className="flex items-center gap-1 rounded border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800">
+                    <button type="button" disabled={busy} onClick={handleClearDrive} className="flex items-center gap-1 rounded border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50">
                         <ShieldOff className="h-3.5 w-3.5" />
                         Clear Drive Key
                     </button>
@@ -114,8 +145,8 @@ export function HardwareKeysPanel() {
                     placeholder="Key label (e.g. Offsite Vault 2027)"
                     className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100"
                 />
-                <button type="button" onClick={handleGenerate} className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500">
-                    Generate 256-bit Key
+                <button type="button" disabled={busy} onClick={handleGenerate} className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50">
+                    {busy ? 'Working…' : 'Generate 256-bit Key'}
                 </button>
             </div>
 
@@ -144,10 +175,10 @@ export function HardwareKeysPanel() {
                                     <td className="px-3 py-2 font-mono text-zinc-400">{k.fingerprint}</td>
                                     <td className="px-3 py-2">{k.status}</td>
                                     <td className="flex gap-2 px-3 py-2">
-                                        <button type="button" onClick={() => handleRotate(k.key_id)} className="flex items-center gap-1 rounded bg-zinc-800 px-2 py-1 hover:bg-zinc-700">
+                                        <button type="button" disabled={busy} onClick={() => handleRotate(k.key_id)} className="flex items-center gap-1 rounded bg-zinc-800 px-2 py-1 hover:bg-zinc-700 disabled:opacity-50">
                                             <RefreshCw className="h-3 w-3" /> Rotate
                                         </button>
-                                        <button type="button" onClick={() => handleUnlock(k.key_id)} className="flex items-center gap-1 rounded bg-zinc-800 px-2 py-1 hover:bg-zinc-700">
+                                        <button type="button" disabled={busy} onClick={() => handleUnlock(k.key_id)} className="flex items-center gap-1 rounded bg-zinc-800 px-2 py-1 hover:bg-zinc-700 disabled:opacity-50">
                                             <Unlock className="h-3 w-3" /> Unlock Drive
                                         </button>
                                     </td>
