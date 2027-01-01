@@ -1,42 +1,36 @@
 
 import os
-import sys
-import shutil
 import pytest
-import time
-
-# Add backend to path
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from backend.tape.vtl import VirtualTapeController
 
 @pytest.fixture
-def vtl_env():
-    # Setup
-    root = "/tmp/test_vtl"
-    if os.path.exists(root):
-        shutil.rmtree(root)
-    os.makedirs(root)
-    os.environ['VTL_ROOT'] = root
-    os.environ['VTL_DRIVES'] = '2'
-    os.environ['VTL_SLOTS'] = '10'
-    os.environ['VTL_DRIVE_ONLY'] = '0'
-    
-    yield root
-    
-    # Teardown
-    if os.path.exists(root):
-        shutil.rmtree(root)
+def vtl_env(tmp_path, monkeypatch):
+    monkeypatch.setenv('VTL_ROOT', str(tmp_path))
+    monkeypatch.setenv('VTL_DRIVES', '2')
+    monkeypatch.setenv('VTL_SLOTS', '10')
+    monkeypatch.setenv('VTL_DRIVE_ONLY', '0')
+    monkeypatch.delenv('VTL_MEDIA_SUFFIX', raising=False)
 
 def test_vtl_initialization(vtl_env):
     vtl = VirtualTapeController()
     vtl.initialize()
-    inventory = vtl.scan_barcodes()
-    assert len(inventory) > 0
-    # verify slots created
-    slots = [i for i in inventory if i['type'] == 'slot']
-    assert len(slots) > 0
-    print("VTL Initialized with inventory size:", len(inventory))
+    inventory = vtl.scan_library('fast')
+    assert [item['generation'] for item in inventory if item['type'] == 'slot'] == [
+        'LTO-5', 'LTO-6', 'LTO-7', 'LTO-8', 'LTO-9',
+    ]
+
+
+def test_vtl_seeds_configured_media_and_reuses_existing_inventory(vtl_env, monkeypatch):
+    monkeypatch.setenv('VTL_SLOTS', '2')
+    monkeypatch.setenv('VTL_MEDIA_SUFFIX', 'L9')
+    vtl = VirtualTapeController()
+    slots = [item['barcode'] for item in vtl.scan_library() if item['type'] == 'slot']
+    assert slots == ['VTL001L9', 'VTL002L9']
+
+    monkeypatch.setenv('VTL_MEDIA_SUFFIX', 'L5')
+    vtl = VirtualTapeController()
+    assert [item['barcode'] for item in vtl.scan_library() if item['type'] == 'slot'] == slots
 
 def test_vtl_lifecycle(vtl_env):
     vtl = VirtualTapeController()

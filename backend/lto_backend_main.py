@@ -49,6 +49,7 @@ import base64
 import sqlite3
 import sys
 from backend.library_manager import LibraryManager
+from backend.tape.media import detect_lto_drive_generation as _detect_lto_generation
 from backend.version import appliance_version
 import importlib.util
 import stat
@@ -2837,29 +2838,6 @@ def scan_hardware():
     except Exception as e:
         log_error(f"Hardware scan failed: {e}", 'setup')
         return jsonify({'success': False, 'error': str(e)}), 500
-
-def _detect_lto_generation(model_string):
-    """Detect LTO generation from model string"""
-    model_upper = (model_string or '').upper()
-    if 'LTO-9' in model_upper or 'LTO9' in model_upper:
-        return 'LTO-9'
-    elif 'LTO-8' in model_upper or 'LTO8' in model_upper:
-        return 'LTO-8'
-    elif 'LTO-7' in model_upper or 'LTO7' in model_upper:
-        return 'LTO-7'
-    elif 'LTO-6' in model_upper or 'LTO6' in model_upper:
-        return 'LTO-6'
-    elif 'LTO-5' in model_upper or 'LTO5' in model_upper:
-        return 'LTO-5'
-    elif 'ULTRIUM' in model_upper:
-        # Try to extract generation from Ultrium number
-        import re
-        match = re.search(r'ULTRIUM[- ]?(\d)', model_upper)
-        if match:
-            gen = int(match.group(1))
-            return f'LTO-{gen}'
-    return 'LTO'
-
 
 def _validate_device_path(path: str, pattern: str, description: str):
     if not path or not isinstance(path, str):

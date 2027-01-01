@@ -57,6 +57,7 @@ export interface Job {
 export interface Tape {
     barcode: string
     alias?: string
+    generation?: string
     status: 'available' | 'in_use' | 'full' | 'error' | 'offline'
     location_type: 'slot' | 'drive' | 'mailslot'
     slot_number?: number

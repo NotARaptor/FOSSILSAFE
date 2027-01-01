@@ -1483,17 +1483,20 @@ def reports_verification(api, report_id, out_path):
 @click.option("--prefix", default=None, help="Sequential prefix (1-5 chars)")
 @click.option("--start", type=int, default=1)
 @click.option("--count", type=int, default=0)
-@click.option("--media-suffix", default="L8")
+@click.option("--media-suffix", help="Media suffix for a sequential range (for example, L5 or L9)")
 @click.option("--layout", type=click.Choice(["avery_5160", "a4_grid", "letter_grid"]), default="avery_5160")
 @click.option("--no-color", is_flag=True, default=False)
 @click.option("--out", "out_path", required=True, help="Output PDF file path")
 @click.pass_obj
 def tapes_barcodes(api, barcode_csv, prefix, start, count, media_suffix, layout, no_color, out_path):
     """Generate printable Code 39 LTO barcode labels PDF."""
-    payload = {"layout": layout, "color_coded": not no_color, "media_suffix": media_suffix}
+    payload = {"layout": layout, "color_coded": not no_color}
     if barcode_csv:
         payload["barcodes"] = [b.strip().upper() for b in barcode_csv.split(",") if b.strip()]
     else:
+        if not media_suffix or not media_suffix.strip():
+            raise click.UsageError("--media-suffix is required for sequential barcode labels.")
+        payload["media_suffix"] = media_suffix
         payload["prefix"] = prefix
         payload["start"] = start
         payload["count"] = count

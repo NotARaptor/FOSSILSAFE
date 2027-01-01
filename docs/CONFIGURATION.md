@@ -189,6 +189,7 @@ The installer writes lowercase canonical keys and strips legacy uppercase equiva
 | `FOSSILSAFE_API_URL`, `FOSSILSAFE_API_KEY` | `http://127.0.0.1:5000`, unset | `fsafe-cli` / Installer | CLI target URL and `X-API-Key` |
 | `TEST_MODE` | unset (`"1"`) | Backend (Test) | Disables in-memory login/API-key rate limiter |
 | `VTL_ENABLED`, `VTL_ROOT`, `VTL_DRIVES`, `VTL_SLOTS`, `VTL_DRIVE_ONLY` | unset, `/tmp/fossil_safe_vtl`, `2`, `24`, `0` | Backend (Dev/VTL) | Enables filesystem-backed Virtual Tape Library simulator |
+| `VTL_MEDIA_SUFFIX` | unset (mixed LTO-5 through LTO-9) | Backend (Dev/VTL) | Sets the cartridge suffix for a new simulator inventory, such as `L9` or `M8` |
 
 ### Installer, Bootstrap, Smoke Test & Release Tooling
 

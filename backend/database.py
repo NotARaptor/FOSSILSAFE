@@ -19,6 +19,8 @@ import threading
 import queue
 import time
 
+from backend.tape.media import FALLBACK_MEDIA_SPEC, LTO_MEDIA_SPECS, get_lto_media_spec, infer_lto_generation
+
 logger = logging.getLogger(__name__)
 
 
@@ -1401,6 +1403,13 @@ class Database:
         self._migrate_logs_schema(conn)
         
         self._ensure_search_indexes(cursor)
+
+        # Correct the old nominal Type M capacity while preserving LTFS measurements.
+        cursor.execute(
+            "UPDATE tapes SET capacity_bytes = ? "
+            "WHERE capacity_bytes = ? AND UPPER(SUBSTR(RTRIM(barcode), -2)) = 'M8'",
+            (LTO_MEDIA_SPECS["M8"].capacity_bytes, LTO_MEDIA_SPECS["L8"].capacity_bytes),
+        )
         
         conn.commit()
 
@@ -1781,25 +1790,12 @@ class Database:
         conn = self._get_conn()
         cursor = conn.cursor()
         
-        # Capacity by LTO generation (native, uncompressed)
-        generation_capacities = {
-            'LTO-5': 1500000000000,    # 1.5 TB
-            'LTO-6': 2500000000000,    # 2.5 TB
-            'LTO-7': 6000000000000,    # 6.0 TB
-            'LTO-8': 12000000000000,   # 12.0 TB
-            'LTO-9': 18000000000000,   # 18.0 TB
-            'LTO-10': 36000000000000,  # 36.0 TB
-        }
-        
         for tape in tapes:
             if not tape.get('barcode'):
                 continue
-            from backend.utils.validation import infer_lto_generation
-            inferred_gen, inferred_cap = infer_lto_generation(tape['barcode'])
-            generation = tape.get('generation') or 'Unknown'
-            if generation == 'Unknown' and inferred_gen != 'Unknown':
-                generation = inferred_gen
-            capacity = generation_capacities.get(generation, inferred_cap)
+            media = get_lto_media_spec(tape['barcode'], tape.get('generation'))
+            generation = media.generation if media else (tape.get('generation') or 'Unknown')
+            capacity = (media or FALLBACK_MEDIA_SPEC).capacity_bytes
             ltfs_formatted = 1 if tape.get("ltfs_formatted") else 0
             ltfs_verified_at = tape.get("ltfs_verified_at")
             volume_name = tape.get("volume_name")
@@ -4258,23 +4254,7 @@ class Database:
         conn = self._get_conn()
         cursor = conn.cursor()
         
-        # Parse generation from barcode suffix
-        generation = 'Unknown'
-        capacity = 2500000000000  # Default to LTO-6
-        
-        if barcode and len(barcode) >= 2:
-            suffix = barcode[-2:].upper()
-            gen_map = {
-                'L5': ('LTO-5', 1500000000000),
-                'L6': ('LTO-6', 2500000000000),
-                'L7': ('LTO-7', 6000000000000),
-                'M8': ('LTO-8', 12000000000000),
-                'L8': ('LTO-8', 12000000000000),
-                'L9': ('LTO-9', 18000000000000),
-                'LA': ('LTO-10', 36000000000000),
-            }
-            if suffix in gen_map:
-                generation, capacity = gen_map[suffix]
+        generation, capacity = infer_lto_generation(barcode)
         
         cursor.execute('''
             INSERT INTO tapes (barcode, generation, slot, status, capacity_bytes, used_bytes, alias)
@@ -4285,6 +4265,12 @@ class Database:
                     WHEN excluded.generation IS NOT NULL AND excluded.generation != 'Unknown'
                     THEN excluded.generation
                     ELSE tapes.generation
+                END,
+                capacity_bytes = CASE
+                    WHEN (tapes.generation IS NULL OR tapes.generation = 'Unknown')
+                         AND excluded.generation != 'Unknown'
+                    THEN excluded.capacity_bytes
+                    ELSE COALESCE(NULLIF(tapes.capacity_bytes, 0), excluded.capacity_bytes)
                 END,
                 alias = COALESCE(excluded.alias, tapes.alias)
         ''', (barcode, generation, slot, capacity, alias))

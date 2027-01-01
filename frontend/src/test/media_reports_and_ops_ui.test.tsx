@@ -52,11 +52,14 @@ describe('Media, reports, and tape operation UI components', () => {
         vi.clearAllMocks()
     })
 
-    it('renders BarcodeLabelModal and submits sequential range', async () => {
+    it('requires a media suffix and submits the selected suffix for a sequential range', async () => {
         const onClose = vi.fn()
         render(<BarcodeLabelModal open={true} onClose={onClose} />)
-        fireEvent.click(screen.getByText('Download PDF'))
-        await waitFor(() => expect(api.generateBarcodeLabelsPdf).toHaveBeenCalledTimes(1))
+        const download = screen.getByRole('button', { name: 'Download PDF' })
+        expect(download).toBeDisabled()
+        fireEvent.change(screen.getByLabelText('Media Suffix'), { target: { value: 'L9' } })
+        fireEvent.click(download)
+        await waitFor(() => expect(api.generateBarcodeLabelsPdf).toHaveBeenCalledWith(expect.objectContaining({ media_suffix: 'L9' })))
         expect(onClose).toHaveBeenCalled()
     })
 

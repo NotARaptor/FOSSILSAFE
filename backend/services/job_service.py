@@ -1,10 +1,12 @@
 import json
 import logging
+import math
 import os
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple, Any
+from backend.tape.media import FALLBACK_MEDIA_SPEC, get_lto_media_spec
 from backend.utils.posix_atomic import QUARANTINE_DIR_NAME
 from backend.utils.validation import validate_job_name, validate_smb_path, validate_data_tape_eligibility
 from backend.utils.datetime import now_utc_iso
@@ -627,34 +629,23 @@ class JobService:
             result['estimates']['total_size_formatted'] = format_bytes(total_size)
             
             available_tapes = self.db.get_available_tapes()
-            generation_capacities = {
-                'LTO-5': 1.5 * 1024**4, 'LTO-6': 2.5 * 1024**4, 'LTO-7': 6.0 * 1024**4,
-                'LTO-8': 12.0 * 1024**4, 'LTO-9': 18.0 * 1024**4, 'LTO-10': 36.0 * 1024**4,
-            }
-            
-            known_gens = [
-                tape.get('generation')
-                for tape in available_tapes
-                if tape.get('generation') in generation_capacities
-            ]
-            if known_gens:
-                detected_generation = min(known_gens, key=lambda g: generation_capacities[g])
-                tape_capacity = generation_capacities[detected_generation]
-            else:
-                detected_generation = 'LTO-6'
-                tape_capacity = generation_capacities['LTO-6']
-            
-            result['estimates']['detected_generation'] = detected_generation
-            compressed_capacity = tape_capacity * 2.5
-            result['estimates']['tapes_needed_native'] = max(1, int(total_size / tape_capacity) + 1)
-            result['estimates']['tapes_needed_compressed'] = max(1, int(total_size / compressed_capacity) + 1)
-            
-            generation_speeds = {
-                'LTO-5': 140 * 1024**2, 'LTO-6': 160 * 1024**2, 'LTO-7': 300 * 1024**2,
-                'LTO-8': 360 * 1024**2, 'LTO-9': 400 * 1024**2, 'LTO-10': 400 * 1024**2,
-            }
-            write_speed = generation_speeds.get(detected_generation, 160 * 1024**2)
-            estimated_seconds = total_size / write_speed if total_size > 0 else 0
+            media_capacities = []
+            for tape in available_tapes:
+                media = get_lto_media_spec(tape.get('barcode'), tape.get('generation')) or FALLBACK_MEDIA_SPEC
+                stored_capacity = tape.get('capacity_bytes') or 0
+                media_capacities.append((stored_capacity if stored_capacity > 0 else media.capacity_bytes, media))
+
+            tape_capacity, media = min(
+                media_capacities,
+                key=lambda entry: entry[0],
+                default=(FALLBACK_MEDIA_SPEC.capacity_bytes, FALLBACK_MEDIA_SPEC),
+            )
+            result['estimates']['detected_generation'] = media.generation
+            compressed_capacity = tape_capacity * media.compression_ratio
+            result['estimates']['tapes_needed_native'] = max(1, math.ceil(total_size / tape_capacity))
+            result['estimates']['tapes_needed_compressed'] = max(1, math.ceil(total_size / compressed_capacity))
+
+            estimated_seconds = total_size / media.write_bytes_per_second
             result['estimates']['duration_seconds'] = int(estimated_seconds)
             result['estimates']['duration_formatted'] = format_duration(estimated_seconds)
             result['estimates']['available_tapes'] = len(available_tapes)
@@ -669,10 +660,9 @@ class JobService:
                 current_tape_capacity = compressed_capacity
                 
                 # If we have actual tapes, use their specific capacity if possible
-                if tape_idx < len(available_tapes):
-                    tape_obj = available_tapes[tape_idx]
-                    native_cap = tape_obj.get('capacity_bytes', tape_capacity)
-                    current_tape_capacity = native_cap * 2.5 # Assuming 2.5:1 compression
+                if tape_idx < len(media_capacities):
+                    native_cap, tape_media = media_capacities[tape_idx]
+                    current_tape_capacity = native_cap * tape_media.compression_ratio
                 
                 used_in_this_tape = min(remaining_bytes, current_tape_capacity)
                 pct = (used_in_this_tape / current_tape_capacity) * 100

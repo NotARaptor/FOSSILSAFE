@@ -3,6 +3,8 @@ import os
 from collections.abc import Mapping
 from typing import Tuple, Optional
 
+from backend.tape.media import infer_lto_generation as infer_lto_generation
+
 def validate_job_name(name: str) -> Tuple[bool, Optional[str]]:
     """Validate job name"""
     if not name:
@@ -263,23 +265,3 @@ def validate_data_tape_eligibility(
                         return False, f"Tape {barcode} is marked full and cannot accept new {operation} writes"
 
     return True, None
-
-
-LTO_GENERATION_SPECS = {
-    'L5': ('LTO-5', 1500000000000),
-    'L6': ('LTO-6', 2500000000000),
-    'L7': ('LTO-7', 6000000000000),
-    'M8': ('LTO-8', 12000000000000),
-    'L8': ('LTO-8', 12000000000000),
-    'L9': ('LTO-9', 18000000000000),
-    'LA': ('LTO-10', 36000000000000),
-}
-
-
-def infer_lto_generation(barcode: Optional[str]) -> Tuple[str, int]:
-    """Infer LTO generation label and native capacity bytes from a barcode suffix."""
-    if barcode and len(barcode) >= 2:
-        suffix = barcode.strip()[-2:].upper()
-        if suffix in LTO_GENERATION_SPECS:
-            return LTO_GENERATION_SPECS[suffix]
-    return 'Unknown', 2500000000000

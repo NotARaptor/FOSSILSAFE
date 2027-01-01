@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple
 from datetime import datetime
 
 from backend.tape_controller import TapeLibraryController
+from backend.tape.media import LTO_MEDIA_SPECS, infer_lto_generation
 from backend.exceptions import HardwareError, TapeLoadError, TapeUnloadError
 
 logger = logging.getLogger(__name__)
@@ -58,15 +59,21 @@ class VirtualTapeController(TapeLibraryController):
             self._init_default_state()
             
     def _init_default_state(self):
-        """Populate random tapes if empty."""
+        """Seed a fresh simulator with cartridges within its slot count."""
+        media_suffix = os.environ.get('VTL_MEDIA_SUFFIX', '').strip().upper()
+        if media_suffix and media_suffix not in LTO_MEDIA_SPECS:
+            raise ValueError(f"Unsupported VTL_MEDIA_SUFFIX: {media_suffix}")
+        media_suffixes = [media_suffix] * 5 if media_suffix else [
+            suffix for suffix in LTO_MEDIA_SPECS if suffix.startswith('L')
+        ]
         self.vtl_state = {
             'slots': {}, # index -> barcode
             'drives': {}, # index -> barcode
             'tapes': {}  # barcode -> {formatted: bool, label: str}
         }
         # Pre-fill some slots
-        for i in range(1, 6):
-            barcode = f"VTL{i:03d}L8"
+        for i, suffix in enumerate(media_suffixes[:self.num_slots], start=1):
+            barcode = f"VTL{i:03d}{suffix}"
             self.vtl_state['slots'][str(i)] = barcode
             self.vtl_state['tapes'][barcode] = {'formatted': False, 'label': ''}
         self._save_state()
@@ -79,6 +86,11 @@ class VirtualTapeController(TapeLibraryController):
         logger.info(f"Initialized VTL at {self.vtl_root} with {self.num_drives} drives")
         return True
 
+    def scan_library(self, mode: str = "deep") -> List[Dict]:
+        if self.drive_only_mode:
+            return super().scan_library(mode)
+        return self.scan_barcodes()
+
     def scan_barcodes(self) -> List[Dict]:
         """Return inventory based on VTL state."""
         inventory = []
@@ -89,6 +101,9 @@ class VirtualTapeController(TapeLibraryController):
                 inventory.append({
                     'slot': int(slot_idx),
                     'barcode': barcode,
+                    'generation': infer_lto_generation(barcode)[0],
+                    'status': 'available',
+                    'location_type': 'slot',
                     'type': 'slot'
                 })
                 
@@ -100,6 +115,9 @@ class VirtualTapeController(TapeLibraryController):
                 'slot': None,
                 'drive_index': drive_idx,
                 'barcode': barcode,
+                'generation': infer_lto_generation(barcode)[0],
+                'status': 'available' if barcode else 'empty',
+                'location_type': 'drive',
                 'type': 'drive'
             })
                 

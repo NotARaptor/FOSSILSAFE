@@ -16,7 +16,7 @@ export function BarcodeLabelModal({ open, onClose, defaultBarcodes = [] }: Barco
     const [prefix, setPrefix] = useState('FS')
     const [start, setStart] = useState(1)
     const [count, setCount] = useState(30)
-    const [mediaSuffix, setMediaSuffix] = useState('L8')
+    const [mediaSuffix, setMediaSuffix] = useState('')
     const [layout, setLayout] = useState<'avery_5160' | 'a4_grid' | 'letter_grid'>('avery_5160')
     const [colorCoded, setColorCoded] = useState(true)
     const [busy, setBusy] = useState(false)
@@ -26,6 +26,7 @@ export function BarcodeLabelModal({ open, onClose, defaultBarcodes = [] }: Barco
         if (!open) return
         setBarcodeList(defaultJoined)
         setMode(defaultJoined ? 'list' : 'range')
+        setMediaSuffix('')
         setError(null)
     }, [open, defaultJoined])
 
@@ -103,7 +104,7 @@ export function BarcodeLabelModal({ open, onClose, defaultBarcodes = [] }: Barco
                                 value={barcodeList}
                                 onChange={(e) => setBarcodeList(e.target.value)}
                                 rows={3}
-                                placeholder="FS0001L8, FS0002L8, CLN001CU"
+                                placeholder="FS0001L5, FS0002L9, CLN001CU"
                                 className="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100"
                             />
                         </div>
@@ -114,8 +115,9 @@ export function BarcodeLabelModal({ open, onClose, defaultBarcodes = [] }: Barco
                                 <input value={prefix} onChange={(e) => setPrefix(e.target.value)} maxLength={5} className="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono uppercase" />
                             </div>
                             <div>
-                                <label className="mb-1 block text-xs text-zinc-400">Media Suffix</label>
-                                <select value={mediaSuffix} onChange={(e) => setMediaSuffix(e.target.value)} className="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-1.5">
+                                <label htmlFor="barcode-media-suffix" className="mb-1 block text-xs text-zinc-400">Media Suffix</label>
+                                <select id="barcode-media-suffix" value={mediaSuffix} onChange={(e) => setMediaSuffix(e.target.value)} className="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-1.5">
+                                    <option value="" disabled>Select media suffix</option>
                                     {['L5', 'L6', 'L7', 'L8', 'L9', 'M8', 'M9', 'CU'].map((s) => (
                                         <option key={s} value={s}>{s}</option>
                                     ))}
@@ -161,7 +163,7 @@ export function BarcodeLabelModal({ open, onClose, defaultBarcodes = [] }: Barco
 
                 <div className="flex justify-end gap-2 border-t border-zinc-800 px-5 py-3">
                     <button type="button" onClick={onClose} className="rounded border border-zinc-700 px-4 py-1.5 text-sm text-zinc-300 hover:bg-zinc-800">Cancel</button>
-                    <button type="button" disabled={busy} onClick={handleGenerate} className="rounded bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50">
+                    <button type="button" disabled={busy || (mode === 'range' && !mediaSuffix)} onClick={handleGenerate} className="rounded bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50">
                         {busy ? 'Generating…' : 'Download PDF'}
                     </button>
                 </div>
