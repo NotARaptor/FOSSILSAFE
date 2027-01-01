@@ -30,6 +30,7 @@ from typing import Any
 
 from backend.config_store import load_config, load_state, save_state, update_state
 from backend.tape.devices import discover_devices, get_devices, is_medium_changer_device
+from backend.tape.media import FALLBACK_MEDIA_SPEC, LTO_GENERATION_SPECS, get_lto_media_spec, infer_lto_generation
 from backend.tape.runner import CommandResult, TapeCommandRunner
 from backend.exceptions import (
     HardwareError, HardwareCommunicationError, TapeLoadError, 
@@ -346,7 +347,7 @@ def confirm_ltfs_ready(runner: TapeCommandRunner, device: str) -> None:
 
 
 class TapeLibraryController:
-    """Controller for LTO tape library operations (LTO-5 through LTO-9)"""
+    """Controller for LTO tape library operations."""
 
     def __init__(
         self,
@@ -3596,15 +3597,7 @@ class TapeLibraryController:
     
     def _parse_generation(self, barcode: str) -> str:
         """Parse LTO generation from barcode (e.g., '000001L6' -> 'LTO-6')"""
-        if barcode and len(barcode) >= 2:
-            suffix = barcode[-2:]
-            gen_map = {
-                'L5': 'LTO-5', 'L6': 'LTO-6', 'L7': 'LTO-7',
-                'M8': 'LTO-8', 'L8': 'LTO-8', 'L9': 'LTO-9',
-                'LA': 'LTO-10'
-            }
-            return gen_map.get(suffix, 'Unknown')
-        return 'Unknown'
+        return infer_lto_generation(barcode)[0]
     
     def _is_ltfs_mounted(self, drive: int = 0, mount_point: Optional[str] = None) -> bool:
         """Check if LTFS is currently mounted"""
@@ -3632,33 +3625,17 @@ class TapeLibraryController:
         if match:
             return f"{match.group(1)} {match.group(2)}"
         # Return default based on loaded tape generation
-        if self.mounted_tape:
-            return self.get_capacity_for_generation(self._parse_generation(self.mounted_tape))
-        return "Unknown"
+        media = get_lto_media_spec(self.mounted_tape)
+        return f"{media.capacity_bytes / 10**12:.1f} TB" if media else "Unknown"
     
     def get_capacity_for_generation(self, generation: str) -> str:
         """Get native capacity string for LTO generation"""
-        capacities = {
-            'LTO-5': '1.5 TB',
-            'LTO-6': '2.5 TB',
-            'LTO-7': '6.0 TB',
-            'LTO-8': '12.0 TB',
-            'LTO-9': '18.0 TB',
-            'LTO-10': '36.0 TB',  # Expected
-        }
-        return capacities.get(generation, 'Unknown')
+        media = LTO_GENERATION_SPECS.get(generation)
+        return f"{media.capacity_bytes / 10**12:.1f} TB" if media else "Unknown"
     
     def get_capacity_bytes_for_generation(self, generation: str) -> int:
         """Get native capacity in bytes for LTO generation"""
-        capacities = {
-            'LTO-5': 1500000000000,    # 1.5 TB
-            'LTO-6': 2500000000000,    # 2.5 TB
-            'LTO-7': 6000000000000,    # 6.0 TB
-            'LTO-8': 12000000000000,   # 12.0 TB
-            'LTO-9': 18000000000000,   # 18.0 TB
-            'LTO-10': 36000000000000,  # 36.0 TB (expected)
-        }
-        return capacities.get(generation, 2500000000000)  # Default to LTO-6 if unknown
+        return LTO_GENERATION_SPECS.get(generation, FALLBACK_MEDIA_SPEC).capacity_bytes
     
     def _get_used_space(self, drive: int = 0) -> str:
         """Get used space on mounted tape"""

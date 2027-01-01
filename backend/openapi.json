@@ -21260,7 +21260,7 @@
     },
     "/api/tapes/barcodes/pdf": {
       "post": {
-        "description": "Generate a printable Code 39 LTO barcode label sheet PDF.",
+        "description": "Generate a printable Code 39 LTO barcode label sheet PDF. Sequential ranges require media_suffix.",
         "operationId": "post_tapes_generate_barcodes_pdf_route",
         "requestBody": {
           "content": {

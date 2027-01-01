@@ -8,6 +8,7 @@ import hashlib
 import threading
 from datetime import datetime
 from flask import Blueprint, current_app, request, jsonify, send_file, g, Response
+from backend.tape.media import FALLBACK_MEDIA_SPEC, get_lto_media_spec, infer_lto_generation
 from backend.utils.responses import success_response, error_response
 from backend.utils.validation import validate_tape_identifier
 from backend.utils.datetime import now_utc_iso
@@ -745,7 +746,7 @@ def format_tape(barcode=None):
                     db_sync_err = None
                     try:
                         db_conn = db._get_conn()
-                        capacity = tape_controller.get_capacity_bytes_for_generation(tape_controller._parse_generation(b))
+                        _, capacity = infer_lto_generation(b)
                         db_conn.execute("UPDATE tapes SET capacity_bytes = ?, used_bytes = 0, ltfs_formatted = 1, status = 'available' WHERE barcode = ?", (capacity, b))
                         db_conn.commit()
                         forget_tape_contents(db, b)
@@ -1277,8 +1278,9 @@ def check_tape_capacity():
             tape = db.get_tape(barcode)
             if tape:
                 capacity = tape.get('capacity_bytes', 0)
-                if capacity == 0:
-                    capacity = tape_controller.get_capacity_bytes_for_generation(tape_controller._parse_generation(barcode))
+                if not capacity:
+                    media = get_lto_media_spec(barcode, tape.get('generation')) or FALLBACK_MEDIA_SPEC
+                    capacity = media.capacity_bytes
                 used = tape.get('used_bytes', 0)
                 available = capacity - used
                 percent_free = (available / capacity * 100) if capacity > 0 else 0
@@ -1681,7 +1683,7 @@ def download_tape_manifest_csv(barcode):
 @tapes_bp.route('/api/tapes/barcodes/pdf', methods=['POST'])
 @require_role('operator')
 def generate_barcodes_pdf_route():
-    """Generate a printable Code 39 LTO barcode label sheet PDF."""
+    """Generate a printable Code 39 LTO barcode label sheet PDF. Sequential ranges require media_suffix."""
     data = request.get_json(silent=True) or {}
     layout = str(data.get('layout') or 'avery_5160').strip().lower()
     color_coded = bool(data.get('color_coded', True))
@@ -1692,7 +1694,7 @@ def generate_barcodes_pdf_route():
             prefix=data.get('prefix'),
             start=int(data.get('start', 1)),
             count=int(data.get('count', 0) or 0),
-            media_suffix=str(data.get('media_suffix') or 'L8'),
+            media_suffix=data.get('media_suffix'),
         )
         pdf_bytes = generate_barcode_labels_pdf(barcodes, layout=layout, color_coded=color_coded)
     except (ValueError, TypeError) as exc:

@@ -53,7 +53,6 @@ logger = logging.getLogger(__name__)
 # File handling limits
 MAX_FILENAME_LENGTH = 255  # POSIX limit
 MAX_PATH_LENGTH = 4096  # Linux limit
-MAX_SINGLE_FILE_SIZE = 12 * 1024 * 1024 * 1024 * 1024  # 12 TB (LTO-8 capacity)
 MIN_FREE_SPACE_BUFFER = 1024 * 1024 * 1024  # 1 GB buffer for tape overhead
 
 # Chunk sizes for different operations
@@ -1476,9 +1475,6 @@ class BackupEngine:
         """Validate file size is within acceptable limits"""
         if size < 0:
             return False, "Invalid negative file size"
-        
-        if size > MAX_SINGLE_FILE_SIZE:
-            return False, f"File too large ({size} bytes > {MAX_SINGLE_FILE_SIZE})"
         
         return True, "OK"
     

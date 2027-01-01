@@ -16,6 +16,7 @@ from backend.routes.jobs import jobs_bp
 from backend.routes.system import system_bp
 from backend.services.job_service import JobService
 from backend.services.verification_service import VerificationService
+from backend.tape.media import detect_lto_drive_generation
 from backend.tape.runner import CommandResult
 from backend.tape_controller import TapeLibraryController
 from backend.utils.validation import infer_lto_generation
@@ -209,23 +210,74 @@ def test_system_stats_includes_library_info(tmp_path):
     assert payload["data"]["library_info"]["name"] == "IBM ULTRIUM-HH7"
 
 
-def test_preflight_returns_total_bytes_and_detects_lto7(tmp_path):
+def test_preflight_enumerates_local_source_and_reports_lto7(tmp_path):
     db = Database(str(tmp_path / "fs.db"))
-    gen, cap = infer_lto_generation("LT0007L7")
-    assert (gen, cap) == ("LTO-7", 6000000000000)
-    db.update_tape_inventory([{"barcode": "LT0007L7", "status": "available", "slot": 1}])
-
+    db.add_tape("LT0007L7", slot=1)
     src = tmp_path / "src"
     src.mkdir()
     (src / "sample.bin").write_bytes(b"x" * 4096)
 
-    svc = JobService(db, None, None, None, MagicMock(), None, smb_client=MagicMock())
-    ok, data = svc.dry_run({"smb_path": str(src), "source_type": "local"})
+    svc = JobService(db, None, None, None, MagicMock(), None)
+    ok, data = svc.dry_run({"source_path": str(src), "source_type": "local"})
+    assert ok is True
+    assert data["estimates"]["total_size"] == data["estimates"]["total_bytes"] == 4096
+    assert data["estimates"]["detected_generation"] == "LTO-7"
+
+
+@pytest.mark.parametrize(("suffix", "generation", "capacity", "ratio"), [
+    ("L5", "LTO-5", 1_500_000_000_000, 2),
+    ("L6", "LTO-6", 2_500_000_000_000, 2.5),
+    ("L7", "LTO-7", 6_000_000_000_000, 2.5),
+    ("L8", "LTO-8", 12_000_000_000_000, 2.5),
+    ("L9", "LTO-9", 18_000_000_000_000, 2.5),
+    ("M8", "LTO-8", 9_000_000_000_000, 2.5),
+])
+def test_preflight_uses_native_cartridge_capacity(tmp_path, suffix, generation, capacity, ratio):
+    db = Database(str(tmp_path / "fs.db"))
+    barcode = f"LT0001{suffix}"
+    assert infer_lto_generation(barcode) == (generation, capacity)
+    db.add_tape(f"LT0002{suffix}", slot=2)
+    assert db.get_tape(f"LT0002{suffix}")["capacity_bytes"] == capacity
+    db.update_tape_inventory([{"barcode": barcode, "generation": generation, "status": "available", "slot": 1}])
+    assert db.get_tape(barcode)["capacity_bytes"] == capacity
+
+    total_bytes = int(capacity * ratio) + 1
+    svc = JobService(db, None, None, None, MagicMock(), None)
+    with patch.object(svc, "_enumerate_dry_run_source", return_value=(True, {"total_size": total_bytes})):
+        ok, data = svc.dry_run({"source_path": str(tmp_path), "source_type": "local"})
     assert ok is True
     est = data["estimates"]
-    assert est["total_size"] == 4096
-    assert est["total_bytes"] == 4096
-    assert est["detected_generation"] == "LTO-7"
+    assert est["total_bytes"] == total_bytes
+    assert est["detected_generation"] == generation
+    assert est["tapes_needed_compressed"] == 2
+    assert est["spanning"][0]["capacity_bytes"] == total_bytes - 1
+
+
+def test_type_m_nominal_capacity_upgrade_preserves_measured_capacity(tmp_path):
+    path = str(tmp_path / "fs.db")
+    db = Database(path)
+    db.add_tape("LT0001M8", slot=1)
+    db.add_tape("LT0002M8", slot=2)
+    db.execute("UPDATE tapes SET capacity_bytes = ? WHERE barcode = ?", (12_000_000_000_000, "LT0001M8"))
+    db.execute("UPDATE tapes SET capacity_bytes = ? WHERE barcode = ?", (8_500_000_000_000, "LT0002M8"))
+    db.commit()
+    db.close()
+
+    db = Database(path)
+    assert db.get_tape("LT0001M8")["capacity_bytes"] == 9_000_000_000_000
+    assert db.get_tape("LT0002M8")["capacity_bytes"] == 8_500_000_000_000
+
+
+@pytest.mark.parametrize(("model", "generation"), [
+    ("HP Ultrium 5", "LTO-5"),
+    ("IBM ULTRIUM-HH6", "LTO-6"),
+    ("IBM ULT3580-TD7", "LTO-7"),
+    ("LTO8 SAS", "LTO-8"),
+    ("IBM ULTRIUM-TD9", "LTO-9"),
+    ("IBM ULTRIUM-HH10", "LTO"),
+])
+def test_detect_supported_drive_generations(model, generation):
+    assert detect_lto_drive_generation(model) == generation
 
 
 def test_verification_logs_metadata_and_log_limit_api(tmp_path):

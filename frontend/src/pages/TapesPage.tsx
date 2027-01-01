@@ -4,7 +4,7 @@ import { useDemoMode } from "@/lib/demoModeData"
 import { api, Tape, SystemInfo } from "@/lib/api"
 import { getErrorMessage } from "@/lib/errors"
 import { formatStorageBytes } from "@/lib/format"
-import { isCleaningTape, isPlaceholderTape } from "@/lib/media"
+import { getLtoTapeMedia, isCleaningTape, isPlaceholderTape } from "@/lib/media"
 import { ErrorState } from "@/components/ui/ErrorState"
 import { EmptyState } from "@/components/ui/EmptyState"
 import { ContextPanel } from "@/components/ContextPanel"
@@ -44,7 +44,6 @@ import {
 type ExtendedInventoryTape = Tape & {
     slot?: number
     drive_source_slot?: number | string
-    generation?: string
     last_accessed?: string
     last_write?: string
     updated_at?: string
@@ -138,14 +137,7 @@ export default function TapesPage() {
     const inferTapeType = useCallback((t: ExtendedInventoryTape) => {
         if (t.generation && t.generation !== 'Unknown') return t.generation;
         if (t.is_cleaning_tape || t.barcode?.startsWith('CLN') || t.barcode?.toUpperCase().endsWith('CU')) return 'Cleaning';
-        const b = (t.barcode || '').toUpperCase();
-        if (b.endsWith('L5')) return 'LTO-5';
-        if (b.endsWith('L6')) return 'LTO-6';
-        if (b.endsWith('L7')) return 'LTO-7';
-        if (b.endsWith('L8') || b.endsWith('M8')) return 'LTO-8';
-        if (b.endsWith('L9')) return 'LTO-9';
-        if (b.endsWith('LA')) return 'LTO-10';
-        return 'LTO';
+        return getLtoTapeMedia(t.barcode)?.generation ?? 'LTO';
     }, []);
 
     const filteredTapes = tapes.filter(t => {

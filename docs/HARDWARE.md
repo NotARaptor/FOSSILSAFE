@@ -75,4 +75,4 @@ For hardware-free development and integration testing, FossilSafe includes a fil
 VTL_ENABLED=1 VTL_ROOT=/tmp/fossil_safe_vtl VTL_DRIVES=2 VTL_SLOTS=24
 ```
 
-Set `VTL_DRIVE_ONLY=1` to simulate standalone drive-only mode.
+A new simulator seeds one cartridge per generation from LTO-5 through LTO-9, up to its slot count. Set `VTL_MEDIA_SUFFIX=L9` to seed a new simulator with one media type. Use `VTL_DRIVE_ONLY=1` to simulate a standalone drive.

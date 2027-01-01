@@ -23,6 +23,7 @@ import { ContextPanel } from "@/components/ContextPanel"
 import ConfirmationModal from "@/components/ui/ConfirmationModal"
 import { AppIcon } from "@/components/ui/AppIcon"
 import { CassetteTape } from "lucide-react"
+import { getLtoTapeMedia } from "@/lib/media"
 
 const MOCK_JOBS = [
     { id: 8821, name: 'Archive_Project_X', type: 'backup' as const, status: 'running' as const, progress: 45, created_at: new Date().toISOString(), used: '1.2 TB', total: '2.8 TB', duration: '00:14:22', source: '/mnt/.../production', dest: '/dev/st0', tapes: ['A00124L8'] },
@@ -127,19 +128,21 @@ export default function JobsPage() {
         const fetchTape = async () => {
             try {
                 if (isDemoMode) {
-                    setSelectedTape({
+                    const media = getLtoTapeMedia(selectedTapeBarcode);
+                    const capacity = media?.capacityBytes ?? 0;
+                    setSelectedTape(mockTapes.find((t) => t.barcode === selectedTapeBarcode) ?? {
                         barcode: selectedTapeBarcode,
                         alias: `Tape_${selectedTapeBarcode}`,
                         status: 'in_use',
                         location_type: 'drive',
-                        drive_id: "0",
-                        capacity_bytes: 12000000000000,
-                        used_bytes: 4500000000000,
-                        type: 'LTO-8',
+                        drive_id: '0',
+                        capacity_bytes: capacity,
+                        used_bytes: Math.round(capacity * 0.4),
+                        generation: media?.generation,
                         mount_count: 5,
                         error_count: 0,
                         trust_status: 'trusted'
-                    } as Tape);
+                    });
                 } else {
                     const existing = tapes.find((t) => t.barcode === selectedTapeBarcode);
                     if (existing) {
@@ -157,7 +160,7 @@ export default function JobsPage() {
             }
         };
         void fetchTape();
-    }, [selectedTapeBarcode, isDemoMode, tapes, showToast]);
+    }, [selectedTapeBarcode, isDemoMode, mockTapes, tapes, showToast]);
 
     const loadJobs = useCallback(async (silent = false) => {
         if (isDemoMode) {

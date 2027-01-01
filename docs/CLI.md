@@ -192,7 +192,7 @@ Installed by `scripts/install.sh` to re-encrypt stored source credentials in SQL
 
 ## 5. Additional `fsafe-cli` Feature Groups
 
-- **Reports & Barcode Labels:** `fsafe-cli reports job <id> --format pdf|csv --out <file>`, `fsafe-cli reports tape <barcode> --format pdf|csv --out <file>`, `fsafe-cli reports verification <id> --out <file>`, `fsafe-cli tapes barcodes --prefix FS --start 1 --count 30 --media-suffix L8 --layout avery_5160|a4_grid|letter_grid --out <file>`
+- **Reports & Barcode Labels:** `fsafe-cli reports job <id> --format pdf|csv --out <file>`, `fsafe-cli reports tape <barcode> --format pdf|csv --out <file>`, `fsafe-cli reports verification <id> --out <file>`. For sequential barcode labels, specify the media suffix, for example `fsafe-cli tape barcodes --prefix FS --start 1 --count 30 --media-suffix L9 --layout avery_5160 --out <file>`.
 - **LTFS Index Recovery (Admin):** `fsafe-cli tapes ltfs-generations <barcode>`, `fsafe-cli tapes ltfs-rollback <barcode> --generation <N> --confirm-phrase "ROLLBACK <BARCODE> GEN <N>"`
 - **ASC MHL Verification:** `fsafe-cli verify ascmhl <path>`
 - **Adaptive Streaming Telemetry:** `fsafe-cli system streaming`

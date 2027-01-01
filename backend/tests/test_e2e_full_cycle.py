@@ -158,7 +158,7 @@ def test_full_backup_cycle(e2e_env):
     vtl.unload_tape(0) 
 
     # Sync Tape to DB (Required for BackupEngine capacity checks)
-    # add_tape parses L8 suffix and sets correct capacity
+    # add_tape parses the media suffix and sets the native capacity.
     db.add_tape(barcode, slot=0) 
     
     # 3. Create Job

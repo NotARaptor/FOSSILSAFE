@@ -161,7 +161,7 @@ def expand_barcode_spec(
     prefix: Optional[str] = None,
     start: int = 1,
     count: int = 0,
-    media_suffix: str = "L8",
+    media_suffix: Optional[str] = None,
 ) -> List[str]:
     """Validate explicit barcodes or generate a sequential LTO barcode range."""
     if barcodes:
@@ -173,6 +173,8 @@ def expand_barcode_spec(
         raise ValueError("Provide a non-empty 'barcodes' list or 'prefix' + positive 'count'")
     if count > 600:
         raise ValueError("Maximum 600 labels per PDF request")
+    if not isinstance(media_suffix, str) or not media_suffix.strip():
+        raise ValueError("Media suffix is required for sequential barcode labels")
     pfx = prefix.strip().upper()
     sfx = media_suffix.strip().upper()
     if not re.match(r"^[A-Z0-9]{1,5}$", pfx):

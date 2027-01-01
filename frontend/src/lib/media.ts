@@ -1,5 +1,18 @@
 import type { Tape } from './api';
 
+const ltoMediaBySuffix: Partial<Record<string, { generation: string; capacityBytes: number }>> = {
+    L5: { generation: 'LTO-5', capacityBytes: 1_500_000_000_000 },
+    L6: { generation: 'LTO-6', capacityBytes: 2_500_000_000_000 },
+    L7: { generation: 'LTO-7', capacityBytes: 6_000_000_000_000 },
+    L8: { generation: 'LTO-8', capacityBytes: 12_000_000_000_000 },
+    L9: { generation: 'LTO-9', capacityBytes: 18_000_000_000_000 },
+    M8: { generation: 'LTO-8', capacityBytes: 9_000_000_000_000 },
+};
+
+export function getLtoTapeMedia(barcode: string | null | undefined) {
+    return ltoMediaBySuffix[(barcode || '').trim().slice(-2).toUpperCase()];
+}
+
 export type TapeCandidate = Omit<Partial<Tape>, 'status'> & {
     status?: string;
     is_placeholder?: boolean;

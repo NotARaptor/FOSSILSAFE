@@ -175,7 +175,7 @@ export default function EquipmentPage() {
                     return {
                         id: String(d.id ?? idx),
                         driveIndex: idx,
-                        type: d.type || 'LTO-8 SAS',
+                        type: d.type || 'LTO',
                         status: ['idle', 'busy', 'in_use', 'reading', 'writing'].includes(d.status)
                             ? 'Online'
                             : d.status === 'error'

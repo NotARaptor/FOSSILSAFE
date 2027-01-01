@@ -173,3 +173,10 @@ def test_report_and_barcode_routes(tmp_path, monkeypatch):
 
     r_bad = client.post("/api/tapes/barcodes/pdf", json={"barcodes": ["INVALID!"]})
     assert r_bad.status_code == 400
+
+    barcode_range = {"prefix": "FS", "count": 2}
+    assert client.post("/api/tapes/barcodes/pdf", json=barcode_range).status_code == 400
+    for suffix in ("L5", "L9"):
+        response = client.post("/api/tapes/barcodes/pdf", json={**barcode_range, "media_suffix": suffix})
+        assert response.status_code == 200
+        _assert_valid_pdf(response.data)
